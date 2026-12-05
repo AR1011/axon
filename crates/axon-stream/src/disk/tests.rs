@@ -584,3 +584,47 @@ fn a_crash_anywhere_inside_a_write_keeps_every_record_written_before() {
     }
     assert!(torn > 0, "no crash tore a frame");
 }
+
+/// The frames queued for several streams in turns go in one append per segment, each segment's in the order queued, so
+/// a write to many busy streams makes one append to each.
+#[test]
+fn a_write_appends_once_to_each_segment_in_the_order_queued() {
+    let files = MemoryFiles::default();
+    let mut store = open_store(&files, u64::MAX, Duration::MAX);
+    let keys = [key(), StreamKey::new("md", "eth/usd")];
+    for key in &keys {
+        store.open_stream(key, 1, DeliveryPolicy::ReplayRequired, &[]);
+    }
+    for from in [1, 2] {
+        for key in &keys {
+            store.admit(key, records(from, 1), None, ok).unwrap();
+        }
+    }
+    let ops = store.take(1_000).expect("a write");
+    let both = [frame(BATCH, 1, &records(1, 1)), frame(BATCH, 2, &records(2, 1))].concat();
+    let [FileOp::Append(btc, first), FileOp::Append(eth, second)] = &ops[..] else { panic!("{ops:?}") };
+    assert!(btc.starts_with("md.btc") && eth.starts_with("md.eth"), "{ops:?}");
+    assert_eq!((&first[..], &second[..]), (&both[..], &both[..]));
+    files.apply_now(ops);
+    assert_eq!(store.written(Ok(())).len(), 4);
+}
+
+/// An open reads back the newest batches its ring keeps, and none older: the ring would drop them.
+#[test]
+fn an_open_reads_back_only_the_batches_its_ring_keeps() {
+    let files = MemoryFiles::default();
+    let mut store = open_store(&files, u64::MAX, Duration::MAX);
+    store.open_stream(&key(), 1, DeliveryPolicy::ReplayRequired, &[]);
+    let mut next = 1;
+    for n in [1, 3, 2, 5, 1, 4] {
+        store.admit(&key(), records(next, n), None, ok).unwrap();
+        next += n;
+    }
+    write(&mut store, &files, 1_000);
+    let mut store = open_store(&files, u64::MAX, Duration::MAX);
+    for (ring, first) in [((5, usize::MAX), 12), ((6, usize::MAX), 7), ((usize::MAX, 1), 13), (ALL, 1)] {
+        let resume = store.resume(&key(), 1, DeliveryPolicy::ReplayRequired, ring).unwrap().unwrap();
+        let held: Vec<Payload> = resume.batches.iter().flat_map(|b| b.records().to_vec()).collect();
+        assert_eq!((resume.through.sequence, resume.first, held), (16, first, records(first, 17 - first)), "{ring:?}");
+    }
+}

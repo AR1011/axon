@@ -8,12 +8,15 @@
 //! [`Files::apply`] and the result back to the core, and reads the segments a start behind the ring asks the
 //! [`Shelf`] for.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axon::files::crc32;
+use axon::files::{FileFuture, crc32};
 use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::hub::{DeliveryPolicy, PublishError, StreamError};
@@ -122,11 +125,11 @@ fn frame_len(records: &[Payload]) -> usize {
     HEADER + records.iter().map(|r| 4 + r.len()).sum::<usize>()
 }
 
-/// `len u32 | crc u32 | kind u8 | sequence u64 | count u32 | (len u32 | record)*`, little-endian. The sequence is a
-/// batch's first, or the position a state is through.
-fn frame(kind: u8, sequence: u64, records: &[Payload]) -> Bytes {
-    let len = frame_len(records);
-    let mut out = BytesMut::with_capacity(len);
+/// Appends `len u32 | crc u32 | kind u8 | sequence u64 | count u32 | (len u32 | record)*`, little-endian. The sequence
+/// is a batch's first, or the position a state is through.
+fn put_frame(out: &mut BytesMut, kind: u8, sequence: u64, records: &[Payload]) {
+    let (start, len) = (out.len(), frame_len(records));
+    out.reserve(len);
     out.put_u32_le((len - 8) as u32);
     out.put_u32_le(0);
     out.put_u8(kind);
@@ -136,16 +139,21 @@ fn frame(kind: u8, sequence: u64, records: &[Payload]) -> Bytes {
         out.put_u32_le(record.len() as u32);
         out.put_slice(record);
     }
-    let crc = crc32(&out[8..]);
-    out[4..8].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32(&out[start + 8..]);
+    out[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[cfg(test)]
+fn frame(kind: u8, sequence: u64, records: &[Payload]) -> Bytes {
+    let mut out = BytesMut::with_capacity(frame_len(records));
+    put_frame(&mut out, kind, sequence, records);
     out.freeze()
 }
 
-/// A frame's kind, sequence and records.
-type Frame = (u8, u64, Vec<Payload>);
-
-/// The frame at `at` and where the next begins, or `None` for a torn, corrupt or malformed one.
-fn parse(data: &Bytes, at: usize) -> Option<(Frame, usize)> {
+/// Metadata for the frame at `at`: kind, sequence, record count, and the byte offset where the next frame begins, or
+/// `None` for a torn, corrupt or malformed frame. Validates length, CRC-32, kind, and every record boundary without
+/// allocating.
+fn parse_meta(data: &[u8], at: usize) -> Option<(u8, u64, usize, usize)> {
     let u32_at = |p: usize| Some(u32::from_le_bytes(data.get(p..p + 4)?.try_into().ok()?) as usize);
     let end = at.checked_add(8)?.checked_add(u32_at(at)?)?;
     let body = data.get(at + 8..end)?;
@@ -154,14 +162,83 @@ fn parse(data: &Bytes, at: usize) -> Option<(Frame, usize)> {
     }
     let sequence = u64::from_le_bytes(body[1..9].try_into().ok()?);
     let (count, mut p) = (u32_at(at + 17)?, at + HEADER);
-    let mut records = Vec::with_capacity(count.min(body.len() / 4));
     for _ in 0..count {
         let len = u32_at(p)?;
         let next = (p + 4).checked_add(len).filter(|n| *n <= end)?;
-        records.push(data.slice(p + 4..next));
         p = next;
     }
-    (p == end).then_some(((body[0], sequence, records), end))
+    (p == end).then_some((body[0], sequence, count, end))
+}
+
+/// Validates every frame of one segment up to the first torn, corrupt or out-of-place one without allocating payloads
+/// or batches. Returns `(good_bytes, last_sequence)`.
+fn scan_meta(data: &[u8], first: u64, mut last: u64) -> (usize, u64) {
+    let mut good = 0;
+    while let Some((kind, sequence, count, end)) = parse_meta(data, good) {
+        if kind == STATE {
+            if sequence != first.wrapping_sub(1) || good == 0 && sequence != last {
+                break;
+            }
+        } else {
+            if sequence == 0 || count == 0 || sequence.checked_add(count as u64).is_none() {
+                break;
+            }
+            if sequence > last + 1 || (good == 0 && sequence != first) {
+                break;
+            }
+            let batch_last = sequence + count as u64 - 1;
+            if last < batch_last {
+                last = batch_last;
+            }
+        }
+        good = end;
+    }
+    (good, last)
+}
+
+/// Copies `count - skip` records starting from the record table at `records_start` into owned `Payload`s. When
+/// `pack_batch` is true, all kept records of a batch share one tightly-sized buffer (no whole-segment retention and
+/// one allocation per batch instead of one per record).
+fn extract_records(data: &[u8], records_start: usize, count: usize, skip: usize, pack_batch: bool) -> Vec<Payload> {
+    let u32_at = |p: usize| u32::from_le_bytes(data[p..p + 4].try_into().expect("validated frame")) as usize;
+    let mut p = records_start;
+    for _ in 0..skip {
+        let len = u32_at(p);
+        p += 4 + len;
+    }
+    let kept = count - skip;
+    let mut records = Vec::with_capacity(kept);
+    if pack_batch && kept > 1 {
+        let mut total = 0usize;
+        let mut scan_p = p;
+        for _ in 0..kept {
+            let len = u32_at(scan_p);
+            total += len;
+            scan_p += 4 + len;
+        }
+        let mut buf = BytesMut::with_capacity(total);
+        let mut scan_p = p;
+        for _ in 0..kept {
+            let len = u32_at(scan_p);
+            buf.extend_from_slice(&data[scan_p + 4..scan_p + 4 + len]);
+            scan_p += 4 + len;
+        }
+        let packed = buf.freeze();
+        let mut off = 0usize;
+        for _ in 0..kept {
+            let len = u32_at(p);
+            records.push(packed.slice(off..off + len));
+            off += len;
+            p += 4 + len;
+        }
+    } else {
+        for _ in 0..kept {
+            let len = u32_at(p);
+            records.push(Bytes::copy_from_slice(&data[p + 4..p + 4 + len]));
+            p += 4 + len;
+        }
+    }
+    records
 }
 
 fn escape(s: &str) -> String {
@@ -214,6 +291,8 @@ struct Segment {
     first: u64,
     /// Set when its first write is taken.
     created_ms: Option<u64>,
+    /// Cached formatted filename once `created_ms` is known.
+    name: Option<String>,
     bytes: u64,
 }
 
@@ -225,7 +304,15 @@ fn named<'a>(key: &StreamKey, generation: u64, segments: impl IntoIterator<Item 
 impl Segment {
     /// Its file's name, once it has one.
     fn name(&self, key: &StreamKey, generation: u64) -> Option<String> {
+        if let Some(name) = &self.name {
+            return Some(name.clone());
+        }
         self.created_ms.map(|created| segment_name(key, generation, self.first, created))
+    }
+
+    fn ensure_name(&mut self, key: &StreamKey, generation: u64, created_ms: u64) -> &str {
+        let created = *self.created_ms.get_or_insert(created_ms);
+        self.name.get_or_insert_with(|| segment_name(key, generation, self.first, created))
     }
 }
 
@@ -239,40 +326,170 @@ struct Found {
 
 /// The frames of one segment that follow `last`, up to the first torn, corrupt or out-of-place one.
 struct Scan {
-    /// The bytes they fill.
-    good: usize,
     last: u64,
     /// A compacted stream's state at the segment's start.
     state: Option<Vec<Payload>>,
     batches: Vec<SequencedBatch>,
 }
 
-/// A frame that repeats positions already read, as a write tried again may leave, is skipped: a batch, or the state a
-/// segment starts with.
-fn scan(data: &Bytes, generation: u64, first: u64, last: u64) -> Scan {
-    let mut out = Scan { good: 0, last, state: None, batches: Vec::new() };
-    while let Some(((kind, sequence, records), end)) = parse(data, out.good) {
+/// Parses one segment directly into owned batches (skipping repeated positions) without retaining the segment buffer.
+fn scan_owned(data: &[u8], generation: u64, first: u64, last: u64, pack_batch: bool) -> Scan {
+    let mut out = Scan { last, state: None, batches: Vec::new() };
+    let mut good = 0;
+    while let Some((kind, sequence, count, end)) = parse_meta(data, good) {
         if kind == STATE {
-            if sequence != first.wrapping_sub(1) || out.good == 0 && sequence != out.last {
+            if sequence != first.wrapping_sub(1) || good == 0 && sequence != out.last {
                 break;
             }
-            if out.good == 0 {
-                out.state = Some(records);
+            if good == 0 {
+                // Compacted state records may live independently in `MemoryState`, so copy each record individually.
+                out.state = Some(extract_records(data, good + HEADER, count, 0, false));
             }
         } else {
-            let Ok(batch) = SequencedBatch::new(generation, sequence, records) else { break };
-            if batch.first() > out.last + 1 || (out.good == 0 && batch.first() != first) {
+            if sequence == 0 || count == 0 || sequence.checked_add(count as u64).is_none() {
                 break;
             }
-            if let Some(batch) = batch.after(out.last) {
-                out.last = batch.last();
+            if sequence > out.last + 1 || (good == 0 && sequence != first) {
+                break;
+            }
+            let batch_last = sequence + count as u64 - 1;
+            if out.last < batch_last {
+                let skip = if out.last < sequence { 0 } else { (out.last + 1 - sequence) as usize };
+                let records = extract_records(data, good + HEADER, count, skip, pack_batch);
+                let batch = SequencedBatch::new(generation, sequence + skip as u64, records).expect("checked above");
+                out.last = batch_last;
                 out.batches.push(batch);
             }
         }
-        out.good = end;
+        good = end;
     }
     out
 }
+
+/// Validates every frame of one segment and extracts only the trailing batches needed to satisfy the remaining
+/// `(need_records, need_bytes)` ring budget. Returns `(has_state, batches, extracted_records, extracted_bytes)`.
+fn scan_tail_for_ring(
+    data: &[u8],
+    generation: u64,
+    first: u64,
+    mut last: u64,
+    need_records: usize,
+    need_bytes: usize,
+    pack_batch: bool,
+) -> (bool, Vec<SequencedBatch>, usize, usize) {
+    struct Meta {
+        at: usize,
+        sequence: u64,
+        count: usize,
+        skip: usize,
+        payload_bytes: usize,
+    }
+    let mut metas = Vec::new();
+    let mut has_state = false;
+    let mut good = 0;
+    while let Some((kind, sequence, count, end)) = parse_meta(data, good) {
+        if kind == STATE {
+            if sequence != first.wrapping_sub(1) || good == 0 && sequence != last {
+                break;
+            }
+            if good == 0 {
+                has_state = true;
+            }
+        } else {
+            if sequence == 0 || count == 0 || sequence.checked_add(count as u64).is_none() {
+                break;
+            }
+            if sequence > last + 1 || (good == 0 && sequence != first) {
+                break;
+            }
+            let batch_last = sequence + count as u64 - 1;
+            if last < batch_last {
+                let skip = if last < sequence { 0 } else { (last + 1 - sequence) as usize };
+                let payload_bytes = if skip == 0 {
+                    (end - good - HEADER) - 4 * count
+                } else {
+                    let u32_at = |p: usize| u32::from_le_bytes(data[p..p + 4].try_into().expect("validated")) as usize;
+                    let mut p = good + HEADER;
+                    for _ in 0..skip {
+                        p += 4 + u32_at(p);
+                    }
+                    let mut sum = 0usize;
+                    for _ in 0..(count - skip) {
+                        let len = u32_at(p);
+                        sum += len;
+                        p += 4 + len;
+                    }
+                    sum
+                };
+                metas.push(Meta { at: good, sequence, count, skip, payload_bytes });
+                last = batch_last;
+            }
+        }
+        good = end;
+    }
+    let (mut keep_from, mut recs, mut bytes) = (metas.len(), 0usize, 0usize);
+    while keep_from > 0 && recs < need_records && bytes < need_bytes {
+        keep_from -= 1;
+        let m = &metas[keep_from];
+        recs += m.count - m.skip;
+        bytes += m.payload_bytes;
+    }
+    let mut batches = Vec::with_capacity(metas.len() - keep_from);
+    for m in &metas[keep_from..] {
+        let records = extract_records(data, m.at + HEADER, m.count, m.skip, pack_batch);
+        let batch = SequencedBatch::new(generation, m.sequence + m.skip as u64, records).expect("checked above");
+        batches.push(batch);
+    }
+    (has_state, batches, recs, bytes)
+}
+
+/// Polls a bounded batch of [`FileFuture`] reads concurrently and returns their results in exact input order.
+/// Completes in a single poll when all inner futures are immediately ready (e.g. `MemoryFiles`).
+struct ReadBatch {
+    slots: Vec<ReadSlot>,
+}
+
+enum ReadSlot {
+    Pending(FileFuture<Vec<u8>>),
+    Done(io::Result<Vec<u8>>),
+}
+
+impl ReadBatch {
+    fn new(futures: Vec<FileFuture<Vec<u8>>>) -> Self {
+        Self { slots: futures.into_iter().map(ReadSlot::Pending).collect() }
+    }
+}
+
+impl Future for ReadBatch {
+    type Output = Vec<io::Result<Vec<u8>>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut ready = true;
+        for slot in &mut self.slots {
+            if let ReadSlot::Pending(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(out) => *slot = ReadSlot::Done(out),
+                    Poll::Pending => ready = false,
+                }
+            }
+        }
+        if !ready {
+            return Poll::Pending;
+        }
+        let out = self
+            .slots
+            .drain(..)
+            .map(|slot| match slot {
+                ReadSlot::Done(out) => out,
+                ReadSlot::Pending(_) => unreachable!("checked all ready"),
+            })
+            .collect();
+        Poll::Ready(out)
+    }
+}
+
+/// Maximum number of concurrent segment reads during [`DiskStore::open`].
+const OPEN_READ_CONCURRENCY: usize = 16;
 
 /// Queues the file's removal, and drops the appends to it before: a write that fails after the removal and is tried
 /// again would create the file anew, holding only them.
@@ -294,8 +511,21 @@ struct Durable {
     retention: Retention,
 }
 
+enum PendingFrame {
+    Batch(SequencedBatch),
+    /// A compacted stream's state through a position, which a segment starts with.
+    State(u64, Vec<Payload>),
+}
+
 enum Op {
-    Append { key: StreamKey, id: u64, first: u64, frame: Bytes },
+    /// A frame of `len` bytes to append to the segment of `first`, encoded when the write is taken.
+    Append {
+        key: StreamKey,
+        id: u64,
+        first: u64,
+        len: usize,
+        frame: PendingFrame,
+    },
     File(FileOp),
 }
 
@@ -340,30 +570,45 @@ impl DiskRead {
             if records >= max_records || bytes >= max_bytes {
                 break;
             }
-            let data = Bytes::from(files.read_range(name, 0, *len as usize).await.map_err(ReadError::Io)?);
-            let mut scan = scan(&data, generation, *first, first - 1);
-            // Copied, so neither the ring nor the state keeps whole segments.
-            let copy = |records: &[Payload]| records.iter().map(|r| Bytes::copy_from_slice(r)).collect::<Vec<_>>();
-            for batch in &mut scan.batches {
-                records += batch.len();
-                bytes += batch.bytes();
-                *batch = SequencedBatch::new(generation, batch.first(), copy(batch.records())).expect("read above");
-            }
-            if tail.is_empty() {
+            let data = files.read_range(name, 0, *len as usize).await.map_err(ReadError::Io)?;
+            if limits.is_none() || !tail.is_empty() {
+                let (has_state, batches, seg_recs, seg_bytes) = scan_tail_for_ring(
+                    &data,
+                    generation,
+                    *first,
+                    first - 1,
+                    max_records.saturating_sub(records),
+                    max_bytes.saturating_sub(bytes),
+                    limits.is_none(),
+                );
+                if tail.is_empty() && limits.is_some() != has_state {
+                    return Err(StreamError::InvalidOptions.into());
+                }
+                records += seg_recs;
+                bytes += seg_bytes;
+                tail.push(batches);
+            } else {
+                let scan = scan_owned(&data, generation, *first, first - 1, false);
                 // The newest segment: a compacted stream's state is at its start, the batches after it.
                 if limits.is_some() != scan.state.is_some() {
                     return Err(StreamError::InvalidOptions.into());
                 }
                 if let (Some(limits), Some(state)) = (limits, &scan.state) {
                     let mut rebuilt = MemoryState::new(limits);
-                    rebuilt.apply(&copy(state), &mut |_| Ok(()))?;
+                    rebuilt.apply(state, &mut |_| Ok(()))?;
                     for batch in &scan.batches {
                         rebuilt.apply(batch.records(), &mut |_| Ok(()))?;
                     }
                     latest = rebuilt.latest();
                 }
+                let mut keep_from = scan.batches.len();
+                while keep_from > 0 && records < max_records && bytes < max_bytes {
+                    keep_from -= 1;
+                    records += scan.batches[keep_from].len();
+                    bytes += scan.batches[keep_from].bytes();
+                }
+                tail.push(scan.batches.into_iter().skip(keep_from).collect());
             }
-            tail.push(scan.batches);
         }
         let batches: Vec<SequencedBatch> = tail.into_iter().rev().flatten().collect();
         Ok(Resume {
@@ -560,20 +805,16 @@ impl RecoverySource for Shelf {
     }
 }
 
-/// Reads the segments the shelf asked for, one at a time, without the store.
+/// Reads the segments the shelf asked for, in bounded parallel batches, without the store.
 pub(crate) async fn read_asked(files: Arc<dyn Files>, asked: Vec<Asked>) -> Vec<SegmentRead> {
+    let futs = asked.iter().map(|a| files.read(&a.name)).collect();
+    let results = ReadBatch::new(futs).await;
     let mut read = Vec::with_capacity(asked.len());
-    for mut asked in asked {
-        let data = files.read(&asked.name).await.ok().map(Bytes::from);
-        let batches = data.map(|data| {
-            let scan = scan(&data, asked.generation, asked.first, asked.first - 1);
+    for (mut asked, data) in asked.into_iter().zip(results) {
+        let batches = data.ok().map(|data| {
+            let scan = scan_owned(&data, asked.generation, asked.first, asked.first - 1, true);
             asked.upto = asked.upto.max(scan.last);
-            // Copied, as `DiskRead::read` does, so a replayed record does not keep its whole segment.
-            let copy = |b: &SequencedBatch| {
-                let records: Vec<_> = b.records().iter().map(|r| Bytes::copy_from_slice(r)).collect();
-                SequencedBatch::new(asked.generation, b.first(), records).expect("read above")
-            };
-            scan.batches.iter().map(copy).collect()
+            scan.batches.into()
         });
         read.push((asked, batches));
     }
@@ -626,44 +867,93 @@ impl DiskStore {
                 by_key.entry(key).or_default().entry(generation).or_default().push((first, created, name, len));
             }
         }
+        struct OpenStream {
+            key: StreamKey,
+            generation: u64,
+            segments: VecDeque<(u64, u64, String, u64)>,
+            found: Found,
+            cut: bool,
+            ops: Vec<Op>,
+            truncated: u64,
+            truncated_bytes: u64,
+        }
+        let mut streams: Vec<OpenStream> = Vec::with_capacity(by_key.len());
         for (key, mut generations) in by_key {
             let Some((generation, mut segments)) = generations.pop_last() else { continue };
+            let mut ops = Vec::new();
             for (.., name, _) in generations.into_values().flatten() {
-                store.unwritten.push(Op::File(FileOp::Remove(name)));
+                ops.push(Op::File(FileOp::Remove(name)));
             }
             segments.sort();
             // The names prove the positions before the first segment, should every segment be cut.
             let last = segments.first().map_or(0, |s| s.0.saturating_sub(1));
-            let mut found = Found { generation, segments: Vec::new(), last };
-            let mut cut = false;
-            for (first, created, name, len) in segments {
-                if cut {
-                    store.stats.truncated_bytes += len;
-                    store.unwritten.push(Op::File(FileOp::Remove(name)));
-                    continue;
-                }
-                let data = Bytes::from(store.cfg.files.read(&name).await?);
-                let Scan { good, last, .. } = scan(&data, generation, first, found.last);
-                found.last = last;
-                if good < data.len() {
-                    cut = true;
-                    store.stats.truncated += 1;
-                    store.stats.truncated_bytes += (data.len() - good) as u64;
-                }
-                // The first stays, emptied, while nothing follows it: its name is the only proof of `last`.
-                if good == 0 && !found.segments.is_empty() {
-                    store.unwritten.push(Op::File(FileOp::Remove(name)));
-                } else {
-                    if good < data.len() {
-                        store.unwritten.push(Op::File(FileOp::Truncate(name, good as u64)));
+            let found = Found { generation, segments: Vec::new(), last };
+            streams.push(OpenStream {
+                key,
+                generation,
+                segments: segments.into(),
+                found,
+                cut: false,
+                ops,
+                truncated: 0,
+                truncated_bytes: 0,
+            });
+        }
+        for chunk in streams.chunks_mut(OPEN_READ_CONCURRENCY) {
+            loop {
+                let mut active = Vec::new();
+                let mut futs = Vec::new();
+                for (idx, st) in chunk.iter_mut().enumerate() {
+                    while let Some((first, created, name, len)) = st.segments.pop_front() {
+                        if st.cut {
+                            st.truncated_bytes += len;
+                            st.ops.push(Op::File(FileOp::Remove(name)));
+                            continue;
+                        }
+                        futs.push(store.cfg.files.read(&name));
+                        active.push((idx, first, created, name));
+                        break;
                     }
-                    found.segments.push(Segment { first, created_ms: Some(created), bytes: good as u64 });
+                }
+                if active.is_empty() {
+                    break;
+                }
+                let results = ReadBatch::new(futs).await;
+                for ((idx, first, created, name), data) in active.into_iter().zip(results) {
+                    let data = data?;
+                    let st = &mut chunk[idx];
+                    let (good, last) = scan_meta(&data, first, st.found.last);
+                    st.found.last = last;
+                    if good < data.len() {
+                        st.cut = true;
+                        st.truncated += 1;
+                        st.truncated_bytes += (data.len() - good) as u64;
+                    }
+                    // The first stays, emptied, while nothing follows it: its name is the only proof of `last`.
+                    if good == 0 && !st.found.segments.is_empty() {
+                        st.ops.push(Op::File(FileOp::Remove(name)));
+                    } else {
+                        if good < data.len() {
+                            st.ops.push(Op::File(FileOp::Truncate(name.clone(), good as u64)));
+                        }
+                        st.found.segments.push(Segment {
+                            first,
+                            created_ms: Some(created),
+                            name: Some(name),
+                            bytes: good as u64,
+                        });
+                    }
                 }
             }
+        }
+        for st in streams {
+            store.unwritten.extend(st.ops);
+            store.stats.truncated += st.truncated;
+            store.stats.truncated_bytes += st.truncated_bytes;
             // Shelved before any open takes it: followers behind the open replay from it as the open is heard.
-            store.shelf.index(&key, Some((generation, named(&key, generation, &found.segments))));
-            store.shelf.durable([(&key, found.last)]);
-            store.found.insert(key, found);
+            store.shelf.index(&st.key, Some((st.generation, named(&st.key, st.generation, &st.found.segments))));
+            store.shelf.durable([(&st.key, st.found.last)]);
+            store.found.insert(st.key, st.found);
         }
         Ok(store)
     }
@@ -847,22 +1137,33 @@ impl DiskStore {
             return Err(PublishError { error, returned: records });
         }
         if rolls {
-            durable.segments.push_back(Segment { first: durable.next, created_ms: None, bytes: 0 });
+            durable.segments.push_back(Segment { first: durable.next, created_ms: None, name: None, bytes: 0 });
         }
         if let Some(latest) = before {
-            let frame = frame(STATE, durable.next - 1, &latest);
-            self.stats.unwritten_bytes += frame.len();
-            durable.segments.back_mut().expect("rolled above").bytes += frame.len() as u64;
-            self.unwritten.push(Op::Append { key: key.clone(), id: durable.id, first: durable.next, frame });
+            let state_len = frame_len(&latest);
+            self.stats.unwritten_bytes += state_len;
+            durable.segments.back_mut().expect("rolled above").bytes += state_len as u64;
+            self.unwritten.push(Op::Append {
+                key: key.clone(),
+                id: durable.id,
+                first: durable.next,
+                len: state_len,
+                frame: PendingFrame::State(durable.next - 1, latest),
+            });
         }
-        let frame = frame(BATCH, durable.next, &records);
         let batch =
             SequencedBatch::new(durable.generation, durable.next, records).expect("checked above").traced(trace);
         let segment = durable.segments.back_mut().expect("rolled above");
-        segment.bytes += frame.len() as u64;
-        self.stats.unwritten_bytes += frame.len();
+        segment.bytes += bytes as u64;
+        self.stats.unwritten_bytes += bytes;
         durable.next = batch.last() + 1;
-        self.unwritten.push(Op::Append { key: key.clone(), id: durable.id, first: segment.first, frame });
+        self.unwritten.push(Op::Append {
+            key: key.clone(),
+            id: durable.id,
+            first: segment.first,
+            len: bytes,
+            frame: PendingFrame::Batch(batch.clone()),
+        });
         self.pending.push((key.clone(), durable.id, batch.clone()));
         Ok(batch.cursor())
     }
@@ -871,43 +1172,65 @@ impl DiskStore {
     /// most every [`RETAIN_EVERY`] it also removes the segments retention lets go.
     pub(crate) fn take(&mut self, now_ms: u64) -> Option<Vec<FileOp>> {
         let mut flush = self.flush.take().unwrap_or_default();
-        let mut appending: Option<(String, BytesMut)> = None;
+        // Coalesce non-adjacent appends to the same segment within one barrier epoch, preserving per-file FIFO order
+        // and deterministic first-seen file order. Each segment encodes all queued frames directly into one buffer.
+        let mut epoch_ops: Vec<(String, usize, Vec<PendingFrame>)> = Vec::new();
+        let mut epoch_idx: HashMap<(u64, u64), usize> = HashMap::new();
+        let flush_epoch = |ops: &mut Vec<FileOp>,
+                           epoch_ops: &mut Vec<(String, usize, Vec<PendingFrame>)>,
+                           epoch_idx: &mut HashMap<(u64, u64), usize>| {
+            for (name, total_len, frames) in epoch_ops.drain(..) {
+                let mut bytes = BytesMut::with_capacity(total_len);
+                for frame in &frames {
+                    match frame {
+                        PendingFrame::Batch(batch) => put_frame(&mut bytes, BATCH, batch.first(), batch.records()),
+                        PendingFrame::State(through, latest) => put_frame(&mut bytes, STATE, *through, latest),
+                    }
+                }
+                ops.push(FileOp::Append(name, bytes.freeze()));
+            }
+            epoch_idx.clear();
+        };
         let mut shelve = BTreeSet::new();
-        let append = |(name, bytes): (String, BytesMut)| FileOp::Append(name, bytes.freeze());
         for op in std::mem::take(&mut self.unwritten) {
             let op = match op {
                 Op::File(op) => op,
-                Op::Append { key, id, first, frame } => {
-                    let durable = self.streams.get_mut(&key).filter(|d| d.id == id);
-                    let generation = durable.as_ref().map_or(0, |d| d.generation);
-                    let Some(segment) = durable.and_then(|d| d.segments.iter_mut().find(|s| s.first == first)) else {
-                        self.stats.unwritten_bytes -= frame.len();
-                        continue;
+                Op::Append { key, id, first, len, frame } => {
+                    let at = match epoch_idx.get(&(id, first)).copied() {
+                        Some(at) => at,
+                        None => {
+                            let durable = self.streams.get_mut(&key).filter(|d| d.id == id);
+                            let generation = durable.as_ref().map_or(0, |d| d.generation);
+                            let Some(segment) =
+                                durable.and_then(|d| d.segments.iter_mut().rev().find(|s| s.first == first))
+                            else {
+                                self.stats.unwritten_bytes -= len;
+                                continue;
+                            };
+                            if segment.created_ms.is_none() {
+                                shelve.insert(key.clone());
+                            }
+                            let created_ms = now_ms.max(self.created_min);
+                            let name = segment.ensure_name(&key, generation, created_ms).to_owned();
+                            let at = epoch_ops.len();
+                            epoch_ops.push((name, 0, Vec::new()));
+                            epoch_idx.insert((id, first), at);
+                            at
+                        }
                     };
-                    if segment.created_ms.is_none() {
-                        shelve.insert(key.clone());
-                    }
-                    let name = segment_name(
-                        &key,
-                        generation,
-                        first,
-                        *segment.created_ms.get_or_insert(now_ms.max(self.created_min)),
-                    );
-                    flush.bytes += frame.len();
-                    match &mut appending {
-                        Some((last, bytes)) if *last == name => bytes.extend_from_slice(&frame),
-                        _ => flush.ops.extend(appending.replace((name, BytesMut::from(&frame[..]))).map(append)),
-                    }
+                    flush.bytes += len;
+                    epoch_ops[at].1 += len;
+                    epoch_ops[at].2.push(frame);
                     continue;
                 }
             };
-            flush.ops.extend(appending.take().map(append));
+            flush_epoch(&mut flush.ops, &mut epoch_ops, &mut epoch_idx);
             match op {
                 FileOp::Remove(name) => remove(&mut flush.ops, name),
                 op => flush.ops.push(op),
             }
         }
-        flush.ops.extend(appending.map(append));
+        flush_epoch(&mut flush.ops, &mut epoch_ops, &mut epoch_idx);
         flush.batches.append(&mut self.pending);
         // A wall clock stepped back would otherwise hold retention off for as long as the step.
         if now_ms >= self.retained_ms.saturating_add(RETAIN_EVERY.as_millis() as u64) || now_ms < self.retained_ms {

@@ -2,8 +2,11 @@
 //! appended since the last write. The design and the measurements behind it: spec/durable-log.md.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::ops::Bound;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::{fmt, io};
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -255,6 +258,11 @@ impl Key {
 
     /// The number of the last record of `epoch`.
     fn length(&self, epoch: u64) -> u64 {
+        if let Some(&(at, _)) = self.records.back()
+            && at.epoch == epoch
+        {
+            return at.seq;
+        }
         let i = self.records.partition_point(|(at, _)| at.epoch <= epoch);
         match i.checked_sub(1).map(|i| self.records[i].0) {
             Some(at) if at.epoch == epoch => at.seq,
@@ -317,34 +325,72 @@ impl Segment {
     }
 }
 
-/// A frame placed but not yet durable.
+/// One or more contiguous frames placed in a segment and not yet durable.
 #[derive(Clone, Debug)]
 struct Unwritten {
-    lsn: u64,
+    last_lsn: u64,
     segment: u64,
     offset: u64,
+    len: usize,
     frame: Queued,
 }
 
 #[derive(Clone, Debug)]
 enum Queued {
-    Frame(Bytes),
+    /// Encoded frames accumulated into one staging buffer (not yet in flight).
+    Buf(BytesMut),
+    /// Frozen bytes of frames taken by an in-flight or retried write.
+    Frozen(Bytes),
     /// A live frame of an old segment copied forward, read by the write that takes it.
-    Copy {
-        from: u64,
-        offset: u64,
-        len: u32,
-    },
+    Copy { from: u64, offset: u64, len: u32 },
 }
 
-impl Unwritten {
-    fn len(&self) -> usize {
-        match &self.frame {
-            Queued::Frame(frame) => frame.len(),
-            Queued::Copy { len, .. } => *len as usize,
-        }
+/// Polls a bounded batch of [`FileFuture`] reads concurrently and returns results in exact input order.
+/// Completes in one poll when all inner futures are immediately ready (e.g. `MemoryFiles`).
+struct ReadBatch {
+    slots: Vec<ReadSlot>,
+}
+
+enum ReadSlot {
+    Pending(FileFuture<Vec<u8>>),
+    Done(io::Result<Vec<u8>>),
+}
+
+impl ReadBatch {
+    fn new(futures: Vec<FileFuture<Vec<u8>>>) -> Self {
+        Self { slots: futures.into_iter().map(ReadSlot::Pending).collect() }
     }
 }
+
+impl Future for ReadBatch {
+    type Output = Vec<io::Result<Vec<u8>>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut ready = true;
+        for slot in &mut self.slots {
+            if let ReadSlot::Pending(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(out) => *slot = ReadSlot::Done(out),
+                    Poll::Pending => ready = false,
+                }
+            }
+        }
+        if !ready {
+            return Poll::Pending;
+        }
+        let out = self
+            .slots
+            .drain(..)
+            .map(|slot| match slot {
+                ReadSlot::Done(out) => out,
+                ReadSlot::Pending(_) => unreachable!("checked all ready"),
+            })
+            .collect();
+        Poll::Ready(out)
+    }
+}
+
+const OPEN_READ_CONCURRENCY: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 enum Slot {
@@ -463,9 +509,19 @@ impl Log {
                 log.stats.truncated_bytes += end;
                 log.discard = Some(name);
             }
-            for (first, name) in names {
-                let data = files.read(&name).await?;
-                log.load(first, name, &data, false)?;
+            for chunk in names.chunks(OPEN_READ_CONCURRENCY) {
+                if chunk.len() == 1 {
+                    let (first, name) = &chunk[0];
+                    let data = files.read(name).await?;
+                    log.load(*first, name.clone(), &data, false)?;
+                } else {
+                    let futs = chunk.iter().map(|(_, name)| files.read(name)).collect();
+                    let results = ReadBatch::new(futs).await;
+                    for ((first, name), data) in chunk.iter().zip(results) {
+                        let data = data?;
+                        log.load(*first, name.clone(), &data, false)?;
+                    }
+                }
             }
             if let Some((first, name, data)) = last {
                 log.load(first, name, &data, true)?;
@@ -514,13 +570,12 @@ impl Log {
         let mut at = HEADER as usize;
         while let Some(frame) = data.get(at..).and_then(Parsed::read).filter(|f| f.lsn == self.next) {
             let loc = Loc { lsn: self.next, offset: at as u64, len: frame.len as u32 };
-            let key = self.key_bytes(frame.key);
-            if let Some(s) = self.segments.get_mut(&first) {
+            if let Some((_, s)) = self.segments.iter_mut().next_back() {
                 s.end = (at + frame.len) as u64;
                 s.last = loc.lsn;
             }
             self.next += 1;
-            self.apply(key, Applied { kind: frame.kind, at: frame.at, fence: frame.fence(), loc });
+            self.apply_tail(frame.key, Applied { kind: frame.kind, at: frame.at, fence: frame.fence(), loc });
             at += frame.len;
         }
         let torn = data_end(at);
@@ -542,8 +597,20 @@ impl Log {
     /// Appends a record at the next number of `epoch` in `key`, raising its fence to `epoch`. Never waits: the record
     /// is durable once [`durable`](Self::durable) reaches the LSN returned. `Fenced` below the key's fence.
     pub fn append(&mut self, key: &[u8], epoch: u64, body: Bytes) -> Result<Appended, LogError> {
-        self.admit(key, body.len(), true)?;
+        let len = FRAME + key.len() + body.len();
+        if key.len() > MAX_KEY || body.len() > self.cfg.max_record {
+            return Err(LogError::TooLarge);
+        }
+        if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
+            return Err(LogError::Behind);
+        }
         let k = self.keys.get(key);
+        if k.is_none() && self.keys.len() >= self.cfg.max_keys {
+            return Err(LogError::Keys);
+        }
+        if self.live + len as u64 > self.cfg.max_bytes {
+            return Err(LogError::Full);
+        }
         let fence = k.map_or(0, |k| k.fence);
         if epoch < fence {
             return Err(LogError::Fenced { fence });
@@ -646,8 +713,8 @@ impl Log {
 
     /// Frames, places and indexes a change.
     fn push(&mut self, key: &[u8], kind: u8, at: Address, body: &[u8], fence: u64) -> u64 {
-        let frame = encode(self.next, kind, key, at, body);
-        let (lsn, len) = (self.next, frame.len() as u64);
+        let frame_len = FRAME + key.len() + body.len();
+        let (lsn, len) = (self.next, frame_len as u64);
         self.next += 1;
         let (segment, offset) = match self.segments.iter_mut().next_back() {
             Some((&first, s)) if s.end + len <= if s.size > 0 { s.size } else { self.cfg.segment_bytes } => {
@@ -675,57 +742,100 @@ impl Log {
                 (lsn, HEADER)
             }
         };
-        self.unwritten_bytes += frame.len();
-        self.unwritten.push_back(Unwritten { lsn, segment, offset, frame: Queued::Frame(frame) });
-        let key = self.key_bytes(key);
-        self.apply(key, Applied { kind, at, fence, loc: Loc { lsn, offset, len: len as u32 } });
+        if let Some(back) = self.unwritten.back_mut()
+            && back.segment == segment
+            && back.len + frame_len <= self.cfg.max_write_bytes
+            && let Queued::Buf(buf) = &mut back.frame
+        {
+            encode_into(buf, lsn, kind, key, at, body);
+            back.last_lsn = lsn;
+            back.len += frame_len;
+        } else {
+            let cap = frame_len.max(4096).min(self.cfg.max_write_bytes);
+            let mut buf = BytesMut::with_capacity(cap);
+            encode_into(&mut buf, lsn, kind, key, at, body);
+            self.unwritten.push_back(Unwritten {
+                last_lsn: lsn,
+                segment,
+                offset,
+                len: frame_len,
+                frame: Queued::Buf(buf),
+            });
+        }
+        self.unwritten_bytes += frame_len;
+        self.apply_tail(key, Applied { kind, at, fence, loc: Loc { lsn, offset, len: len as u32 } });
         lsn
     }
 
-    /// Counts a frame of `key` live, or no longer live: ended by the frame at LSN `by`.
-    fn mark(&mut self, key: &Bytes, k: &mut Key, loc: Loc, live: bool, by: u64) {
-        let len = u64::from(loc.len);
-        let Some((_, s)) = self.segments.range_mut(..=loc.lsn).next_back() else { return };
-        let Some(bytes) = s.keys.get_mut(key) else { return };
-        if live {
-            (s.live, *bytes, self.live, k.live_bytes) =
-                (s.live + len, *bytes + len, self.live + len, k.live_bytes + len);
-        } else {
-            debug_assert!(*bytes >= len && s.live >= len && k.live_bytes >= len, "a frame counted dead twice");
-            s.live = s.live.saturating_sub(len);
-            *bytes = bytes.saturating_sub(len);
-            self.live = self.live.saturating_sub(len);
-            k.live_bytes = k.live_bytes.saturating_sub(len);
-            s.killed = s.killed.max(by);
-        }
-    }
-
-    /// Takes a frame into the index, in LSN order: as it is appended, and on open.
-    fn apply(&mut self, key: Bytes, f: Applied) {
-        let mut k = self.keys.remove(&key).unwrap_or_default();
+    /// Takes a frame belonging to the tail segment into the index, in LSN order: as it is appended, and on open.
+    fn apply_tail(&mut self, key: &[u8], f: Applied) {
         let lsn = f.loc.lsn;
-        if let Some((_, s)) = self.segments.range_mut(..=lsn).next_back()
-            && !s.keys.contains_key(&key)
+        let len = u64::from(f.loc.len);
+        // Fast path for the common case: a RECORD appended in order to a key already indexed in the tail segment.
+        if f.kind == RECORD
+            && let Some((_, s)) = self.segments.iter_mut().next_back()
+            && let Some(seg_bytes) = s.keys.get_mut(key)
+            && let Some(k) = self.keys.get_mut(key)
         {
-            s.keys.insert(key.clone(), 0);
+            k.fence = k.fence.max(f.at.epoch);
+            if k.low().is_none_or(|low| f.at > low) {
+                if k.records.back().is_none_or(|(last, _)| f.at > *last) {
+                    k.records.push_back((f.at, f.loc));
+                    s.live += len;
+                    *seg_bytes += len;
+                    self.live += len;
+                    k.live_bytes += len;
+                    return;
+                }
+                match k.records.binary_search_by(|(at, _)| at.cmp(&f.at)) {
+                    Ok(i) => {
+                        let old = std::mem::replace(&mut k.records[i].1, f.loc);
+                        s.live += len;
+                        *seg_bytes += len;
+                        self.live += len;
+                        k.live_bytes += len;
+                        mark_dead(&mut self.segments, &mut self.live, key, k, old, lsn);
+                    }
+                    Err(i) => {
+                        k.records.insert(i, (f.at, f.loc));
+                        s.live += len;
+                        *seg_bytes += len;
+                        self.live += len;
+                        k.live_bytes += len;
+                    }
+                }
+            }
+            return;
+        }
+        let key_bytes = self.key_bytes(key);
+        let k = self.keys.entry(key_bytes.clone()).or_default();
+        if let Some((_, s)) = self.segments.iter_mut().next_back()
+            && !s.keys.contains_key(key)
+        {
+            s.keys.insert(key_bytes.clone(), 0);
             k.present += 1;
         }
         k.fence = k.fence.max(f.at.epoch).max(f.fence);
         let fresh = Meta { at: f.at, loc: f.loc, live: true };
         match f.kind {
             RECORD if k.low().is_none_or(|low| f.at > low) => {
-                match k.records.binary_search_by(|(at, _)| at.cmp(&f.at)) {
-                    // A copy forward of a record the log still holds.
-                    Ok(i) => {
-                        let old = std::mem::replace(&mut k.records[i].1, f.loc);
-                        self.mark(&key, &mut k, old, false, lsn);
-                        self.mark(&key, &mut k, f.loc, true, 0);
-                    }
-                    // An append at the end; on open, before it, a copy whose segment went, after the key's later
-                    // records.
-                    Err(i) => {
-                        k.records.insert(i, (f.at, f.loc));
-                        self.mark(&key, &mut k, f.loc, true, 0);
+                if k.records.back().is_none_or(|(last, _)| f.at > *last) {
+                    k.records.push_back((f.at, f.loc));
+                    mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
+                } else {
+                    match k.records.binary_search_by(|(at, _)| at.cmp(&f.at)) {
+                        // A copy forward of a record the log still holds.
+                        Ok(i) => {
+                            let old = std::mem::replace(&mut k.records[i].1, f.loc);
+                            mark_dead(&mut self.segments, &mut self.live, key, k, old, lsn);
+                            mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
+                        }
+                        // An append at the end; on open, before it, a copy whose segment went, after the key's later
+                        // records.
+                        Err(i) => {
+                            k.records.insert(i, (f.at, f.loc));
+                            mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
+                        }
                     }
                 }
             }
@@ -734,10 +844,10 @@ impl Log {
                 if let Some(old) = k.checkpoint.replace(fresh)
                     && old.live
                 {
-                    self.mark(&key, &mut k, old.loc, false, lsn);
+                    mark_dead(&mut self.segments, &mut self.live, key, k, old.loc, lsn);
                 }
-                self.mark(&key, &mut k, f.loc, true, 0);
-                self.cut_below(&key, &mut k, f.at, lsn);
+                mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
+                cut_below_in(&mut self.segments, &mut self.live, key, k, f.at, lsn);
             }
             TRIM | REMOVE => {
                 let remove = f.kind == REMOVE;
@@ -747,51 +857,32 @@ impl Log {
                     if let Some(old) = k.trim.replace(Meta { live: !remove, ..fresh })
                         && old.live
                     {
-                        self.mark(&key, &mut k, old.loc, false, lsn);
+                        mark_dead(&mut self.segments, &mut self.live, key, k, old.loc, lsn);
                     }
                     if !remove {
-                        self.mark(&key, &mut k, f.loc, true, 0);
+                        mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
                     }
                     k.removed = remove;
                     if remove {
                         k.tomb = Some(f.loc);
                         for meta in [k.checkpoint.take(), k.fence_frame.take()].into_iter().flatten() {
                             if meta.live {
-                                self.mark(&key, &mut k, meta.loc, false, lsn);
+                                mark_dead(&mut self.segments, &mut self.live, key, k, meta.loc, lsn);
                             }
                         }
                     }
-                    self.cut_below(&key, &mut k, f.at, lsn);
+                    cut_below_in(&mut self.segments, &mut self.live, key, k, f.at, lsn);
                 }
             }
             FENCE if k.fence_frame.is_none_or(|m| f.at.epoch >= m.at.epoch) => {
                 if let Some(old) = k.fence_frame.replace(fresh)
                     && old.live
                 {
-                    self.mark(&key, &mut k, old.loc, false, lsn);
+                    mark_dead(&mut self.segments, &mut self.live, key, k, old.loc, lsn);
                 }
-                self.mark(&key, &mut k, f.loc, true, 0);
+                mark_live_tail(&mut self.segments, &mut self.live, key, k, len);
             }
             _ => {}
-        }
-        self.keys.insert(key, k);
-    }
-
-    /// The records at or before `at` go, and a trim the checkpoint covers.
-    fn cut_below(&mut self, key: &Bytes, k: &mut Key, at: Address, by: u64) {
-        while let Some(&(record, loc)) = k.records.front()
-            && record <= at
-        {
-            k.records.pop_front();
-            self.mark(key, k, loc, false, by);
-        }
-        if let (Some(trim), Some(checkpoint)) = (k.trim, k.checkpoint)
-            && checkpoint.at >= trim.at
-        {
-            if trim.live {
-                self.mark(key, k, trim.loc, false, by);
-            }
-            (k.trim, k.removed) = (None, false);
         }
     }
 
@@ -817,7 +908,11 @@ impl Log {
                 before.push(FileOp::Truncate(segment_name(&self.cfg.name, s.first), s.written));
             }
         }
-        let (mut frames, mut taken, mut reads) = (None, None, Vec::new());
+        enum WritePayload {
+            Ready(Bytes),
+            WithCopies(BytesMut, Vec<CopyRead>),
+        }
+        let (mut frames, mut taken) = (None, None);
         if let Some(segment) = target
             && let Some(s) = self.segments.get_mut(&segment)
         {
@@ -826,34 +921,89 @@ impl Log {
                 s.created_ms = now_ms.max(1);
             }
             let start = if s.made { s.written } else { 0 };
-            let mut buf = BytesMut::new();
-            if !s.made {
-                buf.put_slice(&Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes());
-            }
-            let (mut end, mut lsn) = (start, None::<u64>);
+            let header_len = if s.made { 0 } else { HEADER as usize };
+            let (mut count, mut frames_bytes, mut end, mut lsn, mut has_copy) = (0usize, 0usize, start, None, false);
             for u in self.unwritten.iter().take_while(|u| u.segment == segment) {
-                if end > start && buf.len() + u.len() > self.cfg.max_write_bytes + HEADER as usize {
+                if count > 0 && header_len + frames_bytes + u.len > self.cfg.max_write_bytes + HEADER as usize {
                     break;
                 }
-                match &u.frame {
-                    Queued::Frame(frame) => buf.put_slice(frame),
-                    Queued::Copy { from, offset, len } => {
-                        reads.push(CopyRead { at: buf.len(), from: *from, offset: *offset, len: *len, lsn: u.lsn });
-                        buf.put_bytes(0, *len as usize);
-                    }
+                if matches!(u.frame, Queued::Copy { .. }) {
+                    has_copy = true;
                 }
-                (end, lsn) = (u.offset + u.len() as u64, Some(u.lsn));
+                frames_bytes += u.len;
+                end = u.offset + u.len as u64;
+                lsn = Some(u.last_lsn);
+                count += 1;
             }
             // Of the bytes from `start`, those before `filled` are on disk and written over; the rest are appended, and
             // in a zero-filled segment they go on as zeros `fill_ahead` past the frames, so no write fills it whole.
             let filled = if s.cut { start } else { s.filled.max(start) };
             let to = if s.size > 0 && end > filled { s.size.min(end.saturating_add(self.cfg.fill_ahead)) } else { end };
-            buf.resize((to - start) as usize, 0);
+            let total = (to - start) as usize;
+            let payload = if s.made && count == 1 && !has_copy {
+                let u = &mut self.unwritten[0];
+                let data = match &mut u.frame {
+                    Queued::Buf(buf) => {
+                        if total > frames_bytes {
+                            buf.resize(total, 0);
+                            let full = buf.split().freeze();
+                            u.frame = Queued::Frozen(full.slice(..frames_bytes));
+                            full
+                        } else {
+                            let frozen = buf.split().freeze();
+                            u.frame = Queued::Frozen(frozen.clone());
+                            frozen
+                        }
+                    }
+                    Queued::Frozen(data) => {
+                        if total > frames_bytes {
+                            let mut buf = BytesMut::with_capacity(total);
+                            buf.put_slice(data);
+                            buf.resize(total, 0);
+                            buf.freeze()
+                        } else {
+                            data.clone()
+                        }
+                    }
+                    Queued::Copy { .. } => unreachable!("checked !has_copy"),
+                };
+                WritePayload::Ready(data)
+            } else {
+                let mut buf = BytesMut::with_capacity(total);
+                let mut reads = Vec::new();
+                if !s.made {
+                    buf.put_slice(
+                        &Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes(),
+                    );
+                }
+                for u in self.unwritten.iter_mut().take(count) {
+                    match &mut u.frame {
+                        Queued::Buf(b) => {
+                            let frozen = b.split().freeze();
+                            buf.put_slice(&frozen);
+                            u.frame = Queued::Frozen(frozen);
+                        }
+                        Queued::Frozen(b) => buf.put_slice(b),
+                        Queued::Copy { from, offset, len } => {
+                            reads.push(CopyRead {
+                                at: buf.len(),
+                                from: *from,
+                                offset: *offset,
+                                len: *len,
+                                lsn: u.last_lsn,
+                            });
+                            buf.put_bytes(0, *len as usize);
+                        }
+                    }
+                }
+                buf.resize(total, 0);
+                if reads.is_empty() { WritePayload::Ready(buf.freeze()) } else { WritePayload::WithCopies(buf, reads) }
+            };
             if s.cut {
                 before.push(FileOp::Truncate(name.clone(), start));
             }
             taken = lsn.map(|lsn| (lsn, segment, end, filled.max(to)));
-            frames = Some((name, start, (filled.min(to) - start) as usize, buf));
+            frames = Some((name, start, (filled.min(to) - start) as usize, payload));
         }
         let upto = taken.map_or(self.durable, |(lsn, ..)| lsn);
         let removes: Vec<u64> = self
@@ -870,9 +1020,14 @@ impl Log {
         let (files, log) = (self.files.clone(), self.cfg.name.clone());
         Some(Box::pin(async move {
             let mut ops = before;
-            if let Some((name, start, over, mut buf)) = frames {
-                copy_forward(&*files, &log, &mut buf, &reads).await?;
-                let data = buf.freeze();
+            if let Some((name, start, over, payload)) = frames {
+                let data = match payload {
+                    WritePayload::Ready(data) => data,
+                    WritePayload::WithCopies(mut buf, reads) => {
+                        copy_forward(&*files, &log, &mut buf, &reads).await?;
+                        buf.freeze()
+                    }
+                };
                 if over > 0 {
                     ops.push(FileOp::Write(name.clone(), start, data.slice(..over)));
                 }
@@ -953,7 +1108,7 @@ impl Log {
                 }
             }
             let frame = Queued::Copy { from: oldest, offset: from.offset, len: from.len };
-            self.unwritten.push_back(Unwritten { lsn, segment: head, offset, frame });
+            self.unwritten.push_back(Unwritten { last_lsn: lsn, segment: head, offset, len: len as usize, frame });
             self.unwritten_bytes += len as usize;
             self.copies.push(Copied { key, slot, from, to: Loc { lsn, offset, len: from.len } });
         }
@@ -977,9 +1132,9 @@ impl Log {
                         (s.made, s.cut, s.written, s.filled) = (true, false, end, filled);
                     }
                     while let Some(u) = self.unwritten.front()
-                        && u.lsn <= last
+                        && u.last_lsn <= last
                     {
-                        self.unwritten_bytes -= u.len();
+                        self.unwritten_bytes -= u.len;
                         self.unwritten.pop_front();
                     }
                     self.durable = last;
@@ -1009,7 +1164,7 @@ impl Log {
     }
 
     fn copied(&mut self, copy: Copied) {
-        let Some(mut k) = self.keys.remove(&copy.key) else { return };
+        let Some(k) = self.keys.get_mut(&copy.key) else { return };
         let moved = |meta: &mut Option<Meta>| match meta {
             Some(m) if m.live && m.loc == copy.from => {
                 m.loc = copy.to;
@@ -1031,10 +1186,9 @@ impl Log {
         };
         if moved {
             self.stats.copied_bytes += u64::from(copy.to.len);
-            self.mark(&copy.key, &mut k, copy.from, false, copy.to.lsn);
-            self.mark(&copy.key, &mut k, copy.to, true, 0);
+            mark_dead(&mut self.segments, &mut self.live, &copy.key, k, copy.from, copy.to.lsn);
+            mark_live(&mut self.segments, &mut self.live, &copy.key, k, copy.to);
         }
-        self.keys.insert(copy.key, k);
     }
 
     fn drop_segment(&mut self, first: u64) {
@@ -1092,55 +1246,85 @@ impl Log {
     /// once, and only the key's frames and the gaps under 64 KiB between them. `NotFound` when a write removed a
     /// segment meanwhile: read again. `InvalidData` for a frame that does not read back.
     pub fn read(&self, key: &[u8], from: Address, max_bytes: usize) -> FileFuture<Vec<Entry>> {
+        let Some((key_bytes, k)) = self.keys.get_key_value(key) else {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        };
         // Each entry's segment, place, kind and address.
         let mut plan: Vec<(u64, Loc, u8, Address)> = Vec::new();
-        if let Some(k) = self.keys.get(key) {
-            let mut used = 0usize;
-            let segment = |loc: &Loc| self.segments.range(..=loc.lsn).next_back().map_or(0, |(first, _)| *first);
-            if let Some(c) = k.checkpoint.filter(|c| from <= c.at) {
-                if c.loc.lsn > self.durable {
-                    return Box::pin(std::future::ready(Ok(Vec::new())));
-                }
-                plan.push((segment(&c.loc), c.loc, CHECKPOINT, c.at));
-                used += c.loc.len as usize;
+        let mut used = 0usize;
+        let mut cached_seg: Option<(u64, u64)> = None;
+        let mut segment_of = |loc: &Loc| -> u64 {
+            if let Some((first, last)) = cached_seg
+                && loc.lsn >= first
+                && loc.lsn <= last
+            {
+                return first;
             }
-            let start = k.records.partition_point(|(at, _)| *at < from);
-            for (at, loc) in k.records.range(start..) {
-                if loc.lsn > self.durable || !plan.is_empty() && used + loc.len as usize > max_bytes {
-                    break;
+            match self.segments.range(..=loc.lsn).next_back() {
+                Some((&first, s)) => {
+                    cached_seg = Some((first, s.last));
+                    first
                 }
-                plan.push((segment(loc), *loc, RECORD, *at));
-                used += loc.len as usize;
+                None => 0,
             }
+        };
+        if let Some(c) = k.checkpoint.filter(|c| from <= c.at) {
+            if c.loc.lsn > self.durable {
+                return Box::pin(std::future::ready(Ok(Vec::new())));
+            }
+            plan.push((segment_of(&c.loc), c.loc, CHECKPOINT, c.at));
+            used += c.loc.len as usize;
         }
-        let (files, key, log) = (self.files.clone(), Bytes::copy_from_slice(key), self.cfg.name.clone());
+        let start = k.records.partition_point(|(at, _)| *at < from);
+        for (at, loc) in k.records.range(start..) {
+            if loc.lsn > self.durable || !plan.is_empty() && used + loc.len as usize > max_bytes {
+                break;
+            }
+            plan.push((segment_of(loc), *loc, RECORD, *at));
+            used += loc.len as usize;
+        }
+        if plan.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let (files, key, log) = (self.files.clone(), key_bytes.clone(), self.cfg.name.clone());
         Box::pin(async move {
-            let mut entries = Vec::with_capacity(plan.len());
+            let mut runs = Vec::new();
             let mut i = 0;
             while i < plan.len() {
                 let (segment, start, end, j) = read_run(&plan, i, |(segment, loc, ..)| (*segment, loc.offset, loc.len));
-                let name = segment_name(&log, segment);
-                let data = Bytes::from(files.read_range(&name, start, (end - start) as usize).await?);
-                for (_, loc, kind, at) in &plan[i..j] {
-                    let offset = (loc.offset - start) as usize;
-                    let frame = data
-                        .get(offset..)
-                        .and_then(Parsed::read)
-                        .filter(|f| f.len == loc.len as usize && f.lsn == loc.lsn && f.kind == *kind)
-                        .filter(|f| f.key == key && f.at == *at)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("{name}: a frame that does not read back at offset {}", loc.offset),
-                            )
-                        })?;
-                    let body = data.slice_ref(frame.body);
-                    entries.push(match *kind {
-                        CHECKPOINT => Entry::Checkpoint { through: *at, state: body },
-                        _ => Entry::Record { at: *at, body },
-                    });
-                }
+                runs.push((segment, start, end, i, j));
                 i = j;
+            }
+            let mut entries = Vec::with_capacity(plan.len());
+            let mut last_seg: Option<(u64, String)> = None;
+            let mut seg_name = |segment: u64| -> String {
+                if let Some((prev, name)) = &last_seg
+                    && *prev == segment
+                {
+                    return name.clone();
+                }
+                let name = segment_name(&log, segment);
+                last_seg = Some((segment, name.clone()));
+                name
+            };
+            if runs.len() == 1 {
+                let (segment, start, end, i, j) = runs[0];
+                let name = seg_name(segment);
+                let data = Bytes::from(files.read_range(&name, start, (end - start) as usize).await?);
+                decode_read_run(&data, &name, start, &plan[i..j], &key, &mut entries)?;
+                return Ok(entries);
+            }
+            let mut ranges = Vec::with_capacity(runs.len());
+            let mut names = Vec::with_capacity(runs.len());
+            for &(segment, start, end, ..) in &runs {
+                let name = seg_name(segment);
+                ranges.push((name.clone(), start, (end - start) as usize));
+                names.push(name);
+            }
+            let buffers = files.read_ranges(ranges).await?;
+            for ((&(_, start, _, i, j), name), data) in runs.iter().zip(names).zip(buffers) {
+                let data = Bytes::from(data);
+                decode_read_run(&data, &name, start, &plan[i..j], &key, &mut entries)?;
             }
             Ok(entries)
         })
@@ -1238,9 +1422,93 @@ async fn copy_forward(files: &dyn Files, log: &str, buf: &mut BytesMut, reads: &
     Ok(())
 }
 
+fn mark_live_tail(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, len: u64) {
+    let Some((_, s)) = segments.iter_mut().next_back() else { return };
+    let Some(bytes) = s.keys.get_mut(key) else { return };
+    (s.live, *bytes, *live, k.live_bytes) = (s.live + len, *bytes + len, *live + len, k.live_bytes + len);
+}
+
+fn mark_live(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, loc: Loc) {
+    let len = u64::from(loc.len);
+    let Some((_, s)) = segments.range_mut(..=loc.lsn).next_back() else { return };
+    let Some(bytes) = s.keys.get_mut(key) else { return };
+    (s.live, *bytes, *live, k.live_bytes) = (s.live + len, *bytes + len, *live + len, k.live_bytes + len);
+}
+
+fn mark_dead(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, loc: Loc, by: u64) {
+    let len = u64::from(loc.len);
+    let Some((_, s)) = segments.range_mut(..=loc.lsn).next_back() else { return };
+    let Some(bytes) = s.keys.get_mut(key) else { return };
+    debug_assert!(*bytes >= len && s.live >= len && k.live_bytes >= len, "a frame counted dead twice");
+    s.live = s.live.saturating_sub(len);
+    *bytes = bytes.saturating_sub(len);
+    *live = live.saturating_sub(len);
+    k.live_bytes = k.live_bytes.saturating_sub(len);
+    s.killed = s.killed.max(by);
+}
+
+/// The records at or before `at` go, and a trim the checkpoint covers.
+fn cut_below_in(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, at: Address, by: u64) {
+    while let Some(&(record, loc)) = k.records.front()
+        && record <= at
+    {
+        k.records.pop_front();
+        mark_dead(segments, live, key, k, loc, by);
+    }
+    if let (Some(trim), Some(checkpoint)) = (k.trim, k.checkpoint)
+        && checkpoint.at >= trim.at
+    {
+        if trim.live {
+            mark_dead(segments, live, key, k, trim.loc, by);
+        }
+        (k.trim, k.removed) = (None, false);
+    }
+}
+
+fn decode_read_run(
+    data: &Bytes,
+    name: &str,
+    start: u64,
+    items: &[(u64, Loc, u8, Address)],
+    key: &Bytes,
+    entries: &mut Vec<Entry>,
+) -> io::Result<()> {
+    for (_, loc, kind, at) in items {
+        let offset = (loc.offset - start) as usize;
+        let frame = data
+            .get(offset..)
+            .and_then(Parsed::read)
+            .filter(|f| f.len == loc.len as usize && f.lsn == loc.lsn && f.kind == *kind)
+            .filter(|f| f.key == key && f.at == *at)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{name}: a frame that does not read back at offset {}", loc.offset),
+                )
+            })?;
+        let body = data.slice_ref(frame.body);
+        entries.push(match *kind {
+            CHECKPOINT => Entry::Checkpoint { through: *at, state: body },
+            _ => Entry::Record { at: *at, body },
+        });
+    }
+    Ok(())
+}
+
 /// Where the last non-zero byte after `from` ends.
 fn data_end(data: &[u8], from: usize) -> Option<usize> {
-    data.get(from..).and_then(|d| d.iter().rposition(|b| *b != 0)).map(|p| from + p + 1)
+    let slice = data.get(from..)?;
+    let mut end = slice.len();
+    while end >= 8 {
+        if slice[end - 8..end] != [0u8; 8] {
+            break;
+        }
+        end -= 8;
+    }
+    while end > 0 && slice[end - 1] == 0 {
+        end -= 1;
+    }
+    (end > 0).then_some(from + end)
 }
 
 fn segment_name(name: &str, first: u64) -> String {
@@ -1292,8 +1560,9 @@ fn le64(data: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
 }
 
-fn encode(lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) -> Bytes {
-    let mut f = BytesMut::with_capacity(FRAME + key.len() + body.len());
+fn encode_into(f: &mut BytesMut, lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) {
+    let start = f.len();
+    f.reserve(FRAME + key.len() + body.len());
     f.put_u32_le((AFTER_CRC + key.len() + body.len()) as u32);
     f.put_u32_le(0);
     f.put_u64_le(lsn);
@@ -1303,8 +1572,14 @@ fn encode(lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) -> Bytes {
     f.put_u64_le(at.seq);
     f.put_slice(key);
     f.put_slice(body);
-    let crc = crc32(&f[8..]);
-    f[4..8].copy_from_slice(&crc.to_le_bytes());
+    let crc = crc32(&f[start + 8..]);
+    f[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[cfg(test)]
+fn encode(lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) -> Bytes {
+    let mut f = BytesMut::with_capacity(FRAME + key.len() + body.len());
+    encode_into(&mut f, lsn, kind, key, at, body);
     f.freeze()
 }
 

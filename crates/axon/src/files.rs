@@ -42,6 +42,21 @@ pub trait Files: Send + Sync {
         })
     }
 
+    /// Reads several `(name, offset, len)` ranges in order, synced first as `read_range` is. `OsFiles` executes the
+    /// whole batch in one blocking call to amortize thread handoff overhead.
+    #[doc(hidden)]
+    fn read_ranges(&self, ranges: Vec<(String, u64, usize)>) -> FileFuture<Vec<Vec<u8>>> {
+        let futs: Vec<FileFuture<Vec<u8>>> =
+            ranges.into_iter().map(|(name, offset, len)| self.read_range(&name, offset, len)).collect();
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(futs.len());
+            for fut in futs {
+                out.push(fut.await?);
+            }
+            Ok(out)
+        })
+    }
+
     /// The ops in order, all durable once it returns `Ok`.
     ///
     /// What it appends or writes before a `Remove`, `Truncate` or `Replace` is synced before that op takes effect, so
@@ -74,8 +89,8 @@ pub enum FileOp {
     Write(String, u64, Bytes),
 }
 
-const CRC: [u32; 256] = {
-    let mut table = [0u32; 256];
+static CRC_TABLES: [[u32; 256]; 16] = {
+    let mut tables = [[0u32; 256]; 16];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -84,15 +99,65 @@ const CRC: [u32; 256] = {
             c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 16 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// CRC-32 (IEEE), as zlib has it: what the stores' frames carry, so a torn or rotten tail is told from a record.
 pub fn crc32(data: &[u8]) -> u32 {
-    !data.iter().fold(!0u32, |c, b| CRC[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8))
+    let mut c = !0u32;
+    let (chunks, mut rest) = data.as_chunks::<16>();
+    for chunk in chunks {
+        let w0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ c;
+        let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let w2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let w3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        c = CRC_TABLES[15][(w0 & 0xff) as usize]
+            ^ CRC_TABLES[14][((w0 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[13][((w0 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[12][(w0 >> 24) as usize]
+            ^ CRC_TABLES[11][(w1 & 0xff) as usize]
+            ^ CRC_TABLES[10][((w1 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[9][((w1 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[8][(w1 >> 24) as usize]
+            ^ CRC_TABLES[7][(w2 & 0xff) as usize]
+            ^ CRC_TABLES[6][((w2 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[5][((w2 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[4][(w2 >> 24) as usize]
+            ^ CRC_TABLES[3][(w3 & 0xff) as usize]
+            ^ CRC_TABLES[2][((w3 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[1][((w3 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[0][(w3 >> 24) as usize];
+    }
+    if let Some((head, tail)) = rest.split_at_checked(8) {
+        let w0 = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) ^ c;
+        let w1 = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        c = CRC_TABLES[7][(w0 & 0xff) as usize]
+            ^ CRC_TABLES[6][((w0 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[5][((w0 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[4][(w0 >> 24) as usize]
+            ^ CRC_TABLES[3][(w1 & 0xff) as usize]
+            ^ CRC_TABLES[2][((w1 >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[1][((w1 >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[0][(w1 >> 24) as usize];
+        rest = tail;
+    }
+    for &b in rest {
+        c = CRC_TABLES[0][((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
 }
 
 /// The bytes a `Write` of `len` at `offset` covers in a file of `file_len`: `InvalidInput` past its end.
@@ -168,7 +233,278 @@ pub struct OsFiles(Arc<Dir>);
 #[cfg(feature = "system")]
 struct Dir {
     path: std::path::PathBuf,
-    lock: Mutex<Option<std::fs::File>>,
+    lock: Mutex<Option<DirLock>>,
+    cache: Mutex<FdCache>,
+    sync_pool: SyncPool,
+}
+
+#[cfg(feature = "system")]
+struct DirLock {
+    _lock: std::fs::File,
+    dir: Arc<std::fs::File>,
+}
+
+/// Bounded open-file cache and synced-file tracker for one [`OsFiles`] directory.
+///
+/// The FD count stays well under typical `RLIMIT_NOFILE` limits, while `synced` tracks names whose bytes are known
+/// durable in this instance (invalidated before any mutation and on any error) so repeated reads skip redundant
+/// `fdatasync` calls without weakening crash-recovery reads of files left by a prior process.
+#[cfg(feature = "system")]
+const MAX_CACHED_FDS: usize = 512;
+#[cfg(feature = "system")]
+const MAX_SYNCED_NAMES: usize = 16_384;
+
+#[cfg(feature = "system")]
+#[derive(Default)]
+struct CachedFds {
+    /// Opened `read(true).append(true)` for `FileOp::Append` (and usable by `read_at` on Unix).
+    append: Option<Arc<std::fs::File>>,
+    /// Opened `read(true).write(true)` for `FileOp::Write` (and usable by `read_at` on Unix).
+    rw: Option<Arc<std::fs::File>>,
+    /// Opened read-only for `read` / `read_range` when no write handle is cached.
+    ro: Option<Arc<std::fs::File>>,
+    last_used: u64,
+}
+
+#[cfg(feature = "system")]
+impl CachedFds {
+    fn fd_count(&self) -> usize {
+        usize::from(self.append.is_some()) + usize::from(self.rw.is_some()) + usize::from(self.ro.is_some())
+    }
+}
+
+#[cfg(feature = "system")]
+#[derive(Default)]
+struct FdCache {
+    entries: std::collections::HashMap<String, CachedFds>,
+    lru: std::collections::VecDeque<(String, u64)>,
+    tick: u64,
+    open_fds: usize,
+    synced: std::collections::HashSet<String>,
+    /// Active `apply` calls currently mutating each file: while non-zero, reads never mark it synced.
+    active_writers: std::collections::HashMap<String, u32>,
+    /// Bumped before any mutation so a concurrent read's `sync_data` never records stale state.
+    mutation_epoch: u64,
+}
+
+#[cfg(feature = "system")]
+impl FdCache {
+    fn compact_lru_if_needed(&mut self) {
+        if self.lru.len() > MAX_CACHED_FDS * 4 {
+            let entries = &self.entries;
+            self.lru.retain(|(name, tick)| entries.get(name).is_some_and(|e| e.last_used == *tick));
+        }
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.open_fds >= MAX_CACHED_FDS {
+            let Some((name, tick)) = self.lru.pop_front() else {
+                self.clear_fds();
+                return;
+            };
+            if self.entries.get(&name).is_some_and(|e| e.last_used == tick)
+                && let Some(removed) = self.entries.remove(&name)
+            {
+                self.open_fds = self.open_fds.saturating_sub(removed.fd_count());
+            }
+        }
+    }
+
+    fn clear_fds(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.open_fds = 0;
+    }
+
+    #[cfg(unix)]
+    fn get_readable(&self, name: &str) -> Option<Arc<std::fs::File>> {
+        let entry = self.entries.get(name)?;
+        entry.rw.as_ref().or(entry.append.as_ref()).or(entry.ro.as_ref()).map(Arc::clone)
+    }
+
+    #[cfg(unix)]
+    fn get_append(&self, name: &str) -> Option<Arc<std::fs::File>> {
+        self.entries.get(name)?.append.as_ref().map(Arc::clone)
+    }
+
+    #[cfg(unix)]
+    fn get_rw(&self, name: &str) -> Option<Arc<std::fs::File>> {
+        self.entries.get(name)?.rw.as_ref().map(Arc::clone)
+    }
+
+    #[cfg(unix)]
+    fn insert_ro(&mut self, name: String, file: Arc<std::fs::File>) {
+        if let Some(entry) = self.entries.get_mut(&name) {
+            if entry.rw.is_some() || entry.append.is_some() || entry.ro.is_some() {
+                return;
+            }
+            entry.ro = Some(file);
+            self.open_fds += 1;
+            return;
+        }
+        self.evict_if_needed();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(name.clone(), CachedFds { ro: Some(file), last_used: tick, ..CachedFds::default() });
+        self.lru.push_back((name, tick));
+        self.open_fds += 1;
+        self.compact_lru_if_needed();
+    }
+
+    #[cfg(unix)]
+    fn insert_append(&mut self, name: &str, file: Arc<std::fs::File>) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            let before = entry.fd_count();
+            entry.append = Some(file);
+            entry.ro = None;
+            let after = entry.fd_count();
+            self.open_fds = self.open_fds + after - before;
+            return;
+        }
+        self.evict_if_needed();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let owned = name.to_owned();
+        self.entries.insert(owned.clone(), CachedFds { append: Some(file), last_used: tick, ..CachedFds::default() });
+        self.lru.push_back((owned, tick));
+        self.open_fds += 1;
+        self.compact_lru_if_needed();
+    }
+
+    #[cfg(unix)]
+    fn insert_rw(&mut self, name: &str, file: Arc<std::fs::File>) {
+        if let Some(entry) = self.entries.get_mut(name) {
+            let before = entry.fd_count();
+            entry.rw = Some(file);
+            entry.ro = None;
+            let after = entry.fd_count();
+            self.open_fds = self.open_fds + after - before;
+            return;
+        }
+        self.evict_if_needed();
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let owned = name.to_owned();
+        self.entries.insert(owned.clone(), CachedFds { rw: Some(file), last_used: tick, ..CachedFds::default() });
+        self.lru.push_back((owned, tick));
+        self.open_fds += 1;
+        self.compact_lru_if_needed();
+    }
+
+    fn begin_write(&mut self, name: &str) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.synced.remove(name);
+        *self.active_writers.entry(name.to_owned()).or_insert(0) += 1;
+    }
+
+    fn end_write(&mut self, name: &str, synced: bool) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        let idle = match self.active_writers.get_mut(name) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.active_writers.remove(name);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if idle && synced {
+            self.mark_synced_inner(name);
+        } else {
+            self.synced.remove(name);
+        }
+    }
+
+    fn is_writing(&self, name: &str) -> bool {
+        self.active_writers.contains_key(name)
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
+        self.synced.remove(name);
+        if let Some(removed) = self.entries.remove(name) {
+            self.open_fds = self.open_fds.saturating_sub(removed.fd_count());
+        }
+    }
+
+    fn mark_synced_inner(&mut self, name: &str) {
+        if self.synced.len() >= MAX_SYNCED_NAMES && !self.synced.contains(name) {
+            self.synced.clear();
+        }
+        self.synced.insert(name.to_owned());
+    }
+
+    fn mark_synced_from_read(&mut self, name: &str, epoch: u64) {
+        if self.mutation_epoch == epoch && !self.is_writing(name) {
+            self.mark_synced_inner(name);
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+fn open_with_retry<T>(cache: &Mutex<FdCache>, mut open: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match open() {
+        Err(e) if matches!(e.raw_os_error(), Some(23 | 24)) => {
+            let had_fds = {
+                let mut c = cache.lock();
+                let had = c.open_fds > 0;
+                c.clear_fds();
+                had
+            };
+            if had_fds { open() } else { Err(e) }
+        }
+        other => other,
+    }
+}
+
+#[cfg(all(feature = "system", unix))]
+fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !bytes.is_empty() {
+        match file.write_at(bytes, offset) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => {
+                bytes = &bytes[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "system", unix))]
+fn read_range_at(file: &std::fs::File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let target = if len <= 64 << 10 {
+        len
+    } else {
+        let left = file.metadata()?.len().saturating_sub(offset);
+        left.min(len as u64) as usize
+    };
+    if target == 0 {
+        return Ok(Vec::new());
+    }
+    let mut data = vec![0u8; target];
+    let mut got = 0;
+    while got < target {
+        let Some(at) = offset.checked_add(got as u64) else { break };
+        match file.read_at(&mut data[got..], at) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    data.truncate(got);
+    Ok(data)
 }
 
 #[cfg(feature = "system")]
@@ -179,60 +515,149 @@ const REPLACING: &str = ".replacing.";
 #[cfg(feature = "system")]
 impl OsFiles {
     pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
-        Self(Arc::new(Dir { path: dir.into(), lock: Mutex::new(None) }))
+        Self(Arc::new(Dir::new(dir.into())))
     }
 
+    #[cfg(test)]
     fn apply_now(dir: &std::path::Path, ops: &[FileOp]) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let mut write = Batch { dir, appended: Vec::new(), written: Vec::new(), created: false, removed: false };
-        let result = ops.iter().try_for_each(|op| write.op(op)).and_then(|()| write.sync(true));
-        if result.is_err() {
-            for appended in &write.appended {
-                let _ = appended.file.set_len(appended.before);
-            }
-        }
-        result
+        let temp = Dir::new(dir.to_path_buf());
+        temp.apply_ops(ops, None)
     }
 }
 
 #[cfg(feature = "system")]
 impl Dir {
-    fn lock(&self) -> io::Result<()> {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, lock: Mutex::new(None), cache: Mutex::new(FdCache::default()), sync_pool: SyncPool::new() }
+    }
+
+    fn lock(&self) -> io::Result<Arc<std::fs::File>> {
         let mut lock = self.lock.lock();
-        if lock.is_none() {
-            std::fs::create_dir_all(&self.path)?;
-            let file =
-                std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(LOCK))?;
-            file.try_lock().map_err(|e| match e {
-                std::fs::TryLockError::WouldBlock => io::Error::new(
-                    io::ErrorKind::ResourceBusy,
-                    format!("{} is in use by another store", self.path.display()),
-                ),
-                std::fs::TryLockError::Error(e) => e,
-            })?;
-            // No write of this `OsFiles` has begun: each takes the lock first.
-            for entry in std::fs::read_dir(&self.path)? {
-                let name = entry?.file_name();
-                if name.to_str().is_some_and(|n| n.starts_with(REPLACING)) {
-                    std::fs::remove_file(self.path.join(name))?;
-                }
-            }
-            *lock = Some(file);
+        if let Some(held) = lock.as_ref() {
+            return Ok(Arc::clone(&held.dir));
         }
-        Ok(())
+        std::fs::create_dir_all(&self.path)?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(LOCK))?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another store", self.path.display()),
+            ),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        // No write of this `OsFiles` has begun: each takes the lock first.
+        for entry in std::fs::read_dir(&self.path)? {
+            let name = entry?.file_name();
+            if name.to_str().is_some_and(|n| n.starts_with(REPLACING)) {
+                std::fs::remove_file(self.path.join(name))?;
+            }
+        }
+        let dir = Arc::new(std::fs::File::open(&self.path)?);
+        *lock = Some(DirLock { _lock: file, dir: Arc::clone(&dir) });
+        Ok(dir)
+    }
+
+    fn apply_ops(&self, ops: &[FileOp], dir_fd: Option<&std::fs::File>) -> io::Result<()> {
+        let mut write = Batch {
+            dir: self,
+            dir_fd,
+            appended: Vec::new(),
+            appended_idx: std::collections::HashMap::new(),
+            written: Vec::new(),
+            touched: BTreeMap::new(),
+            created: false,
+            removed: false,
+        };
+        let result = ops.iter().try_for_each(|op| write.op(op)).and_then(|()| write.sync(true));
+        let mut cache = self.cache.lock();
+        if result.is_err() {
+            for appended in &write.appended {
+                let _ = appended.file.set_len(appended.before);
+            }
+            for &name in write.touched.keys() {
+                cache.invalidate(name);
+            }
+        }
+        for (name, kept) in write.touched {
+            cache.end_write(name, result.is_ok() && kept);
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    fn open_synced_for_read(&self, name: &str) -> io::Result<Arc<std::fs::File>> {
+        let (epoch, is_synced, cached) = {
+            let cache = self.cache.lock();
+            (cache.mutation_epoch, cache.synced.contains(name) && !cache.is_writing(name), cache.get_readable(name))
+        };
+        let (file, was_cached) = match cached {
+            Some(file) => (file, true),
+            None => {
+                let path = self.path.join(name);
+                let raw = open_with_retry(&self.cache, || std::fs::File::open(&path))?;
+                (Arc::new(raw), false)
+            }
+        };
+        if !is_synced {
+            file.sync_data()?;
+            let mut cache = self.cache.lock();
+            cache.mark_synced_from_read(name, epoch);
+            if !was_cached && cache.mutation_epoch == epoch {
+                cache.insert_ro(name.to_owned(), Arc::clone(&file));
+            }
+        } else if !was_cached {
+            let mut cache = self.cache.lock();
+            if cache.mutation_epoch == epoch {
+                cache.insert_ro(name.to_owned(), Arc::clone(&file));
+            }
+        }
+        Ok(file)
+    }
+
+    fn read_range_now(&self, name: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        #[cfg(unix)]
+        {
+            let file = self.open_synced_for_read(name)?;
+            read_range_at(&file, offset, len)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            let (epoch, is_synced) = {
+                let cache = self.cache.lock();
+                (cache.mutation_epoch, cache.synced.contains(name) && !cache.is_writing(name))
+            };
+            let mut file = std::fs::File::open(self.path.join(name))?;
+            if !is_synced {
+                file.sync_data()?;
+                self.cache.lock().mark_synced_from_read(name, epoch);
+            }
+            if offset > 0 {
+                file.seek(SeekFrom::Start(offset))?;
+            }
+            let left = file.metadata()?.len().saturating_sub(offset);
+            let mut data = Vec::with_capacity(left.min(len as u64) as usize);
+            file.take(len as u64).read_to_end(&mut data)?;
+            Ok(data)
+        }
     }
 }
 
 /// One `apply` under way.
 #[cfg(feature = "system")]
 struct Batch<'a> {
-    dir: &'a std::path::Path,
+    dir: &'a Dir,
+    dir_fd: Option<&'a std::fs::File>,
     /// Each file appended to since the last op that removed, cut or replaced a file, cut back to its length before on
     /// an error. What was appended before that op stays: synced before it, it may be all that is left of what it
     /// removed.
     appended: Vec<AppendedFile<'a>>,
+    appended_idx: std::collections::HashMap<&'a str, usize>,
     /// Each file written over since the last sync. What a `Write` wrote over cannot be cut back.
-    written: Vec<(&'a str, std::fs::File)>,
+    written: Vec<(&'a str, Arc<std::fs::File>)>,
+    /// Each file mutated in this `apply`, and whether a successful completion leaves it present and synced.
+    touched: BTreeMap<&'a str, bool>,
     /// Names made, and removed, since the directory was last synced.
     created: bool,
     removed: bool,
@@ -240,7 +665,7 @@ struct Batch<'a> {
 
 #[cfg(feature = "system")]
 struct AppendedFile<'a> {
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
     name: &'a str,
     before: u64,
     unsynced: bool,
@@ -248,29 +673,92 @@ struct AppendedFile<'a> {
 
 #[cfg(feature = "system")]
 impl<'a> Batch<'a> {
+    fn touch(&mut self, name: &'a str, kept: bool) {
+        if self.touched.insert(name, kept).is_none() {
+            self.dir.cache.lock().begin_write(name);
+        }
+    }
+
+    fn clear_appended(&mut self) {
+        self.appended.clear();
+        self.appended_idx.clear();
+    }
+
+    fn retain_appended_not(&mut self, name: &str) {
+        self.appended.retain(|a| a.name != name);
+        self.appended_idx.clear();
+        for (i, a) in self.appended.iter().enumerate() {
+            self.appended_idx.insert(a.name, i);
+        }
+    }
+
     fn op(&mut self, op: &'a FileOp) -> io::Result<()> {
         use std::fs::{self, OpenOptions};
         use std::io::Write;
         match op {
             FileOp::Append(name, bytes) => {
-                let at = match self.appended.iter().position(|a| a.name == name) {
-                    Some(at) => at,
+                let at = match self.appended_idx.get(name.as_str()).copied() {
+                    Some(at) => {
+                        self.touched.insert(name, true);
+                        at
+                    }
                     None => {
-                        let path = self.dir.join(name);
-                        self.created |= !path.exists();
-                        let file = OpenOptions::new().create(true).append(true).open(path)?;
+                        let first_touch = self.touched.insert(name, true).is_none();
+                        #[cfg(unix)]
+                        let cached = {
+                            let mut cache = self.dir.cache.lock();
+                            if first_touch {
+                                cache.begin_write(name);
+                            }
+                            cache.get_append(name)
+                        };
+                        #[cfg(not(unix))]
+                        let cached: Option<Arc<std::fs::File>> = {
+                            if first_touch {
+                                self.dir.cache.lock().begin_write(name);
+                            }
+                            None
+                        };
+                        let file = match cached {
+                            Some(file) => file,
+                            None => {
+                                let path = self.dir.path.join(name);
+                                let opened = open_with_retry(&self.dir.cache, || {
+                                    OpenOptions::new().read(true).append(true).open(&path)
+                                });
+                                let raw = match opened {
+                                    Ok(file) => file,
+                                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                        self.created = true;
+                                        open_with_retry(&self.dir.cache, || {
+                                            OpenOptions::new().create(true).read(true).append(true).open(&path)
+                                        })?
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                                let file = Arc::new(raw);
+                                #[cfg(unix)]
+                                self.dir.cache.lock().insert_append(name, Arc::clone(&file));
+                                file
+                            }
+                        };
                         let before = file.metadata()?.len();
+                        let at = self.appended.len();
                         self.appended.push(AppendedFile { file, name, before, unsynced: false });
-                        self.appended.len() - 1
+                        self.appended_idx.insert(name, at);
+                        at
                     }
                 };
                 let appended = &mut self.appended[at];
-                appended.file.write_all(bytes)?;
+                (&*appended.file).write_all(bytes)?;
                 appended.unsynced = true;
             }
             FileOp::Truncate(name, len) => {
                 self.sync(false)?;
-                match OpenOptions::new().write(true).open(self.dir.join(name)) {
+                self.touch(name, false);
+                self.dir.cache.lock().invalidate(name);
+                let path = self.dir.path.join(name);
+                match open_with_retry(&self.dir.cache, || OpenOptions::new().write(true).open(&path)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     file => {
                         let file = file?;
@@ -278,44 +766,86 @@ impl<'a> Batch<'a> {
                         // and every segment written since removed with it. Cut, it has landed, though its sync fails.
                         if file.metadata()?.len() > *len {
                             file.set_len(*len)?;
-                            self.appended.clear();
+                            self.clear_appended();
                             #[cfg(test)]
                             if tests::fails(tests::SyncPoint::Truncated) {
                                 return Err(io::Error::other("the truncated file's sync failed"));
                             }
                             file.sync_data()?;
+                            self.touched.insert(name, true);
                         }
                     }
                 }
             }
             FileOp::Remove(name) => {
                 self.sync_but(name)?;
+                self.touch(name, false);
+                self.dir.cache.lock().invalidate(name);
                 // Gone already, perhaps by a try of this write whose directory sync failed: synced at the end too.
                 self.removed = true;
-                match fs::remove_file(self.dir.join(name)) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => self.appended.retain(|a| a.name != name),
+                match fs::remove_file(self.dir.path.join(name)) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => self.retain_appended_not(name),
                     Err(e) => return Err(e),
-                    Ok(()) => self.appended.clear(),
+                    Ok(()) => self.clear_appended(),
                 }
             }
             FileOp::Replace(name, bytes) => {
                 self.sync_but(name)?;
-                let temp = self.dir.join(format!("{REPLACING}{name}"));
-                let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&temp)?;
+                self.touch(name, true);
+                self.dir.cache.lock().invalidate(name);
+                let temp = self.dir.path.join(format!("{REPLACING}{name}"));
+                let mut file = open_with_retry(&self.dir.cache, || {
+                    OpenOptions::new().create(true).write(true).truncate(true).open(&temp)
+                })?;
                 file.write_all(bytes)?;
                 file.sync_data()?;
-                fs::rename(&temp, self.dir.join(name))?;
+                fs::rename(&temp, self.dir.path.join(name))?;
                 self.created = true;
-                self.appended.clear();
+                self.clear_appended();
             }
             FileOp::Write(name, offset, bytes) => {
-                use std::io::{Seek, SeekFrom};
                 // Not the append handle: on Linux a positioned write to a file opened to append lands at its end.
-                let mut file = OpenOptions::new().write(true).open(self.dir.join(name))?;
+                let first_touch = self.touched.insert(name, true).is_none();
+                #[cfg(unix)]
+                let cached = {
+                    let mut cache = self.dir.cache.lock();
+                    if first_touch {
+                        cache.begin_write(name);
+                    }
+                    cache.get_rw(name)
+                };
+                #[cfg(not(unix))]
+                let cached: Option<Arc<std::fs::File>> = {
+                    if first_touch {
+                        self.dir.cache.lock().begin_write(name);
+                    }
+                    None
+                };
+                let file = match cached {
+                    Some(file) => file,
+                    None => {
+                        let path = self.dir.path.join(name);
+                        let raw =
+                            open_with_retry(&self.dir.cache, || OpenOptions::new().read(true).write(true).open(&path))?;
+                        let file = Arc::new(raw);
+                        #[cfg(unix)]
+                        self.dir.cache.lock().insert_rw(name, Arc::clone(&file));
+                        file
+                    }
+                };
                 written_range(file.metadata()?.len(), *offset, bytes.len())?;
-                file.seek(SeekFrom::Start(*offset))?;
-                file.write_all(bytes)?;
-                self.written.push((name, file));
+                #[cfg(unix)]
+                write_all_at(&file, bytes, *offset)?;
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Seek, SeekFrom};
+                    let mut f = &*file;
+                    f.seek(SeekFrom::Start(*offset))?;
+                    f.write_all(bytes)?;
+                }
+                if !self.written.iter().any(|(n, _)| *n == name) {
+                    self.written.push((name, file));
+                }
             }
         }
         Ok(())
@@ -324,7 +854,9 @@ impl<'a> Batch<'a> {
     /// `sync`, but for `name`, which the op about to run replaces: its appends stay to be cut back if the op fails, and
     /// what was written over it is not synced, as the World's `Disk` charges it.
     fn sync_but(&mut self, name: &str) -> io::Result<()> {
-        self.appended.iter_mut().filter(|a| a.name == name).for_each(|a| a.unsynced = false);
+        if let Some(&at) = self.appended_idx.get(name) {
+            self.appended[at].unsynced = false;
+        }
         self.written.retain(|(written, _)| *written != name);
         self.sync(false)
     }
@@ -332,11 +864,20 @@ impl<'a> Batch<'a> {
     /// What was appended or written and the names made, before an op that may remove the only other copy; at the end
     /// also the names removed. Nothing when none of it changed since the last sync.
     fn sync(&mut self, end: bool) -> io::Result<()> {
-        let appended = || self.appended.iter().filter(|a| a.unsynced);
+        let mut unsynced_files = Vec::with_capacity(self.appended.len() + self.written.len());
+        for a in &self.appended {
+            if a.unsynced {
+                unsynced_files.push(Arc::clone(&a.file));
+            }
+        }
         // A sync of a file takes what was written through any of its handles: one written over and appended to once.
-        let written = self.written.iter().filter(|(name, _)| !appended().any(|a| a.name == *name));
-        let unsynced: Vec<&std::fs::File> = appended().map(|a| &a.file).chain(written.map(|(_, file)| file)).collect();
-        sync_each(&unsynced)?;
+        for (name, file) in &self.written {
+            let already = self.appended_idx.get(name).is_some_and(|&i| self.appended[i].unsynced);
+            if !already {
+                unsynced_files.push(Arc::clone(file));
+            }
+        }
+        self.dir.sync_pool.sync_each(unsynced_files)?;
         self.appended.iter_mut().for_each(|a| a.unsynced = false);
         self.written.clear();
         if self.created || end && self.removed {
@@ -344,7 +885,10 @@ impl<'a> Batch<'a> {
             if end && tests::fails(tests::SyncPoint::Dir) {
                 return Err(io::Error::other("the directory's sync failed"));
             }
-            std::fs::File::open(self.dir)?.sync_all()?;
+            match self.dir_fd {
+                Some(fd) => fd.sync_all()?,
+                None => std::fs::File::open(&self.dir.path)?.sync_all()?,
+            }
             (self.created, self.removed) = (false, false);
         }
         Ok(())
@@ -355,26 +899,58 @@ impl<'a> Batch<'a> {
 #[cfg(feature = "system")]
 const SYNCS_AT_ONCE: usize = 32;
 
-/// Syncs each file, up to `SYNCS_AT_ONCE` at a time: a sync waits for the device, and the device takes syncs of
-/// different files together. Measured on two NVMe drives without power-loss protection, 256 files synced one after
-/// another took 343-379 ms and on 32 threads 86-95 ms.
+/// Reusable bounded worker pool that overlaps `fdatasync` calls across files within an `apply`.
 #[cfg(feature = "system")]
-fn sync_each(files: &[&std::fs::File]) -> io::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+struct SyncPool {
+    shared: Arc<SyncPoolShared>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(feature = "system")]
+struct SyncPoolShared {
+    state: Mutex<SyncPoolState>,
+    cv: parking_lot::Condvar,
+}
+
+#[cfg(feature = "system")]
+struct SyncPoolState {
+    jobs: std::collections::VecDeque<Arc<SyncJob>>,
+    shutdown: bool,
+}
+
+#[cfg(feature = "system")]
+struct SyncJob {
+    files: Vec<Arc<std::fs::File>>,
+    next: std::sync::atomic::AtomicUsize,
+    error: Mutex<Option<io::Error>>,
+    state: Mutex<SyncJobState>,
+    done: parking_lot::Condvar,
     #[cfg(test)]
-    let (delay, fail) = (tests::SYNC_DELAY.get(), tests::FAIL_FILE.take());
-    let next = AtomicUsize::new(0);
-    let work = || -> io::Result<()> {
+    delay: std::time::Duration,
+    #[cfg(test)]
+    fail: Option<usize>,
+}
+
+#[cfg(feature = "system")]
+struct SyncJobState {
+    active_workers: usize,
+    caller_done: bool,
+}
+
+#[cfg(feature = "system")]
+impl SyncJob {
+    fn work(&self) {
+        use std::sync::atomic::Ordering;
         loop {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            let Some(file) = files.get(i) else { return Ok(()) };
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = self.files.get(i) else { return };
             #[cfg(test)]
-            std::thread::sleep(delay);
+            std::thread::sleep(self.delay);
             // A test's delay stands in for the sync, so a timing test measures overlap, not the shared disk.
             #[cfg(test)]
-            let synced = if fail == Some(i) {
+            let synced = if self.fail == Some(i) {
                 Err(io::Error::other("a file's sync failed"))
-            } else if delay.is_zero() {
+            } else if self.delay.is_zero() {
                 file.sync_data()
             } else {
                 Ok(())
@@ -383,27 +959,150 @@ fn sync_each(files: &[&std::fs::File]) -> io::Result<()> {
             let synced = file.sync_data();
             if let Err(e) = synced {
                 // The apply fails and cuts every append back: the files left need no sync.
-                next.fetch_max(files.len(), Ordering::Relaxed);
-                return Err(e);
+                self.next.fetch_max(self.files.len(), Ordering::Relaxed);
+                let mut err = self.error.lock();
+                if err.is_none() {
+                    *err = Some(e);
+                }
+                return;
             }
         }
-    };
-    if files.len() < 2 {
-        return work();
     }
-    std::thread::scope(|scope| {
-        // Threads of their own, not the blocking pool's: `OsFiles` also runs where no tokio runtime is entered. Each
-        // lives for one apply, which is short next to the syncs it overlaps. One the OS refuses leaves its share to
-        // the others.
-        #[expect(clippy::disallowed_methods, reason = "fdatasync blocks; OsFiles never runs in a simulation")]
-        let helpers: Vec<_> = (1..files.len().min(SYNCS_AT_ONCE))
-            .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
-            .collect();
-        let mine = work();
-        helpers.into_iter().fold(mine, |out, helper| {
-            out.and(helper.join().unwrap_or_else(|_| Err(io::Error::other("a file's sync panicked"))))
-        })
-    })
+}
+
+#[cfg(feature = "system")]
+impl SyncPool {
+    fn new() -> Self {
+        Self {
+            shared: Arc::new(SyncPoolShared {
+                state: Mutex::new(SyncPoolState { jobs: std::collections::VecDeque::new(), shutdown: false }),
+                cv: parking_lot::Condvar::new(),
+            }),
+            workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Syncs each file, up to `SYNCS_AT_ONCE` at a time: a sync waits for the device, and the device takes syncs of
+    /// different files together.
+    fn sync_each(&self, files: Vec<Arc<std::fs::File>>) -> io::Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let (delay, fail) = (tests::SYNC_DELAY.get(), tests::FAIL_FILE.take());
+        if files.len() == 1 {
+            #[cfg(test)]
+            {
+                std::thread::sleep(delay);
+                return if fail == Some(0) {
+                    Err(io::Error::other("a file's sync failed"))
+                } else if delay.is_zero() {
+                    files[0].sync_data()
+                } else {
+                    Ok(())
+                };
+            }
+            #[cfg(not(test))]
+            return files[0].sync_data();
+        }
+        let helpers_wanted = files.len().min(SYNCS_AT_ONCE) - 1;
+        {
+            let mut workers = self.workers.lock();
+            while workers.len() < helpers_wanted {
+                let shared = Arc::clone(&self.shared);
+                // Threads of their own, not the blocking pool's: `OsFiles` also runs where no tokio runtime is entered.
+                // One the OS refuses leaves its share to the others.
+                #[expect(clippy::disallowed_methods, reason = "fdatasync blocks; OsFiles never runs in a simulation")]
+                let Ok(handle) = std::thread::Builder::new().spawn(move || sync_worker(shared)) else {
+                    break;
+                };
+                workers.push(handle);
+            }
+        }
+        let job = Arc::new(SyncJob {
+            files,
+            next: std::sync::atomic::AtomicUsize::new(0),
+            error: Mutex::new(None),
+            state: Mutex::new(SyncJobState { active_workers: 0, caller_done: false }),
+            done: parking_lot::Condvar::new(),
+            #[cfg(test)]
+            delay,
+            #[cfg(test)]
+            fail,
+        });
+        {
+            let mut st = self.shared.state.lock();
+            st.jobs.push_back(Arc::clone(&job));
+            self.shared.cv.notify_all();
+        }
+        job.work();
+        {
+            let mut st = self.shared.state.lock();
+            st.jobs.retain(|j| !Arc::ptr_eq(j, &job));
+        }
+        {
+            let mut jst = job.state.lock();
+            jst.caller_done = true;
+            while jst.active_workers > 0 {
+                job.done.wait(&mut jst);
+            }
+        }
+        let err = job.error.lock().take();
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+impl Drop for SyncPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock();
+            st.shutdown = true;
+            self.shared.cv.notify_all();
+        }
+        for handle in self.workers.get_mut().drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(feature = "system")]
+fn sync_worker(shared: Arc<SyncPoolShared>) {
+    use std::sync::atomic::Ordering;
+    loop {
+        let job = {
+            let mut st = shared.state.lock();
+            loop {
+                let found = st.jobs.iter().find_map(|j| {
+                    if j.next.load(Ordering::Relaxed) >= j.files.len() {
+                        return None;
+                    }
+                    let mut jst = j.state.lock();
+                    if jst.caller_done {
+                        return None;
+                    }
+                    jst.active_workers += 1;
+                    Some(Arc::clone(j))
+                });
+                if let Some(job) = found {
+                    break job;
+                }
+                if st.shutdown {
+                    return;
+                }
+                shared.cv.wait(&mut st);
+            }
+        };
+        job.work();
+        let mut jst = job.state.lock();
+        jst.active_workers -= 1;
+        if jst.active_workers == 0 && jst.caller_done {
+            job.done.notify_one();
+        }
+    }
 }
 
 #[cfg(feature = "system")]
@@ -427,7 +1126,7 @@ impl OsFiles {
 impl Files for OsFiles {
     fn list(&self) -> FileFuture<Vec<(String, u64)>> {
         self.run(|dir| {
-            dir.lock()?;
+            let dir_fd = dir.lock()?;
             let mut files = Vec::new();
             for entry in std::fs::read_dir(&dir.path)? {
                 let entry = entry?;
@@ -439,7 +1138,7 @@ impl Files for OsFiles {
                 }
             }
             // The names are read as durable too.
-            std::fs::File::open(&dir.path)?.sync_all()?;
+            dir_fd.sync_all()?;
             Ok(files)
         })
     }
@@ -450,24 +1149,45 @@ impl Files for OsFiles {
 
     fn read_range(&self, name: &str, offset: u64, len: usize) -> FileFuture<Vec<u8>> {
         let name = name.to_owned();
+        self.run(move |dir| dir.read_range_now(&name, offset, len))
+    }
+
+    fn read_ranges(&self, ranges: Vec<(String, u64, usize)>) -> FileFuture<Vec<Vec<u8>>> {
+        if ranges.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
         self.run(move |dir| {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(dir.path.join(name))?;
-            file.sync_data()?;
-            if offset > 0 {
-                file.seek(SeekFrom::Start(offset))?;
+            let mut out = Vec::with_capacity(ranges.len());
+            #[cfg(unix)]
+            {
+                let mut last: Option<(String, Arc<std::fs::File>)> = None;
+                for (name, offset, len) in ranges {
+                    let file = if let Some((prev, file)) = &last
+                        && *prev == name
+                    {
+                        Arc::clone(file)
+                    } else {
+                        let file = dir.open_synced_for_read(&name)?;
+                        last = Some((name, Arc::clone(&file)));
+                        file
+                    };
+                    out.push(read_range_at(&file, offset, len)?);
+                }
             }
-            let left = file.metadata()?.len().saturating_sub(offset);
-            let mut data = Vec::with_capacity(left.min(len as u64) as usize);
-            file.take(len as u64).read_to_end(&mut data)?;
-            Ok(data)
+            #[cfg(not(unix))]
+            {
+                for (name, offset, len) in ranges {
+                    out.push(dir.read_range_now(&name, offset, len)?);
+                }
+            }
+            Ok(out)
         })
     }
 
     fn apply(&self, ops: Vec<FileOp>) -> FileFuture<()> {
         self.run(move |dir| {
-            dir.lock()?;
-            Self::apply_now(&dir.path, &ops)
+            let dir_fd = dir.lock()?;
+            dir.apply_ops(&ops, Some(&dir_fd))
         })
     }
 }
@@ -504,6 +1224,15 @@ mod tests {
     fn crc32_is_zlibs() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         assert_eq!(crc32(b""), 0);
+        let buf: Vec<u8> = (0..300u32).map(|i| ((i.wrapping_mul(73) ^ (i >> 2)) & 0xff) as u8).collect();
+        for offset in 0..16 {
+            for len in 0..=257 {
+                let slice = &buf[offset..offset + len];
+                let expected =
+                    !slice.iter().fold(!0u32, |c, &b| CRC_TABLES[0][((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8));
+                assert_eq!(crc32(slice), expected, "offset={offset} len={len}");
+            }
+        }
     }
 
     #[cfg(feature = "system")]
@@ -714,6 +1443,31 @@ mod tests {
             assert_eq!(std::fs::read(dir.join("new")).ok().as_deref(), Some(&b"12"[..]), "{failing:?}");
             assert_ne!(std::fs::read(dir.join("old")).ok().as_deref(), Some(&b"1"[..]), "{failing:?}");
         }
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    #[cfg(feature = "system")]
+    #[test]
+    fn os_files_read_ranges_and_cache_invalidation() {
+        let dir = temp_dir("read-ranges");
+        let files = OsFiles::new(&dir);
+        in_place(files.apply(vec![
+            FileOp::Append("a".into(), Bytes::from_static(b"0123456789")),
+            FileOp::Append("b".into(), Bytes::from_static(b"abcdefghij")),
+        ]))
+        .expect("written");
+        let got = in_place(files.read_ranges(vec![("a".into(), 2, 4), ("a".into(), 7, 10), ("b".into(), 1, 3)]))
+            .expect("read_ranges");
+        assert_eq!(got, vec![b"2345".to_vec(), b"789".to_vec(), b"bcd".to_vec()]);
+        in_place(files.apply(vec![
+            FileOp::Write("a".into(), 2, Bytes::from_static(b"XY")),
+            FileOp::Truncate("b".into(), 4),
+            FileOp::Replace("a".into(), Bytes::from_static(b"replaced")),
+        ]))
+        .expect("mutated");
+        let after = in_place(files.read_ranges(vec![("a".into(), 0, 16), ("b".into(), 0, 16)])).expect("after");
+        assert_eq!(after, vec![b"replaced".to_vec(), b"abcd".to_vec()]);
+        drop(files);
         std::fs::remove_dir_all(&dir).expect("cleaned up");
     }
 }
