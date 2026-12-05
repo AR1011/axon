@@ -61,15 +61,40 @@ pub(crate) enum TimerKind<M> {
     Every(Duration, Box<dyn FnMut() -> M + Send>),
 }
 
-pub(crate) struct Core<M: Send + 'static> {
-    pub(crate) mailbox: Arc<Mailbox<M>>,
+pub(crate) struct CoreExtras<M> {
     pub(crate) timers: BTreeMap<(Duration, u64), TimerKind<M>>,
     pub(crate) timer_seq: u64,
     pub(crate) children: Vec<LifecycleHandle>,
-    pub(crate) jobs: Option<JobExecutor>,
     pub(crate) job_seq: u64,
-    /// Allocated by the first stash and kept until the actor ends: most actors never stash.
     pub(crate) stash: Option<Box<Stash<M>>>,
+    pub(crate) wake: Option<crate::clock::WakeId>,
+    pub(crate) ending: Option<crate::driver::Ending>,
+    pub(crate) dropped_timers: usize,
+    pub(crate) handler_observed: u64,
+    pub(crate) idle: Option<(Duration, Duration)>,
+}
+
+impl<M> Default for CoreExtras<M> {
+    fn default() -> Self {
+        Self {
+            timers: BTreeMap::new(),
+            timer_seq: 0,
+            children: Vec::new(),
+            job_seq: 1,
+            stash: None,
+            wake: None,
+            ending: None,
+            dropped_timers: 0,
+            handler_observed: 0,
+            idle: None,
+        }
+    }
+}
+
+pub(crate) struct Core<M: Send + 'static> {
+    pub(crate) jobs: Option<JobExecutor>,
+    /// Allocated lazily when an actor uses timers, children, jobs, stashing, idle timeouts, sampling, or begins ending.
+    pub(crate) extras: Option<Box<CoreExtras<M>>>,
 }
 
 pub(crate) struct Stash<M> {
@@ -82,42 +107,49 @@ pub(crate) struct Stash<M> {
 
 /// What a handler may do: its own address, time, timers, jobs, children, stop/drain.
 pub struct Context<'a, A: Actor> {
+    pub(crate) mailbox: &'a Arc<Mailbox<A::Message>>,
     pub(crate) core: &'a mut Core<A::Message>,
     pub(crate) _actor: PhantomData<A>,
 }
 
 impl<A: Actor> Context<'_, A> {
     pub fn incarnation(&self) -> ActorIncarnation {
-        self.core.mailbox.incarnation()
+        self.mailbox.incarnation()
     }
 
     /// Time on the system's clock, which timers are set on: since the clock was made, or wherever a `Clock::manual()`
     /// was advanced to.
     pub fn now(&self) -> Duration {
-        self.core.mailbox.clock.now()
+        self.mailbox.clock.now()
     }
 
     pub fn address(&self) -> ActorRef<A::Message> {
-        ActorRef(self.core.mailbox.clone())
+        ActorRef(self.mailbox.clone())
     }
 
     pub fn stop(&self) {
-        self.core.mailbox.request_stop(StopReason::Stopped);
+        self.mailbox.request_stop(StopReason::Stopped);
     }
 
     pub fn drain(&self, deadline: Option<Duration>) {
-        self.core.mailbox.request_drain(deadline);
+        self.mailbox.request_drain(deadline);
     }
 
     /// Keeps `msg`, outside the mailbox, until [`unstash_all`](Self::unstash_all). Holds as many messages and bytes as
     /// the mailbox may (`MailboxLimits::messages` and `bytes`), and hands the next one back. What is still stashed when
     /// the actor ends is discarded and counted with what was queued; a drain does not wait for it.
     pub fn stash(&mut self, msg: A::Message) -> Result<(), A::Message> {
-        let mb = &self.core.mailbox;
+        let mb = self.mailbox;
         let bytes = mb.weigh(&msg);
-        let stash =
-            self.core.stash.get_or_insert_with(|| Box::new(Stash { held: VecDeque::new(), bytes: 0, released: 0 }));
-        if stash.held.len() >= mb.limits.messages || stash.bytes.saturating_add(bytes) > mb.limits.bytes {
+        let limits = &mb.limits;
+        let max_msgs = limits.messages;
+        let max_bytes = limits.bytes;
+        let stash = self
+            .core
+            .extras_mut()
+            .stash
+            .get_or_insert_with(|| Box::new(Stash { held: VecDeque::new(), bytes: 0, released: 0 }));
+        if stash.held.len() >= max_msgs || stash.bytes.saturating_add(bytes) > max_bytes {
             return Err(msg);
         }
         stash.held.push_back((msg, TraceContext::current(), bytes));
@@ -128,19 +160,23 @@ impl<A: Actor> Context<'_, A> {
     /// Hands every stashed message to the actor again, in the order stashed, before anything still in the mailbox. One
     /// stashed again as they replay goes to the back and waits for the next `unstash_all`.
     pub fn unstash_all(&mut self) {
-        if let Some(stash) = self.core.stash.as_deref_mut().filter(|s| !s.held.is_empty()) {
+        if let Some(ex) = self.core.extras.as_deref_mut()
+            && let Some(stash) = ex.stash.as_deref_mut().filter(|s| !s.held.is_empty())
+        {
             stash.released = stash.held.len();
-            self.core.mailbox.unstashed.store(true, Ordering::Relaxed);
+            self.mailbox.unstashed.store(true, Ordering::Relaxed);
         }
     }
 
     /// The child is drained with a drained parent and stopped otherwise.
     pub fn adopt_child(&mut self, child: LifecycleHandle) -> Result<(), LifecycleHandle> {
-        self.core.children.retain(|c| c.exit().is_none());
-        if self.core.children.len() >= self.core.mailbox.limits.children {
+        let max_children = self.mailbox.limits.children;
+        let children = &mut self.core.extras_mut().children;
+        children.retain(|c| c.exit().is_none());
+        if children.len() >= max_children {
             return Err(child);
         }
-        self.core.children.push(child);
+        children.push(child);
         Ok(())
     }
 
@@ -171,10 +207,13 @@ impl<A: Actor> Context<'_, A> {
         if id.incarnation != self.incarnation() {
             return TimerCancel::StaleIncarnation;
         }
-        let key = self.core.timers.keys().find(|k| k.1 == id.seq).copied();
-        match key.and_then(|k| self.core.timers.remove(&k)) {
+        let Some(ex) = self.core.extras.as_deref_mut() else {
+            return TimerCancel::AlreadyDispatched;
+        };
+        let key = ex.timers.keys().find(|k| k.1 == id.seq).copied();
+        match key.and_then(|k| ex.timers.remove(&k)) {
             Some(_) => {
-                self.core.publish_timer_count();
+                self.core.publish_timer_count(self.mailbox);
                 TimerCancel::Cancelled
             }
             None => TimerCancel::AlreadyDispatched,
@@ -219,7 +258,7 @@ impl<A: Actor> Context<'_, A> {
     where
         W: FnOnce() -> A::Message + Send + 'static,
     {
-        self.core.submit(JobKind::Job, executor, work, |work, trace, _, settler| {
+        self.core.submit(self.mailbox, JobKind::Job, executor, work, |work, trace, _, settler| {
             Job::Blocking(Box::new(move || {
                 let work = take_work(work);
                 settler.finish(match catch_unwind(AssertUnwindSafe(|| trace::enter(trace, work))) {
@@ -234,7 +273,7 @@ impl<A: Actor> Context<'_, A> {
     where
         W: Future<Output = A::Message> + Send + 'static,
     {
-        self.core.submit(JobKind::Job, executor, work, |work, trace, cancel, settler| {
+        self.core.submit(self.mailbox, JobKind::Job, executor, work, |work, trace, cancel, settler| {
             Job::Async(Box::pin(async move {
                 let work = CatchPanic::boxed(Box::pin(Scoped::new(trace, take_work(work))));
                 settler.finish(Abortable { cancel, inner: Some(work) }.await)
@@ -249,7 +288,7 @@ impl<A: Actor> Context<'_, A> {
     /// whose result is still held handles it next; on one whose result was handled, or that left none, does nothing.
     /// A pause `on_start` takes is part of the start: the actor opens once it lifts.
     pub fn pause_until(&mut self, job: &JobHandle) -> Result<(), PauseError> {
-        let mb = &self.core.mailbox;
+        let mb = self.mailbox;
         let held = {
             let mut jobs = mb.jobs.lock();
             let jobs = jobs.get_or_insert_default();
@@ -291,7 +330,7 @@ impl<A: Actor> Context<'_, A> {
         S::Item: Send,
     {
         let address = self.address();
-        Ok(self.core.submit(JobKind::Source, None, (), |_, _, cancel, settler| {
+        Ok(self.core.submit(self.mailbox, JobKind::Source, None, (), |_, _, cancel, settler| {
             let map: Box<dyn FnMut(Option<S::Item>) -> A::Message + Send> = Box::new(map);
             let pump = CatchPanic::boxed(Box::pin(Attached { source: Box::pin(source), map, address, pending: None }));
             Job::Async(Box::pin(async move {
@@ -321,20 +360,21 @@ impl<A: Actor> Context<'_, A> {
         I: Send + 'static,
     {
         let shared = Shared::new(capacity.max(1));
-        let mailbox = self.core.mailbox.clone();
-        let job = self.core.submit(JobKind::Sink(shared.clone()), None, (), |_, _, cancel, settler| {
-            let (stopped, owed) = (cancel.clone(), shared.clone());
-            let pump = Pump {
-                sink: Box::pin(sink),
-                shared: shared.clone(),
-                map: Box::new(map),
-                deliver: Box::new(move |msg| deliver(&mailbox, &stopped, &*owed, msg)),
-                held: None,
-                unflushed: false,
-            };
-            let pump = CatchPanic::boxed(Box::pin(pump));
-            Job::Async(Box::pin(async move { settler.finish(Abortable { cancel, inner: Some(pump) }.await) }))
-        })?;
+        let mailbox = self.mailbox.clone();
+        let job =
+            self.core.submit(self.mailbox, JobKind::Sink(shared.clone()), None, (), |_, _, cancel, settler| {
+                let (stopped, owed) = (cancel.clone(), shared.clone());
+                let pump = Pump {
+                    sink: Box::pin(sink),
+                    shared: shared.clone(),
+                    map: Box::new(map),
+                    deliver: Box::new(move |msg| deliver(&mailbox, &stopped, &*owed, msg)),
+                    held: None,
+                    unflushed: false,
+                };
+                let pump = CatchPanic::boxed(Box::pin(pump));
+                Job::Async(Box::pin(async move { settler.finish(Abortable { cancel, inner: Some(pump) }.await) }))
+            })?;
         Ok(SinkHandle { shared, job })
     }
 
@@ -348,8 +388,8 @@ impl<A: Actor> Context<'_, A> {
         lifecycle: &LifecycleHandle,
         map: impl FnOnce(Exit) -> A::Message + Send + 'static,
     ) -> Result<WatchHandle, TaskAdmissionError> {
-        self.core.admission()?;
-        let mb = &self.core.mailbox;
+        Core::admission(self.mailbox)?;
+        let mb = self.mailbox;
         let watch = Arc::new(Watch { watcher: Arc::downgrade(mb), map: Mutex::new(Some(Box::new(map))) });
         {
             let mut jobs = mb.jobs.lock();
@@ -377,21 +417,23 @@ impl<A: Actor> Context<'_, A> {
     }
 
     fn timer_admission(&self) -> Result<(), TimerReject> {
-        self.core.admission().map_err(|e| match e {
+        Core::admission(self.mailbox).map_err(|e| match e {
             TaskAdmissionError::Draining => TimerReject::Draining,
             _ => TimerReject::Closed,
         })?;
-        if self.core.timers.len() >= self.core.mailbox.limits.timers {
+        let current = self.core.extras.as_deref().map_or(0, |e| e.timers.len());
+        if current >= self.mailbox.limits.timers {
             return Err(TimerReject::Full);
         }
         Ok(())
     }
 
     fn insert_timer(&mut self, at: Duration, kind: TimerKind<A::Message>) -> TimerId {
-        let seq = self.core.timer_seq;
-        self.core.timer_seq += 1;
-        self.core.timers.insert((at, seq), kind);
-        self.core.publish_timer_count();
+        let ex = self.core.extras_mut();
+        let seq = ex.timer_seq;
+        ex.timer_seq += 1;
+        ex.timers.insert((at, seq), kind);
+        self.core.publish_timer_count(self.mailbox);
         TimerId { incarnation: self.incarnation(), seq }
     }
 }
@@ -468,23 +510,34 @@ impl<S: Stream, M: Send + 'static> Future for Attached<S, M> {
 }
 
 impl<M: Send + 'static> Core<M> {
+    #[inline]
+    pub(crate) fn extras_mut(&mut self) -> &mut CoreExtras<M> {
+        self.extras.get_or_insert_with(Default::default)
+    }
+
+    #[inline]
     pub(crate) fn released(&self) -> bool {
-        self.stash.as_ref().is_some_and(|s| s.released > 0)
+        self.extras.as_deref().and_then(|e| e.stash.as_deref()).is_some_and(|s| s.released > 0)
     }
 
-    pub(crate) fn timer_due(&self) -> bool {
-        self.timers.first_key_value().is_some_and(|(k, _)| k.0 <= self.mailbox.clock.now())
+    #[inline]
+    pub(crate) fn timer_due(&self, mailbox: &Mailbox<M>) -> bool {
+        self.extras.as_deref().and_then(|e| e.timers.first_key_value()).is_some_and(|(k, _)| k.0 <= mailbox.clock.now())
     }
 
-    pub(crate) fn publish_timer_count(&self) {
-        self.mailbox.stats.timers.store(self.timers.len(), Ordering::Relaxed);
+    #[inline]
+    pub(crate) fn publish_timer_count(&self, mailbox: &Mailbox<M>) {
+        let n = self.extras.as_deref().map_or(0, |e| e.timers.len());
+        if n > 0 || mailbox.cold_if_init().is_some() {
+            mailbox.cold().timers.store(n, Ordering::Relaxed);
+        }
     }
 
-    fn admission(&self) -> Result<(), TaskAdmissionError> {
-        match self.mailbox.phase() {
+    fn admission(mailbox: &Mailbox<M>) -> Result<(), TaskAdmissionError> {
+        match mailbox.phase() {
             Phase::Starting | Phase::Running => Ok(()),
             // A drain asked for before on_start ran begins after it, so the actor's own setup is still admitted.
-            Phase::Draining if !self.mailbox.opened() => Ok(()),
+            Phase::Draining if !mailbox.opened() => Ok(()),
             Phase::Draining => Err(TaskAdmissionError::Draining),
             _ => Err(TaskAdmissionError::Closed),
         }
@@ -494,26 +547,27 @@ impl<M: Send + 'static> Core<M> {
     /// from as it starts, the trace it runs in and what settles it; a refusal hands the work back unrun.
     fn submit<W>(
         &mut self,
+        mailbox: &Arc<Mailbox<M>>,
         kind: JobKind,
         executor: Option<&JobExecutor>,
         work: W,
         build: impl FnOnce(Slot<W>, Option<TraceContext>, Arc<Cancel>, Settler<M>) -> Job,
     ) -> Result<JobHandle, SubmitError<W>> {
-        if let Err(reason) = self.admission() {
+        if let Err(reason) = Self::admission(mailbox) {
             return Err(SubmitError { reason, work });
         }
-        let Some(executor) = executor.or(self.jobs.as_ref()) else {
+        let Some(executor) = executor.or(self.jobs.as_ref()).cloned() else {
             return Err(SubmitError { reason: TaskAdmissionError::NoExecutor, work });
         };
         let cancel = Arc::new(Cancel::default());
-        let operation = self.job_seq;
+        let operation = self.extras_mut().job_seq;
         let long = !matches!(kind, JobKind::Job);
         {
-            let mut jobs = self.mailbox.jobs.lock();
+            let mut jobs = mailbox.jobs.lock();
             let jobs = jobs.get_or_insert_default();
             let full = match long {
-                true => jobs.held_sources() >= self.mailbox.limits.sources,
-                false => jobs.held_jobs() >= self.mailbox.limits.jobs,
+                true => jobs.held_sources() >= mailbox.limits.sources,
+                false => jobs.held_jobs() >= mailbox.limits.jobs,
             };
             if full {
                 return Err(SubmitError { reason: TaskAdmissionError::Full, work });
@@ -521,17 +575,16 @@ impl<M: Send + 'static> Core<M> {
             jobs.sources += usize::from(long);
             jobs.live.insert(operation, LiveJob { cancel: cancel.clone(), kind });
         }
-        self.job_seq += 1;
-        self.mailbox.jobs_live.fetch_add(1, Ordering::Relaxed);
+        self.extras_mut().job_seq += 1;
+        mailbox.cold().jobs_live.fetch_add(1, Ordering::Relaxed);
         // Sources and sinks outlive the message that attached them; what they deliver is not its work.
         let trace = if long { None } else { TraceContext::current() };
-        let settler =
-            Settler { mailbox: self.mailbox.clone(), operation, cancel: cancel.clone(), trace, finished: false };
+        let settler = Settler { mailbox: mailbox.clone(), operation, cancel: cancel.clone(), trace, finished: false };
         let work = Arc::new(Mutex::new(Some(work)));
         if let Err(job) = executor.submit(build(work.clone(), trace, cancel.clone(), settler)) {
             // Refused, it has not run: counted out again, so its settler, dropped with it, finds nothing to settle.
-            self.mailbox.jobs.lock().get_or_insert_default().remove(operation);
-            self.mailbox.jobs_live.fetch_sub(1, Ordering::Relaxed);
+            mailbox.jobs.lock().get_or_insert_default().remove(operation);
+            mailbox.cold().jobs_live.fetch_sub(1, Ordering::Relaxed);
             drop(job);
             return Err(SubmitError { reason: TaskAdmissionError::Full, work: take_work(work) });
         }
@@ -631,7 +684,7 @@ pub(crate) fn settle<M: Send + 'static>(
         mailbox.flag_settled();
         suppressed
     };
-    mailbox.jobs_live.fetch_sub(1, Ordering::Relaxed);
+    mailbox.cold().jobs_live.fetch_sub(1, Ordering::Relaxed);
     let _ = catch_unwind(AssertUnwindSafe(|| drop(suppressed)));
     mailbox.notify();
 }

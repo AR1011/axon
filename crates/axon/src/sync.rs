@@ -5,12 +5,12 @@
 #[cfg(not(axon_loom))]
 pub(crate) use parking_lot::{Condvar, Mutex, MutexGuard};
 #[cfg(not(axon_loom))]
-pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, fence};
+pub(crate) use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, fence};
 #[cfg(not(axon_loom))]
 pub(crate) use std::thread_local;
 
 #[cfg(axon_loom)]
-pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, fence};
+pub(crate) use loom::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, fence};
 
 #[cfg(axon_loom)]
 #[derive(Default)]
@@ -138,23 +138,23 @@ impl<T: Default + 'static> LocalRefCell<T> for loom::thread::LocalKey<std::cell:
 
 /// std's name since 1.99 for loom's `fetch_update`.
 #[cfg(axon_loom)]
-pub(crate) trait TryUpdate {
+pub(crate) trait TryUpdate<T> {
     fn try_update(
         &self,
         set: std::sync::atomic::Ordering,
         fetch: std::sync::atomic::Ordering,
-        f: impl FnMut(usize) -> Option<usize>,
-    ) -> Result<usize, usize>;
+        f: impl FnMut(T) -> Option<T>,
+    ) -> Result<T, T>;
 }
 
 #[cfg(axon_loom)]
-impl TryUpdate for AtomicUsize {
+impl TryUpdate<u32> for AtomicU32 {
     fn try_update(
         &self,
         set: std::sync::atomic::Ordering,
         fetch: std::sync::atomic::Ordering,
-        f: impl FnMut(usize) -> Option<usize>,
-    ) -> Result<usize, usize> {
+        f: impl FnMut(u32) -> Option<u32>,
+    ) -> Result<u32, u32> {
         self.fetch_update(set, fetch, f)
     }
 }

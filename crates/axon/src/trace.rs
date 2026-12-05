@@ -12,7 +12,6 @@ use std::num::NonZeroU128;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,11 +22,53 @@ use crate::clock::Clock;
 use crate::histogram::sampled;
 use crate::types::ActorIncarnation;
 
+/// Number of threads with a simulated wall clock installed; zero on all production paths.
+static WALL_SIMULATED: AtomicUsize = AtomicUsize::new(0);
+
+struct WallSlot(Option<Rc<dyn Fn() -> u64>>);
+
+impl Drop for WallSlot {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            WALL_SIMULATED.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 thread_local! {
+    static HAS_CURRENT: Cell<bool> = const { Cell::new(false) };
     static CURRENT: Cell<Option<TraceContext>> = const { Cell::new(None) };
     static RANDOM: Cell<u64> = const { Cell::new(0) };
     static SEEDED: Cell<bool> = const { Cell::new(false) };
-    static WALL: RefCell<Option<Rc<dyn Fn() -> u64>>> = const { RefCell::new(None) };
+    static WALL: RefCell<WallSlot> = const { RefCell::new(WallSlot(None)) };
+    static SPAN_SCRATCH: RefCell<Vec<Span>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+pub(crate) fn wall_simulated() -> bool {
+    WALL_SIMULATED.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+pub(crate) fn take_span_scratch() -> Vec<Span> {
+    SPAN_SCRATCH
+        .try_with(|buf| buf.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+#[inline]
+pub(crate) fn put_span_scratch(mut spans: Vec<Span>) {
+    spans.clear();
+    if spans.capacity() == 0 || spans.capacity() > SEGMENT * 2 {
+        return;
+    }
+    let _ = SPAN_SCRATCH.try_with(|buf| {
+        if let Ok(mut b) = buf.try_borrow_mut()
+            && b.capacity() == 0
+        {
+            *b = spans;
+        }
+    });
 }
 
 /// Non-cryptographic and never 0, per thread. Placement, `Backoff` jitter and trace ids draw from it, and so does
@@ -60,9 +101,11 @@ pub fn mix(mut h: u64) -> u64 {
 
 /// The only wall clock axon reads, so that a simulator can give each node its own.
 pub fn unix_micros() -> u64 {
-    // try_with: a thread-local's destructor may call this after WALL's has run.
-    if let Some(micros) = WALL.try_with(|wall| wall.borrow().as_ref().map(|wall| wall())).ok().flatten() {
-        return micros;
+    if WALL_SIMULATED.load(Ordering::Relaxed) != 0 {
+        // try_with: a thread-local's destructor may call this after WALL's has run.
+        if let Some(micros) = WALL.try_with(|wall| wall.borrow().0.as_ref().map(|wall| wall())).ok().flatten() {
+            return micros;
+        }
     }
     #[expect(clippy::disallowed_methods, reason = "the wall clock itself, when no simulator set one")]
     let now = SystemTime::now();
@@ -73,7 +116,19 @@ pub fn unix_micros() -> u64 {
 /// Production never calls it.
 #[doc(hidden)]
 pub fn simulate_wall(wall: Option<Rc<dyn Fn() -> u64>>) {
-    WALL.set(wall);
+    WALL.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match (slot.0.is_some(), wall.is_some()) {
+            (false, true) => {
+                WALL_SIMULATED.fetch_add(1, Ordering::Relaxed);
+            }
+            (true, false) => {
+                WALL_SIMULATED.fetch_sub(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        slot.0 = wall;
+    });
 }
 
 /// Test only: makes this thread's `random_u64`, and axon-net's randomness with it, a stream from `seed`. After `None`,
@@ -135,6 +190,7 @@ struct Restore(Option<TraceContext>);
 
 impl Drop for Restore {
     fn drop(&mut self) {
+        HAS_CURRENT.set(self.0.is_some());
         CURRENT.set(self.0);
     }
 }
@@ -162,7 +218,11 @@ impl TraceContext {
         Self { trace: TraceId::random(), span: 0, flags: Self::SAMPLED }
     }
 
+    #[inline]
     pub fn current() -> Option<Self> {
+        if !HAS_CURRENT.get() {
+            return None;
+        }
         CURRENT.get()
     }
 
@@ -233,12 +293,23 @@ impl TraceContext {
 
 /// Runs `f` with `context` current, none included, and puts back what was current before.
 pub fn enter<T>(context: Option<TraceContext>, f: impl FnOnce() -> T) -> T {
-    let _restore = Restore(CURRENT.replace(context));
+    let _restore = Restore(replace_current(context));
     f()
 }
 
+#[inline]
 pub(crate) fn replace_current(context: Option<TraceContext>) -> Option<TraceContext> {
+    let had = HAS_CURRENT.replace(context.is_some());
+    if !had && context.is_none() {
+        return None;
+    }
     CURRENT.replace(context)
+}
+
+/// Replaces the current trace context when `HAS_CURRENT` is already known to be true.
+#[inline]
+pub(crate) fn set_current_active(context: TraceContext) {
+    CURRENT.set(Some(context));
 }
 
 pub struct Scoped<F> {
@@ -343,16 +414,27 @@ pub struct Span {
 impl Span {
     /// A span under `parent` that starts now; the caller fills in the rest.
     pub fn begin(parent: TraceContext, id: u64, kind: SpanKind, name: impl Into<Cow<'static, str>>) -> Self {
+        Self::begin_at(parent, id, kind, name.into(), unix_micros())
+    }
+
+    #[inline]
+    pub(crate) fn begin_at(
+        parent: TraceContext,
+        id: u64,
+        kind: SpanKind,
+        name: Cow<'static, str>,
+        start_us: u64,
+    ) -> Self {
         Self {
             seq: 0,
             trace: parent.trace,
             span: id,
             parent: parent.span,
             kind,
-            name: name.into(),
+            name,
             actor: None,
             peer: None,
-            start_us: unix_micros(),
+            start_us,
             wait: Duration::ZERO,
             busy: Duration::ZERO,
             error: None,
@@ -362,7 +444,7 @@ impl Span {
 }
 
 /// Spans in a sealed segment of the ring.
-const SEGMENT: usize = 32;
+pub(crate) const SEGMENT: usize = 64;
 
 /// Spans in consecutive positions, the newest last, in segments. A reader clones the segments it wants under the
 /// lock and copies their spans after it, so the lock is held for an `Arc` a segment.
@@ -383,6 +465,39 @@ impl Ring {
 
     fn segment(&self, index: usize) -> &Arc<Vec<Span>> {
         self.sealed.get(index).unwrap_or(&self.open)
+    }
+
+    #[inline]
+    fn open_mut(&mut self) -> &mut Vec<Span> {
+        if Arc::get_mut(&mut self.open).is_none() {
+            // A reader still holds the open spans: copy them, with room for the whole segment.
+            let mut open = Vec::with_capacity(SEGMENT);
+            open.extend_from_slice(&self.open);
+            self.open = Arc::new(open);
+        }
+        Arc::get_mut(&mut self.open).expect("open segment uniquely owned")
+    }
+
+    /// Seals the full `open` segment and prepares the next one, recycling an evicted segment when unshared.
+    #[cold]
+    #[inline(never)]
+    fn seal_open(&mut self, capacity: usize) -> Option<Arc<Vec<Span>>> {
+        let mut evicted = None;
+        let mut next_open = None;
+        // The oldest segment goes once the newer ones (including the one being sealed) hold `capacity` spans.
+        if self.sealed.len() * SEGMENT >= capacity {
+            let mut old = self.sealed.pop_front();
+            if let Some(buf) = old.as_mut().and_then(Arc::get_mut) {
+                buf.clear();
+                next_open = old;
+            } else {
+                evicted = old;
+            }
+        }
+        let replacement = next_open.unwrap_or_else(|| Arc::new(Vec::with_capacity(SEGMENT)));
+        let sealed = std::mem::replace(&mut self.open, replacement);
+        self.sealed.push_back(sealed);
+        evicted
     }
 }
 
@@ -423,6 +538,24 @@ impl Tracer {
         })
     }
 
+    #[inline]
+    pub(crate) fn sample_every(&self) -> u32 {
+        self.sample_every
+    }
+
+    #[inline]
+    pub(crate) fn bridge_active() -> bool {
+        #[cfg(feature = "tracing")]
+        {
+            tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG
+                && tracing::level_filters::LevelFilter::current() >= tracing::Level::DEBUG
+        }
+        #[cfg(not(feature = "tracing"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn sample(&self, ordinal: u64) -> Option<TraceContext> {
         // Not `root`: this runs under the mailbox's lock, and the trace starts at the receiver.
         sampled(self.sample_every, ordinal).then(TraceContext::fresh)
@@ -431,9 +564,7 @@ impl Tracer {
     /// With the `tracing` feature the span is an `axon::trace` event first, whatever the capacity.
     pub fn record(&self, mut span: Span) {
         #[cfg(feature = "tracing")]
-        if tracing::level_filters::STATIC_MAX_LEVEL >= tracing::Level::DEBUG
-            && tracing::level_filters::LevelFilter::current() >= tracing::Level::DEBUG
-        {
+        if Self::bridge_active() {
             emit(&span);
         }
         if self.capacity == 0 {
@@ -442,24 +573,53 @@ impl Tracer {
         let mut ring = self.ring.lock();
         ring.next += 1;
         span.seq = ring.next;
-        if Arc::get_mut(&mut ring.open).is_none() {
-            // A reader still holds the open spans: copy them, with room for the whole segment.
-            let mut open = Vec::with_capacity(SEGMENT);
-            open.extend_from_slice(&ring.open);
-            ring.open = Arc::new(open);
-        }
-        Arc::make_mut(&mut ring.open).push(span);
-        let mut evicted = None;
-        if ring.open.len() == SEGMENT {
-            let sealed = std::mem::replace(&mut ring.open, Arc::new(Vec::with_capacity(SEGMENT)));
-            ring.sealed.push_back(sealed);
-            // The oldest segment goes once the newer ones hold `capacity` spans; a reader skips evicted spans before.
-            if (ring.sealed.len() - 1) * SEGMENT >= self.capacity {
-                evicted = ring.sealed.pop_front();
-            }
-        }
+        let open = ring.open_mut();
+        open.push(span);
+        let evicted = if open.len() == SEGMENT { ring.seal_open(self.capacity) } else { None };
         drop(ring);
         drop(evicted);
+    }
+
+    /// Records a batch of finished spans under a single hold of the ring lock.
+    pub(crate) fn record_batch(&self, spans: &mut Vec<Span>) {
+        if spans.is_empty() {
+            return;
+        }
+        #[cfg(feature = "tracing")]
+        if Self::bridge_active() {
+            for span in spans.iter() {
+                emit(span);
+            }
+        }
+        if self.capacity == 0 {
+            spans.clear();
+            return;
+        }
+        let mut ring = self.ring.lock();
+        let mut evicted_one: Option<Arc<Vec<Span>>> = None;
+        let mut evicted_more: Vec<Arc<Vec<Span>>> = Vec::new();
+        let mut next = ring.next;
+        let mut open = ring.open_mut();
+        for mut span in spans.drain(..) {
+            next += 1;
+            span.seq = next;
+            open.push(span);
+            if open.len() == SEGMENT {
+                ring.next = next;
+                if let Some(ev) = ring.seal_open(self.capacity) {
+                    if evicted_one.is_none() {
+                        evicted_one = Some(ev);
+                    } else {
+                        evicted_more.push(ev);
+                    }
+                }
+                open = ring.open_mut();
+            }
+        }
+        ring.next = next;
+        drop(ring);
+        drop(evicted_one);
+        drop(evicted_more);
     }
 
     /// A span of the application's under the current trace, named `name`; `None` outside a trace. It records itself
@@ -467,8 +627,9 @@ impl Tracer {
     pub fn app(self: &Arc<Self>, name: impl Into<Cow<'static, str>>) -> Option<AppSpan> {
         let parent = TraceContext::current()?;
         let here = parent.child();
-        let span = Span::begin(parent, here.span, SpanKind::App, name);
-        Some(AppSpan { tracer: self.clone(), span, attrs: Vec::new(), here, began: self.clock.now() })
+        let began = self.clock.now();
+        let span = Span::begin_at(parent, here.span, SpanKind::App, name.into(), self.clock.wall_micros_at(began));
+        Some(AppSpan { tracer: self.clone(), span, attrs: Vec::new(), here, began })
     }
 
     /// Spans recorded so far, including the ones the ring has dropped.
@@ -502,10 +663,12 @@ impl Tracer {
         while out.len() < limit {
             let page = Self::PAGE.min(limit - out.len());
             let ring = self.ring.lock();
+            let first_page = newest.is_none();
             let newest = *newest.get_or_insert(ring.next);
             let base = ring.base();
             let first = after.saturating_add(1).max(base).max((ring.next + 1).saturating_sub(self.capacity as u64));
-            let held = ((newest + 1).saturating_sub(first) as usize).min(page);
+            let avail = (newest + 1).saturating_sub(first) as usize;
+            let held = avail.min(page);
             let (from, to) = ((first - base) as usize, (first - base) as usize + held);
             let mut at = from;
             while at < to {
@@ -515,8 +678,17 @@ impl Tracer {
                 at = end;
             }
             drop(ring);
-            for (segment, range) in segments.drain(..) {
-                out.extend(segment[range].iter().filter(keep).cloned());
+            if trace.is_none() {
+                if first_page {
+                    out.reserve(avail.min(limit));
+                }
+                for (segment, range) in segments.drain(..) {
+                    out.extend_from_slice(&segment[range]);
+                }
+            } else {
+                for (segment, range) in segments.drain(..) {
+                    out.extend(segment[range].iter().filter(keep).cloned());
+                }
             }
             after = first + held as u64 - 1;
             #[cfg(test)]

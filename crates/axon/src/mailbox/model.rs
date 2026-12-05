@@ -18,12 +18,12 @@ fn full(notify: Option<Waker>) -> ActorRef<u32> {
 
 /// The owner's turn: takes one message and gives its capacity back.
 fn consume(address: &ActorRef<u32>) -> Option<u32> {
-    let mut batch = VecDeque::new();
+    let mut batch = QueueBuf::new();
     // `pull` hands over everything queued and this keeps the first only: safe as `full()` has one slot, so one at most.
     address.0.pull(1, &mut batch);
-    let entry = batch.pop_front()?;
-    address.0.finish_batch(1, entry.bytes, &batch);
-    Some(entry.msg)
+    let (msg, bytes, _, _) = batch.pop_front()?;
+    address.0.finish_batch(1, bytes, &batch);
+    Some(msg)
 }
 
 fn check(model: impl Fn() + Send + Sync + 'static) {
@@ -128,9 +128,9 @@ fn drain_turns(address: &ActorRef<u32>) -> usize {
     let (mb, mut handled) = (&address.0, 0);
     loop {
         let draining = mb.drain_requested.load(Ordering::Acquire);
-        let mut batch = VecDeque::new();
+        let mut batch = QueueBuf::new();
         let remaining = mb.pull(8, &mut batch);
-        let bytes = batch.iter().map(|e| e.bytes).sum();
+        let bytes = batch.total_bytes();
         handled += batch.len();
         mb.release(batch.len(), bytes);
         if draining && remaining == 0 {
@@ -223,7 +223,7 @@ fn a_job_settling_as_a_turn_starts_is_seen_by_it_or_gets_a_turn() {
         let cancel = Arc::new(crate::jobs::Cancel::default());
         let live = LiveJob { cancel: cancel.clone(), kind: JobKind::Job };
         mb.jobs.lock().get_or_insert_default().live.insert(1, live);
-        mb.jobs_live.store(1, Ordering::Relaxed);
+        mb.cold().jobs_live.store(1, Ordering::Relaxed);
         let job = {
             let mb = mb.clone();
             thread::spawn(move || crate::context::settle(&mb, 1, &cancel, crate::context::Settle::Done(1), None))
@@ -258,7 +258,7 @@ fn a_pausing_job_settling_as_a_turn_starts_with_results_held_is_seen_or_gets_a_t
             jobs.live.insert(2, LiveJob { cancel: cancel.clone(), kind: JobKind::Job });
             jobs.pausing.push(2);
         }
-        mb.jobs_live.store(1, Ordering::Relaxed);
+        mb.cold().jobs_live.store(1, Ordering::Relaxed);
         mb.paused.store(true, Ordering::Relaxed);
         mb.jobs_settled.store(true, Ordering::SeqCst);
         let job = {
@@ -297,15 +297,22 @@ fn a_message_queued_while_the_owner_holds_some_is_handed_out_after_them() {
         let sender = address.clone();
         let sent = thread::spawn(move || sender.try_tell(3).is_ok());
         let mb = &address.0;
-        let (mut held, mut seen) = (VecDeque::new(), Vec::new());
+        let (mut held, mut seen) = (QueueBuf::new(), Vec::new());
         // The driver's turns: free the place, take a turn, hand it out, finish; again while runnable.
         let mut turn = |seen: &mut Vec<u32>| {
             scheduled.begin();
             let left = mb.pull(2, &mut held);
-            let taken: Vec<_> = held.drain(..2.min(held.len())).collect();
-            assert!(!taken.is_empty(), "a turn with nothing to hand out");
-            seen.extend(taken.iter().map(|e| e.msg));
-            mb.finish_batch(taken.len(), taken.iter().map(|e| e.bytes).sum(), &held);
+            let mut count = 0;
+            let mut bytes = 0;
+            while count < 2
+                && let Some((msg, b, _, _)) = held.pop_front()
+            {
+                seen.push(msg);
+                count += 1;
+                bytes += b;
+            }
+            assert!(count > 0, "a turn with nothing to hand out");
+            mb.finish_batch(count, bytes, &held);
             left > 0 || !held.is_empty()
         };
         while turn(&mut seen) {}
@@ -331,13 +338,20 @@ fn a_sender_waiting_while_the_owner_holds_a_tail_gets_room_from_its_turn() {
         mailbox.open();
         let address = ActorRef(mailbox);
         let mb = &address.0;
-        let (mut held, mut seen) = (VecDeque::new(), Vec::new());
+        let (mut held, mut seen) = (QueueBuf::new(), Vec::new());
         // A turn of two, as the driver runs it; says how many the owner still holds.
         let mut turn = |seen: &mut Vec<u32>| {
             mb.pull(2, &mut held);
-            let taken: Vec<_> = held.drain(..2.min(held.len())).collect();
-            seen.extend(taken.iter().map(|e| e.msg));
-            mb.finish_batch(taken.len(), taken.iter().map(|e| e.bytes).sum(), &held);
+            let mut count = 0;
+            let mut bytes = 0;
+            while count < 2
+                && let Some((msg, b, _, _)) = held.pop_front()
+            {
+                seen.push(msg);
+                count += 1;
+                bytes += b;
+            }
+            mb.finish_batch(count, bytes, &held);
             held.len()
         };
         (0..3).for_each(|v| {

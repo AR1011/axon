@@ -44,8 +44,8 @@ impl Drive for Turn {
     fn forsake(&mut self) {}
 }
 
-fn cell(pool: &Arc<Pool>, turn: Turn) -> Arc<Cell> {
-    Cell::bare(pool.clone(), Box::new(turn), false)
+fn cell(pool: &Arc<Pool>, turn: Turn) -> Arc<Cell<Turn>> {
+    Cell::bare(pool.clone(), turn, false)
 }
 
 fn check(preemptions: usize, model: impl Fn() + Send + Sync + 'static) {

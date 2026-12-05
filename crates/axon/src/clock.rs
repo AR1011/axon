@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
+
+/// Re-anchor the monotonic-to-wall offset periodically so NTP steps or long-running drift stay bounded.
+const WALL_RESYNC_SECS: u64 = 60;
 
 /// Monotonic time plus a deadline wake registry. All actor timers and deadlines use this.
 #[derive(Clone)]
@@ -22,9 +25,26 @@ impl std::fmt::Debug for Clock {
 
 struct Shared {
     origin: Instant,
+    /// `unix_micros - monotonic_micros` at the most recent anchor read; refreshed every `WALL_RESYNC_SECS`.
+    wall_offset_us: AtomicI64,
+    wall_sync_secs: AtomicU64,
     source: Source,
     state: Mutex<State>,
     changed: Condvar,
+}
+
+impl Shared {
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::disallowed_methods, reason = "periodic system wall-clock re-anchor for trace span timestamps")]
+    fn refresh_wall_anchor(&self, now: Duration) -> u64 {
+        let wall_us =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+        let offset = (wall_us as i64).wrapping_sub(now.as_micros() as i64);
+        self.wall_offset_us.store(offset, Ordering::Relaxed);
+        self.wall_sync_secs.store(now.as_secs(), Ordering::Relaxed);
+        wall_us
+    }
 }
 
 enum Source {
@@ -113,14 +133,35 @@ impl Clock {
 
     #[expect(clippy::disallowed_methods, reason = "the system clock's origin; the other sources never read it")]
     fn new(source: Source) -> Self {
+        let origin = Instant::now();
+        let origin_wall_us = if matches!(source, Source::System) {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+        } else {
+            0
+        };
         Self(Arc::new(Handle {
             shared: Arc::new(Shared {
-                origin: Instant::now(),
+                origin,
+                wall_offset_us: AtomicI64::new(origin_wall_us as i64),
+                wall_sync_secs: AtomicU64::new(0),
                 source,
                 state: Mutex::default(),
                 changed: Condvar::new(),
             }),
         }))
+    }
+
+    #[inline]
+    pub(crate) fn wall_micros_at(&self, now: Duration) -> u64 {
+        let s = &self.0.shared;
+        if matches!(s.source, Source::System) && !crate::trace::wall_simulated() {
+            if now.as_secs().saturating_sub(s.wall_sync_secs.load(Ordering::Relaxed)) >= WALL_RESYNC_SECS {
+                return s.refresh_wall_anchor(now);
+            }
+            let offset = s.wall_offset_us.load(Ordering::Relaxed);
+            return (now.as_micros() as i64).wrapping_add(offset).max(0) as u64;
+        }
+        crate::trace::unix_micros()
     }
 
     pub(crate) fn is_system(&self) -> bool {
@@ -324,10 +365,6 @@ impl DeadlineWake {
         }
         self.disarm(clock);
         self.0 = Some((clock.register_deadline(at, waker.clone()), waker.clone()));
-    }
-
-    pub(crate) fn armed(&self) -> bool {
-        self.0.is_some()
     }
 
     pub(crate) fn disarm(&mut self, clock: &Clock) {

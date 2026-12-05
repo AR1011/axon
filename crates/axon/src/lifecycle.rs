@@ -30,11 +30,16 @@ pub(crate) struct ExitSignal {
 }
 
 #[derive(Default)]
-struct SignalState {
-    // Boxed: written once, at the end, and every actor holds one.
+struct SignalExtra {
     exit: Option<Box<Exit>>,
     publishing: bool,
     wakers: Vec<Waker>,
+}
+
+#[derive(Default)]
+struct SignalState {
+    // Boxed: only allocated when an actor is awaited or exits.
+    extra: Option<Box<SignalExtra>>,
     watchers: Watchers,
 }
 
@@ -69,22 +74,22 @@ pub(crate) trait ExitWatcher: Send + Sync {
 
 impl ExitSignal {
     pub fn exit(&self) -> Option<Exit> {
-        self.state.lock().exit.as_deref().cloned()
+        self.state.lock().extra.as_deref().and_then(|e| e.exit.as_deref().cloned())
     }
 
     /// True from the start of publishing, while the watcher is told and `exit` is not yet visible.
     pub fn ended(&self) -> bool {
-        let s = self.state.lock();
-        s.publishing || s.exit.is_some()
+        self.state.lock().extra.as_deref().is_some_and(|e| e.publishing || e.exit.is_some())
     }
 
     pub fn publish(&self, exit: Exit) {
         {
             let mut s = self.state.lock();
-            if s.publishing || s.exit.is_some() {
+            let extra = s.extra.get_or_insert_with(Default::default);
+            if extra.publishing || extra.exit.is_some() {
                 return;
             }
-            s.publishing = true;
+            extra.publishing = true;
         }
         let exit = Box::new(exit);
         // The watchers first, and the exit visible only after them, so whoever sees it also sees their effects.
@@ -103,8 +108,9 @@ impl ExitSignal {
                     Some(watcher) => watcher,
                     None => {
                         s.watchers = Watchers::default();
-                        s.exit = Some(exit);
-                        break std::mem::take(&mut s.wakers);
+                        let extra = s.extra.get_or_insert_with(Default::default);
+                        extra.exit = Some(exit);
+                        break std::mem::take(&mut extra.wakers);
                     }
                 }
             };
@@ -119,7 +125,8 @@ impl ExitSignal {
     pub fn watch(&self, watcher: Weak<dyn ExitWatcher>) {
         let exit = {
             let mut s = self.state.lock();
-            if s.exit.is_none() {
+            let existing = s.extra.as_deref().and_then(|e| e.exit.as_deref().cloned());
+            if existing.is_none() {
                 match &mut s.watchers {
                     Watchers::One(w) if w.strong_count() == 0 => *w = watcher,
                     Watchers::One(w) => {
@@ -130,7 +137,7 @@ impl ExitSignal {
                 }
                 return;
             }
-            s.exit.as_deref().cloned()
+            existing
         };
         tell(&watcher, &exit.expect("checked"));
     }
@@ -168,17 +175,20 @@ impl ExitSignal {
 
     /// Wakes joiners and generation waiters on a change that is not an exit: readiness, a new generation, a stop asked.
     pub fn touch(&self) {
-        let wakers = std::mem::take(&mut self.state.lock().wakers);
+        let wakers = self.state.lock().extra.as_deref_mut().map(|e| std::mem::take(&mut e.wakers));
         self.changed.notify_all();
-        wake_all(wakers);
+        if let Some(wakers) = wakers {
+            wake_all(wakers);
+        }
     }
 
     pub fn poll(&self, waker: &Waker) -> Option<Exit> {
         let mut s = self.state.lock();
-        if s.exit.is_none() && !s.wakers.iter().any(|w| w.will_wake(waker)) {
-            s.wakers.push(waker.clone());
+        let extra = s.extra.get_or_insert_with(Default::default);
+        if extra.exit.is_none() && !extra.wakers.iter().any(|w| w.will_wake(waker)) {
+            extra.wakers.push(waker.clone());
         }
-        s.exit.as_deref().cloned()
+        extra.exit.as_deref().cloned()
     }
 
     pub fn wait_until<T>(
@@ -195,11 +205,13 @@ impl ExitSignal {
         let deadline = Instant::now() + timeout;
         let mut s = self.state.lock();
         loop {
-            if let Some(v) = check(s.exit.as_deref()) {
+            let exit = s.extra.as_deref().and_then(|e| e.exit.as_deref());
+            if let Some(v) = check(exit) {
                 return Some(v);
             }
             if self.changed.wait_until(&mut s, deadline).timed_out() {
-                return check(s.exit.as_deref());
+                let exit = s.extra.as_deref().and_then(|e| e.exit.as_deref());
+                return check(exit);
             }
         }
     }

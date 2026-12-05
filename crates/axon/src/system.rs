@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -152,22 +152,26 @@ pub struct SystemStats {
 }
 
 struct Registered {
-    name: Option<Arc<str>>,
-    actor_type: &'static str,
-    lifecycle: LifecycleHandle,
     address: Arc<dyn Registrant>,
     started_us: u64,
+    type_id: u32,
+    supervised: bool,
 }
 
 /// What the system keeps of an actor, to find it by name and to read its phase, restarts, when it last restarted and
 /// diagnostics. An unsupervised actor's is its mailbox, so registering one allocates nothing.
 trait Registrant: Any + Send + Sync {
     fn probe(&self) -> (Phase, u64, Option<u64>, Diagnostics);
+    fn lifecycle(self: Arc<Self>) -> LifecycleHandle;
 }
 
 impl<M: Send + 'static> Registrant for Mailbox<M> {
     fn probe(&self) -> (Phase, u64, Option<u64>, Diagnostics) {
         (self.phase(), 0, None, self.diagnostics())
+    }
+
+    fn lifecycle(self: Arc<Self>) -> LifecycleHandle {
+        LifecycleHandle(self)
     }
 }
 
@@ -175,12 +179,20 @@ impl<M: Send + 'static> Registrant for SupervisionHandle<M> {
     fn probe(&self) -> (Phase, u64, Option<u64>, Diagnostics) {
         (self.lifecycle().phase(), self.restarts(), self.restarted_us(), self.diagnostics())
     }
+
+    fn lifecycle(self: Arc<Self>) -> LifecycleHandle {
+        SupervisionHandle::lifecycle(&self)
+    }
 }
 
 #[derive(Default)]
 struct State {
     leave: Option<LeaveReason>,
-    actors: BTreeMap<ActorIncarnation, Registered>,
+    actors: SlotTable<Registered>,
+    /// Reverse lookup for named actors only, so unnamed actors pay nothing.
+    actor_names: HashMap<u64, Arc<str>>,
+    /// Interned actor type names indexed by `Registered::type_id`.
+    actor_types: Vec<&'static str>,
     /// `None` while a start holds the name before its actor exists, so a refused start runs nothing.
     names: HashMap<Arc<str>, Option<ActorIncarnation>>,
     extensions: Vec<Arc<dyn SystemExtension>>,
@@ -188,10 +200,21 @@ struct State {
     report: Option<watch::Receiver<Option<SystemShutdown>>>,
 }
 
+impl State {
+    fn intern_type(&mut self, actor_type: &'static str) -> u32 {
+        if let Some(id) = self.actor_types.iter().position(|&t| std::ptr::eq(t, actor_type) || t == actor_type) {
+            return id as u32;
+        }
+        let id = self.actor_types.len() as u32;
+        self.actor_types.push(actor_type);
+        id
+    }
+}
+
 struct Inner {
     runtime: Runtime,
     tokio: tokio::runtime::Handle,
-    mailbox: MailboxLimits,
+    mailbox: Arc<MailboxLimits>,
     timing_sample_every: u32,
     tracer: Arc<Tracer>,
     dead: Arc<DeadLetters>,
@@ -216,27 +239,35 @@ struct Retired {
 
 impl ExitWatcher for Inner {
     fn exited(&self, exit: &Exit) {
-        // A family is kept under generation 0 and ends at whichever generation it reached.
-        let family = ActorIncarnation { generation: 0, ..exit.incarnation };
-        let entry = {
+        if exit.incarnation.runtime != self.runtime.id() {
+            return;
+        }
+        let slot = exit.incarnation.slot;
+        let (entry, actor_type, name) = {
             let mut state = self.state.lock();
-            let Some(entry) = state.actors.remove(&exit.incarnation).or_else(|| state.actors.remove(&family)) else {
+            let matches = state.actors.get(slot).is_some_and(|e| e.supervised || exit.incarnation.generation == 1);
+            if !matches {
+                return;
+            }
+            let Some(entry) = state.actors.remove(slot) else {
                 return;
             };
-            if let Some(name) = &entry.name {
+            let actor_type = state.actor_types[entry.type_id as usize];
+            let name = state.actor_names.remove(&slot);
+            if let Some(name) = &name {
                 state.names.remove(name);
             }
-            entry
+            (entry, actor_type, name)
         };
         let (_, restarts, _, mut diagnostics) = entry.address.probe();
         diagnostics.dead_letters += exit.discarded_messages() as u64;
-        self.dead.record_exit(exit, entry.actor_type, entry.name.as_ref());
+        self.dead.record_exit(exit, actor_type, name.as_ref());
         // Its own fault: one failure across a linked group counts once, as `keyed_failed` counts it.
         let failed = exit.reason.is_own_failure();
         let mut retired = self.retired.lock();
         retired.stopped += 1;
         retired.failed += failed as u64;
-        retired.types.entry(entry.actor_type).or_default().add(restarts, &diagnostics);
+        retired.types.entry(actor_type).or_default().add(restarts, &diagnostics);
     }
 }
 
@@ -339,7 +370,7 @@ impl ActorSystemBuilder {
         Ok(ActorSystem(Arc::new(Inner {
             runtime,
             tokio,
-            mailbox: self.mailbox,
+            mailbox: Arc::new(self.mailbox),
             timing_sample_every: self.timing_sample_every,
             tracer,
             dead,
@@ -416,7 +447,15 @@ impl ActorSystem {
 
     /// The name a running actor was registered under.
     pub fn name_of(&self, actor: ActorIncarnation) -> Option<Arc<str>> {
-        self.0.state.lock().actors.get(&actor)?.name.clone()
+        if actor.runtime != self.0.runtime.id() {
+            return None;
+        }
+        let state = self.0.state.lock();
+        let entry = state.actors.get(actor.slot)?;
+        if entry.supervised != (actor.generation == 0) {
+            return None;
+        }
+        state.actor_names.get(&actor.slot).cloned()
     }
 
     /// Where the actors' jobs run unless a job names another executor: `RuntimeConfig::job_executor`, or the system's
@@ -475,7 +514,7 @@ impl ActorSystem {
             source,
             name: None,
             execution: Execution::Shared,
-            mailbox: MailboxConfig::from(self.0.mailbox)
+            mailbox: MailboxConfig::from(*self.0.mailbox)
                 .with_timing(self.0.timing_sample_every)
                 .with_tracer(self.0.tracer.clone()),
             policy: None,
@@ -499,8 +538,10 @@ impl ActorSystem {
     /// What is registered under `name`, taken out of the lock.
     fn registered(&self, name: &str) -> Option<(LifecycleHandle, Arc<dyn Registrant>)> {
         let state = self.0.state.lock();
-        let entry = state.actors.get(state.names.get(name)?.as_ref()?)?;
-        Some((entry.lifecycle.clone(), entry.address.clone()))
+        let key = state.names.get(name)?.as_ref()?;
+        let entry = state.actors.get(key.slot)?;
+        let address = entry.address.clone();
+        Some((address.clone().lifecycle(), address))
     }
 
     fn handle<M: Send + 'static>(&self, address: ActorRef<M>, lifecycle: LifecycleHandle) -> ActorHandle<M> {
@@ -525,14 +566,32 @@ impl ActorSystem {
         if !(1..=1000).contains(&limit) {
             return Err(SystemError::Configuration("limit must be 1..=1000"));
         }
+        let runtime_id = self.0.runtime.id();
         let (mut probes, total) = {
             let state = self.0.state.lock();
-            let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-            let range = state.actors.range((lower, std::ops::Bound::Unbounded));
-            let probes: Vec<_> = range
-                .take(limit + 1)
-                .map(|(id, r)| (*id, r.name.clone(), r.actor_type, r.started_us, r.address.clone()))
-                .collect();
+            let start_slot = match after {
+                None => Some(0),
+                Some(a) if a.runtime < runtime_id => Some(0),
+                Some(a) if a.runtime > runtime_id => None,
+                Some(a) => Some(a.slot),
+            };
+            let probes: Vec<_> = match start_slot {
+                Some(start) => state
+                    .actors
+                    .range_from(start)
+                    .filter_map(|(slot, r)| {
+                        let id = ActorIncarnation { runtime: runtime_id, slot, generation: u64::from(!r.supervised) };
+                        if after.is_some_and(|a| id <= a) {
+                            return None;
+                        }
+                        let name = state.actor_names.get(&slot).cloned();
+                        let actor_type = state.actor_types[r.type_id as usize];
+                        Some((id, name, actor_type, r.started_us, r.address.clone()))
+                    })
+                    .take(limit + 1)
+                    .collect(),
+                None => Vec::new(),
+            };
             (probes, state.actors.len())
         };
         let more = probes.len() > limit;
@@ -570,22 +629,32 @@ impl ActorSystem {
     }
 
     /// Registers what a start spawned, or stops it if the system closed meanwhile.
-    fn register(&self, key: ActorIncarnation, entry: Registered) -> Result<(), SystemError> {
+    fn register(
+        &self,
+        key: ActorIncarnation,
+        name: Option<Arc<str>>,
+        actor_type: &'static str,
+        lifecycle: &LifecycleHandle,
+        address: Arc<dyn Registrant>,
+        started_us: u64,
+    ) -> Result<(), SystemError> {
         let mut state = self.0.state.lock();
         // The name was claimed by `claim_name`: this start fills it or gives it back.
         if self.0.closed.load(Ordering::Relaxed) {
-            if let Some(name) = &entry.name {
+            if let Some(name) = &name {
                 state.names.remove(name);
             }
             drop(state);
-            entry.lifecycle.stop();
+            lifecycle.stop();
             return Err(SystemError::Closed);
         }
-        if let Some(name) = &entry.name {
+        let type_id = state.intern_type(actor_type);
+        if let Some(name) = name {
             state.names.insert(name.clone(), Some(key));
+            state.actor_names.insert(key.slot, name);
         }
-        let lifecycle = entry.lifecycle.clone();
-        state.actors.insert(key, entry);
+        let supervised = key.generation == 0;
+        state.actors.insert(key.slot, Registered { address, started_us, type_id, supervised });
         state.started += 1;
         drop(state);
         let watcher: Weak<dyn ExitWatcher> = Arc::downgrade(&self.0) as _;
@@ -656,7 +725,7 @@ async fn coordinate(inner: &Arc<Inner>, leave: LeaveReason) -> SystemShutdown {
         }
     }
 
-    let actors: Vec<_> = inner.state.lock().actors.values().map(|r| r.lifecycle.clone()).collect();
+    let actors: Vec<_> = inner.state.lock().actors.values().map(|r| r.address.clone().lifecycle()).collect();
     let clock = inner.runtime.clock().clone();
     for actor in &actors {
         actor.drain(Some(clock.now().saturating_add(until(drained))));
@@ -767,17 +836,16 @@ impl<A: Actor + Send> ActorBuilder<'_, A, A> {
     pub fn start(self) -> Result<ActorHandle<A::Message>, SystemError> {
         let name = self.claim_name()?;
         let started_us = unix_micros();
-        let spawned = self.system.0.runtime.spawn(self.source, self.execution, self.mailbox);
+        let shared_limits = (self.mailbox.limits == *self.system.0.mailbox).then(|| self.system.0.mailbox.clone());
+        let spawned = self.system.0.runtime.spawn_with_limits(self.source, self.execution, self.mailbox, shared_limits);
         let spawned = spawned.map_err(|e| self.system.unclaim(&name, e))?;
         self.system.register(
             spawned.address.incarnation(),
-            Registered {
-                name,
-                actor_type: std::any::type_name::<A>(),
-                lifecycle: spawned.lifecycle.clone(),
-                address: spawned.address.0.clone(),
-                started_us,
-            },
+            name,
+            std::any::type_name::<A>(),
+            &spawned.lifecycle,
+            spawned.address.0.clone(),
+            started_us,
         )?;
         Ok(self.system.handle(spawned.address, spawned.lifecycle))
     }
@@ -804,13 +872,11 @@ impl<A: Actor + Send, F: FnMut() -> A + Send + 'static> ActorBuilder<'_, A, F> {
         let lifecycle = family.lifecycle();
         self.system.register(
             ActorIncarnation { generation: 0, ..lifecycle.incarnation() },
-            Registered {
-                name,
-                actor_type: std::any::type_name::<A>(),
-                lifecycle: lifecycle.clone(),
-                address: Arc::new(family.clone()),
-                started_us,
-            },
+            name,
+            std::any::type_name::<A>(),
+            &lifecycle,
+            Arc::new(family.clone()),
+            started_us,
         )?;
         Ok(SupervisedHandle { family, lifecycle, request_timeout: inner.request_timeout })
     }

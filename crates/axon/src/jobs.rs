@@ -46,19 +46,24 @@ fn block_on(mut fut: AsyncJob) {
 
 type Submit = dyn Fn(Job) -> Result<(), Job> + Send + Sync;
 
+struct JobExecutorInner {
+    submit: Box<Submit>,
+    manual: Option<ManualJobs>,
+}
+
 /// Where actor jobs run. Submission never blocks the actor: a saturated executor refuses. A job it drops unfinished
 /// settles anyway: as cancelled if its actor had cancelled it, and otherwise by ending its actor
 /// `Failed("a job was dropped by its executor")`.
 #[derive(Clone)]
-pub struct JobExecutor {
-    submit: Arc<Submit>,
-    /// A manual executor's queue, which `EmbeddedDriver::run_until_idle` runs.
-    pub(crate) manual: Option<ManualJobs>,
-}
+pub struct JobExecutor(Arc<JobExecutorInner>);
 
 impl JobExecutor {
     pub fn custom(submit: impl Fn(Job) -> Result<(), Job> + Send + Sync + 'static) -> Self {
-        Self { submit: Arc::new(submit), manual: None }
+        Self(Arc::new(JobExecutorInner { submit: Box::new(submit), manual: None }))
+    }
+
+    pub(crate) fn manual_jobs(&self) -> Option<&ManualJobs> {
+        self.0.manual.as_ref()
     }
 
     /// Async jobs as tasks of the tokio runtime `handle` is of, blocking ones on its blocking threads. It never
@@ -103,19 +108,22 @@ impl JobExecutor {
     pub fn manual(capacity: usize) -> (Self, ManualJobs) {
         let queue = Arc::new(Mutex::new(VecDeque::new()));
         let manual = ManualJobs(queue.clone());
-        let executor = Self::custom(move |job| {
-            let mut q = queue.lock();
-            if q.len() >= capacity {
-                return Err(job);
-            }
-            q.push_back(job);
-            Ok(())
-        });
-        (Self { manual: Some(manual.clone()), ..executor }, manual)
+        let executor = Self(Arc::new(JobExecutorInner {
+            submit: Box::new(move |job| {
+                let mut q = queue.lock();
+                if q.len() >= capacity {
+                    return Err(job);
+                }
+                q.push_back(job);
+                Ok(())
+            }),
+            manual: Some(manual.clone()),
+        }));
+        (executor, manual)
     }
 
     pub(crate) fn submit(&self, job: Job) -> Result<(), Job> {
-        (self.submit)(job)
+        (self.0.submit)(job)
     }
 }
 

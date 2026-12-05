@@ -150,15 +150,14 @@ impl Threadless {
     pub fn forsake(&self) {
         let Some(rt) = self.runtime() else { return };
         rt.stopped.store(true, Ordering::Release);
-        let registry = std::mem::take(&mut *rt.registry.lock());
-        let cells: Vec<_> = registry.into_values().filter_map(|(_, cell)| cell.upgrade()).collect();
+        let _registry = std::mem::take(&mut *rt.registry.lock());
+        let cells: Vec<_> = rt
+            .cells
+            .as_ref()
+            .map(|c| std::mem::take(&mut *c.lock()).into_values().filter_map(|cell| cell.upgrade()).collect())
+            .unwrap_or_default();
         for cell in cells {
-            let drive = cell.drive.lock().take();
-            if let Some(mut drive) = drive {
-                drive.forsake();
-            }
-            // Holds its place for good, so a later wake cannot queue it where no pump will take it.
-            cell.scheduled.claim();
+            cell.forsake();
         }
         let queue = &rt.pools[0].pool.queues[0];
         queue.ready.lock().cells.clear();
@@ -275,7 +274,7 @@ pub(crate) trait Drive: Send {
 
 #[derive(Default)]
 struct Ready {
-    cells: VecDeque<Arc<Cell>>,
+    cells: VecDeque<Arc<dyn Runnable>>,
     sleeping: bool,
     /// Set by whoever wakes the sleeping owner, so a wake that lands before the wait is not lost.
     notified: bool,
@@ -352,12 +351,12 @@ impl Queue {
         Duration::from_nanos(now.saturating_sub(idle))
     }
 
-    fn push(&self, cell: Arc<Cell>) {
+    fn push(&self, cell: Arc<dyn Runnable>) {
         self.push_into(self.ready.lock(), cell);
     }
 
     /// `push`, under the lock the caller took.
-    fn push_into(&self, mut ready: sync::MutexGuard<'_, Ready>, cell: Arc<Cell>) {
+    fn push_into(&self, mut ready: sync::MutexGuard<'_, Ready>, cell: Arc<dyn Runnable>) {
         ready.cells.push_back(cell);
         self.queued.len.store(ready.cells.len(), Ordering::Relaxed);
         let woke = ready.claim_wake().then(|| ready.pump.take());
@@ -398,7 +397,7 @@ impl Queue {
         }
     }
 
-    fn pop(&self) -> Option<Arc<Cell>> {
+    fn pop(&self) -> Option<Arc<dyn Runnable>> {
         if !self.queued() {
             return None;
         }
@@ -410,7 +409,7 @@ impl Queue {
 
     /// Moves the older half into `into`. The queue keeps its buffer: one left the remainder in a new one, which the
     /// busy owner grew again by doubling after every theft.
-    fn take_half(&self, into: &mut VecDeque<Arc<Cell>>) {
+    fn take_half(&self, into: &mut VecDeque<Arc<dyn Runnable>>) {
         // Thieves never queue on the lock: one that finds it held leaves the queue to whoever holds it.
         let Some(mut ready) = self.ready.try_lock() else { return };
         let half = ready.cells.len().div_ceil(2);
@@ -468,6 +467,7 @@ struct Pool {
     /// The shared pool of a threaded runtime with no pinned cores, whose actors may take a turn on an asking thread
     /// (`run_here`). Not a named pool, whose actors are kept on its own workers, nor workers pinned to cores.
     here: bool,
+    budget: TurnBudget,
 }
 
 /// Change only when a worker sleeps or wakes, so every push can afford to read them. Apart from `queues`, which
@@ -486,7 +486,7 @@ struct Sleepers {
 /// for what it takes, kept so that a theft allocates nothing.
 struct Thief {
     seen: Vec<(u64, u64)>,
-    taken: VecDeque<Arc<Cell>>,
+    taken: VecDeque<Arc<dyn Runnable>>,
 }
 
 /// A busy worker's queue at least this deep is shared with idle workers even while its turns keep moving.
@@ -501,7 +501,7 @@ sync::thread_local! {
     static WORKER: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// A cell woken by a turn on this worker, to run as soon as that turn ends. Off the workers, the shared pool's cell
     /// woken by `run_here`'s send, for its turn to run here, not queued.
-    static NEXT: RefCell<Option<Arc<Cell>>> = const { RefCell::new(None) };
+    static NEXT: RefCell<Option<Arc<dyn Runnable>>> = const { RefCell::new(None) };
 }
 
 /// Two turns in a row on an asking thread that take longer than `HERE_MAX` keep their actor on the workers for the
@@ -561,12 +561,18 @@ pub(crate) fn run_here<T>(send: impl FnOnce() -> T) -> T {
 }
 
 impl Pool {
+    #[cfg(test)]
     fn new(workers: usize, balance: bool, here: bool) -> Arc<Self> {
+        Self::with_budget(workers, balance, here, TurnBudget::default())
+    }
+
+    fn with_budget(workers: usize, balance: bool, here: bool, budget: TurnBudget) -> Arc<Self> {
         Arc::new(Self {
             queues: (0..workers.max(1)).map(|_| Queue::new()).collect(),
             sleepers: Sleepers { asleep: sync::AtomicUsize::new(0), watching: sync::AtomicUsize::new(0) },
             balance,
             here,
+            budget,
         })
     }
 
@@ -574,10 +580,10 @@ impl Pool {
         self as *const Self as usize
     }
 
-    fn wake(&self, cell: Arc<Cell>, home: usize) {
+    fn wake(&self, cell: Arc<dyn Runnable>, home: usize) {
         let (pool, me) = WORKER.get();
         if pool != self.id() || (!self.balance && home != me) {
-            if pool == CATCHING && self.here && cell.may_run_here() {
+            if pool == CATCHING && self.here && cell.head().may_run_here() {
                 WORKER.set((0, 0));
                 return NEXT.set(Some(cell));
             }
@@ -599,19 +605,28 @@ impl Pool {
     /// the next queue whose lock is free: a worker descheduled while it holds its queue's lock would hold the sender
     /// for the rest of its time slice. It goes round a few times, as a worker that runs frees its lock within a
     /// fraction of a microsecond, and then waits for the next queue's lock rather than the one it found held first.
-    fn push_outside(&self, cell: Arc<Cell>, home: usize) {
+    fn push_outside(&self, cell: Arc<dyn Runnable>, home: usize) {
         let n = self.queues.len();
         if !self.balance || n == 1 {
             return self.queues[home].push(cell);
         }
-        for k in 0..n * 8 {
-            let queue = &self.queues[(home + k) % n];
+        if let Some(ready) = self.queues[home].ready.try_lock() {
+            return self.queues[home].push_into(ready, cell);
+        }
+        let mut idx = if home + 1 == n { 0 } else { home + 1 };
+        let fallback = idx;
+        for _ in 1..n * 8 {
+            let queue = &self.queues[idx];
             if let Some(ready) = queue.ready.try_lock() {
                 return queue.push_into(ready, cell);
             }
+            idx += 1;
+            if idx == n {
+                idx = 0;
+            }
             std::hint::spin_loop();
         }
-        self.queues[(home + 1) % n].push(cell);
+        self.queues[fallback].push(cell);
     }
 
     /// Wakes a sleeping worker to take what a busy worker just queued, unless one is already looking.
@@ -624,6 +639,12 @@ impl Pool {
         if self.sleepers.asleep.load(Ordering::Relaxed) == 0 {
             return;
         }
+        self.wake_a_sleeper();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_a_sleeper(&self) {
         let mut asleep = None;
         for q in &self.queues {
             match q.owner.state.load(Ordering::Relaxed) {
@@ -660,8 +681,10 @@ impl Pool {
                 // watching. Pairs with the fence in `idle`: a sleeper either is counted here or sees this worker busy.
                 if self.balance {
                     fence(Ordering::SeqCst);
-                    if self.sleepers.watching.load(Ordering::Relaxed) == 0 {
-                        self.nudge();
+                    if self.sleepers.asleep.load(Ordering::Relaxed) != 0
+                        && self.sleepers.watching.load(Ordering::Relaxed) == 0
+                    {
+                        self.wake_a_sleeper();
                     }
                 }
             }
@@ -682,7 +705,7 @@ impl Pool {
         NEXT.take();
     }
 
-    fn next(&self, me: usize) -> Option<Arc<Cell>> {
+    fn next(&self, me: usize) -> Option<Arc<dyn Runnable>> {
         NEXT.take().or_else(|| self.queues[me].pop())
     }
 
@@ -727,13 +750,13 @@ impl Pool {
             let (mut spins, mut since) = (0u32, None);
             *hit = loop {
                 // Other queues less often: every read of one competes with its pushers for the line.
-                if self.queues[me].queued() || (spins % 256 == 0 && self.steal(me, thief)) {
+                if self.queues[me].queued() || (spins > 0 && spins.is_multiple_of(256) && self.steal(me, thief)) {
                     break true;
                 }
                 std::hint::spin_loop();
                 spins += 1;
                 // The clock is first read here, so work that arrives at once costs no clock read.
-                if spins % 256 == 0 && since.get_or_insert_with(Instant::now).elapsed() >= limit {
+                if spins.is_multiple_of(256) && since.get_or_insert_with(Instant::now).elapsed() >= limit {
                     break false;
                 }
             };
@@ -816,71 +839,24 @@ impl Scheduled {
     }
 }
 
-struct Cell {
+struct CellHead {
     scheduled: Scheduled,
     /// Whether an asking thread may run its turn, and whether timed, see `HERE_SKIP`.
     skip_here: AtomicU8,
-    drive: Mutex<Option<Box<dyn Drive>>>,
-    pool: Arc<Pool>,
-    /// The worker whose queue takes this cell's wakes from outside the pool.
-    home: usize,
-    budget: TurnBudget,
-    slot: u64,
     dedicated: bool,
+    /// The worker whose queue takes this cell's wakes from outside the pool.
+    home: u32,
+    pool: Arc<Pool>,
+    /// Set only when this cell's budget differs from `pool.budget` (e.g. a named pool on a threadless runtime).
+    custom_budget: Option<Box<TurnBudget>>,
+    slot: u64,
     runtime: std::sync::Weak<Inner>,
 }
 
-impl std::task::Wake for Cell {
-    fn wake(self: Arc<Self>) {
-        self.notify();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.notify();
-    }
-}
-
-impl Cell {
-    fn notify(self: &Arc<Self>) {
-        if self.scheduled.claim() {
-            self.pool.wake(self.clone(), self.home);
-        }
-    }
-
-    /// One turn. True when the cell is still runnable and the caller holds its place and must run it again.
-    fn run(self: &Arc<Self>) -> bool {
-        self.scheduled.begin();
-        self.turn(self.drive.lock(), self.budget)
-    }
-
-    /// One turn of a single message on this thread, off the workers, for a cell whose place it holds. A cell whose last
-    /// turn still runs on a worker is queued instead, as is one with more to do after the turn.
-    #[expect(clippy::disallowed_methods, reason = "a turn's length on an asking thread, which is on the system clock")]
-    fn run_here(self: Arc<Self>) {
-        let again = match self.drive.try_lock() {
-            Some(drive) => {
-                let skip = self.skip_here.load(Ordering::Relaxed);
-                let probe = skip != 0;
-                let began = (probe || crate::trace::random_u64().is_multiple_of(HERE_TIMED)).then(Instant::now);
-                self.scheduled.begin();
-                // The asking thread's trace is not the actor's: on a worker none is current between messages.
-                let budget = TurnBudget { max_messages: std::num::NonZeroUsize::MIN, ..self.budget };
-                let again = crate::trace::enter(None, || self.turn(drive, budget));
-                match began.map(|at| at.elapsed() > HERE_MAX) {
-                    Some(true) => {
-                        let next = if skip == HERE_STRUCK { HERE_SKIP } else { HERE_STRUCK };
-                        self.skip_here.store(next, Ordering::Relaxed);
-                    }
-                    Some(false) if probe => self.skip_here.store(0, Ordering::Relaxed),
-                    _ => {}
-                }
-                again
-            }
-            None => true,
-        };
-        if again {
-            self.requeue();
-        }
+impl CellHead {
+    #[inline]
+    fn budget(&self) -> TurnBudget {
+        self.custom_budget.as_deref().copied().unwrap_or(self.pool.budget)
     }
 
     /// False for the asks that come while a long turn on an asking thread keeps it on the workers.
@@ -891,15 +867,51 @@ impl Cell {
         }
         skip <= HERE_FRESH
     }
+}
 
+/// Type-erased cell held in worker run queues; the concrete `Driver` or `Supervised` lives inline in `Cell<D>`.
+trait Runnable: Send + Sync {
+    fn head(&self) -> &CellHead;
+    /// One turn. True when the cell is still runnable and the caller holds its place and must run it again.
+    fn run(&self) -> bool;
+    /// One turn of a single message on this thread, off the workers, for a cell whose place it holds. A cell whose last
+    /// turn still runs on a worker is queued instead, as is one with more to do after the turn.
+    fn run_here(self: Arc<Self>);
     /// As a wake from outside the pool, for a cell whose place this thread holds.
-    fn requeue(self: Arc<Self>) {
-        let pool = self.pool.clone();
-        let home = self.home;
-        pool.push_outside(self, home);
+    fn requeue(self: Arc<Self>);
+    fn forsake(&self);
+    /// Why nothing will run this cell's next turn, if it is owed one: it is not scheduled, or it is and every worker
+    /// that could run it sleeps. `None` while a turn runs.
+    fn stalled(&self) -> Option<String>;
+}
+
+struct Cell<D: Drive> {
+    head: CellHead,
+    drive: Mutex<Option<D>>,
+}
+
+impl<D: Drive + 'static> std::task::Wake for Cell<D> {
+    fn wake(self: Arc<Self>) {
+        if self.head.scheduled.claim() {
+            let home = self.head.home as usize;
+            let pool = self.head.pool.clone();
+            pool.wake(self, home);
+        }
     }
 
-    fn turn(&self, mut drive: sync::MutexGuard<'_, Option<Box<dyn Drive>>>, budget: TurnBudget) -> bool {
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notify();
+    }
+}
+
+impl<D: Drive + 'static> Cell<D> {
+    fn notify(self: &Arc<Self>) {
+        if self.head.scheduled.claim() {
+            self.head.pool.wake(self.clone(), self.head.home as usize);
+        }
+    }
+
+    fn turn(&self, mut drive: sync::MutexGuard<'_, Option<D>>, budget: TurnBudget) -> bool {
         let Some(d) = drive.as_mut() else { return false };
         // A turn that unwinds leaves the driver in an unknown state. It is never run again: the actor
         // ends, its Exit is published, and a dedicated thread is released.
@@ -911,29 +923,85 @@ impl Cell {
             let finished = drive.take();
             drop(drive);
             let _ = catch_unwind(AssertUnwindSafe(|| drop(finished)));
-            if let Some(rt) = self.runtime.upgrade() {
-                rt.registry.lock().remove(&self.slot);
+            if let Some(rt) = self.head.runtime.upgrade() {
+                rt.registry.lock().remove(self.head.slot);
+                if let Some(cells) = &rt.cells {
+                    cells.lock().remove(self.head.slot);
+                }
                 rt.actors.fetch_sub(1, Ordering::AcqRel);
             }
-            if self.dedicated {
-                self.pool.shutdown();
+            if self.head.dedicated {
+                self.head.pool.shutdown();
             }
             return false;
         }
         drop(drive);
-        runnable && self.scheduled.claim()
+        runnable && self.head.scheduled.claim()
+    }
+}
+
+impl<D: Drive + 'static> Runnable for Cell<D> {
+    #[inline]
+    fn head(&self) -> &CellHead {
+        &self.head
     }
 
-    /// Why nothing will run this cell's next turn, if it is owed one: it is not scheduled, or it is and every worker
-    /// that could run it sleeps. `None` while a turn runs.
+    fn run(&self) -> bool {
+        self.head.scheduled.begin();
+        self.turn(self.drive.lock(), self.head.budget())
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "a turn's length on an asking thread, which is on the system clock")]
+    fn run_here(self: Arc<Self>) {
+        let again = match self.drive.try_lock() {
+            Some(drive) => {
+                let skip = self.head.skip_here.load(Ordering::Relaxed);
+                let probe = skip != 0;
+                let began = (probe || crate::trace::random_u64().is_multiple_of(HERE_TIMED)).then(Instant::now);
+                self.head.scheduled.begin();
+                // The asking thread's trace is not the actor's: on a worker none is current between messages.
+                let budget = TurnBudget { max_messages: std::num::NonZeroUsize::MIN, ..self.head.budget() };
+                let again = crate::trace::enter(None, || self.turn(drive, budget));
+                match began.map(|at| at.elapsed() > HERE_MAX) {
+                    Some(true) => {
+                        let next = if skip == HERE_STRUCK { HERE_SKIP } else { HERE_STRUCK };
+                        self.head.skip_here.store(next, Ordering::Relaxed);
+                    }
+                    Some(false) if probe => self.head.skip_here.store(0, Ordering::Relaxed),
+                    _ => {}
+                }
+                again
+            }
+            None => true,
+        };
+        if again {
+            self.requeue();
+        }
+    }
+
+    fn requeue(self: Arc<Self>) {
+        let pool = self.head.pool.clone();
+        let home = self.head.home as usize;
+        pool.push_outside(self, home);
+    }
+
+    fn forsake(&self) {
+        let drive = self.drive.lock().take();
+        if let Some(mut drive) = drive {
+            drive.forsake();
+        }
+        // Holds its place for good, so a later wake cannot queue it where no pump will take it.
+        self.head.scheduled.claim();
+    }
+
     fn stalled(&self) -> Option<String> {
         let drive = self.drive.try_lock()?;
         let drive = drive.as_ref()?;
-        if !self.scheduled.0.load(Ordering::SeqCst) {
+        if !self.head.scheduled.0.load(Ordering::SeqCst) {
             return drive.owed().map(|what| format!("has {what} to handle and is not scheduled"));
         }
-        let asleep = self.pool.queues.iter().all(|q| q.owner.state.load(Ordering::Relaxed) == ASLEEP);
-        let sleeps: u64 = self.pool.queues.iter().map(|q| q.parks.load(Ordering::Relaxed)).sum();
+        let asleep = self.head.pool.queues.iter().all(|q| q.owner.state.load(Ordering::Relaxed) == ASLEEP);
+        let sleeps: u64 = self.head.pool.queues.iter().map(|q| q.parks.load(Ordering::Relaxed)).sum();
         asleep.then(|| format!("is scheduled and every worker of its pool sleeps (sleeps {sleeps})"))
     }
 }
@@ -953,7 +1021,7 @@ impl Placed {
         if !cores.iter().all(|core| available.contains(core)) {
             return Err(SpawnError::InvalidPool("a core this process may not run on"));
         }
-        let pool = Pool::new(config.workers, config.balance, here);
+        let pool = Pool::with_budget(config.workers, config.balance, here, config.turn_budget);
         for i in 0..pool.queues.len() {
             let (worker, spin) = (pool.clone(), config.spin);
             let core = (!cores.is_empty()).then(|| cores[i % cores.len()]);
@@ -982,13 +1050,15 @@ struct Inner {
     next_slot: AtomicU64,
     actors: AtomicUsize,
     stopped: AtomicBool,
-    registry: Mutex<BTreeMap<u64, (LifecycleHandle, std::sync::Weak<Cell>)>>,
+    registry: Mutex<SlotTable<LifecycleHandle>>,
+    /// Kept for the debug watchdog, threadless crashes, and tests; `None` on release threaded runtimes.
+    cells: Option<Mutex<SlotTable<std::sync::Weak<dyn Runnable>>>>,
 }
 
 impl Inner {
     fn stop_all(&self) -> Vec<LifecycleHandle> {
         self.stopped.store(true, Ordering::Release);
-        let handles: Vec<_> = self.registry.lock().values().map(|(h, _)| h.clone()).collect();
+        let handles: Vec<_> = self.registry.lock().values().cloned().collect();
         handles.iter().for_each(|h| h.stop_with(StopReason::RuntimeShutdown));
         handles
     }
@@ -1060,7 +1130,7 @@ impl Runtime {
             turn_budget: config.turn_budget,
         };
         let available = RuntimeConfig::allowed_cores();
-        let threadless = config.threadless.is_some().then(|| Pool::new(1, true, false));
+        let threadless = config.threadless.is_some().then(|| Pool::with_budget(1, true, false, config.turn_budget));
         let mut pools: Vec<Placed> = Vec::new();
         for pool in std::iter::once(shared).chain(config.pools.iter().cloned()) {
             // Turns on asking threads would leave cores pinned to the workers.
@@ -1080,6 +1150,7 @@ impl Runtime {
                 }
             }
         }
+        let track_cells = cfg!(debug_assertions) || cfg!(test) || config.threadless.is_some();
         let inner = Arc::new(Inner {
             id: next_runtime_id(),
             config,
@@ -1088,6 +1159,7 @@ impl Runtime {
             actors: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             registry: Mutex::default(),
+            cells: track_cells.then(Mutex::default),
         });
         if let Some(threadless) = &inner.config.threadless {
             let bound = threadless.0.runtime.set(Arc::downgrade(&inner));
@@ -1103,6 +1175,10 @@ impl Runtime {
 
     pub fn clock(&self) -> &Clock {
         &self.0.config.clock
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
     }
 
     pub(crate) fn job_executor(&self) -> Option<&JobExecutor> {
@@ -1165,21 +1241,25 @@ impl Runtime {
         let slot = inner.next_slot.fetch_add(1, Ordering::Relaxed);
         let dedicated = execution == Execution::Dedicated && inner.config.threadless.is_none();
         let (pool, home) = if dedicated {
-            (Pool::new(1, true, false), 0)
+            (Pool::with_budget(1, true, false, placed.budget), 0)
         } else {
             let n = placed.pool.queues.len();
             (placed.pool.clone(), placed.next_worker.fetch_add(1, Ordering::Relaxed) % n)
         };
-        let cell = Arc::new(Cell {
-            scheduled: Scheduled::new(),
-            skip_here: AtomicU8::new(HERE_FRESH),
+        let same_budget = (placed.budget.max_messages, placed.budget.max_elapsed)
+            == (pool.budget.max_messages, pool.budget.max_elapsed);
+        let cell = Arc::new(Cell::<D> {
+            head: CellHead {
+                scheduled: Scheduled::new(),
+                skip_here: AtomicU8::new(HERE_FRESH),
+                dedicated,
+                home: home as u32,
+                pool: pool.clone(),
+                custom_budget: (!same_budget).then(|| Box::new(placed.budget)),
+                slot,
+                runtime: Arc::downgrade(inner),
+            },
             drive: Mutex::new(None),
-            pool: pool.clone(),
-            home,
-            budget: placed.budget,
-            slot,
-            dedicated,
-            runtime: Arc::downgrade(inner),
         });
         let notify = Waker::from(cell.clone());
         let incarnation = ActorIncarnation { runtime: inner.id, slot, generation: 1 };
@@ -1201,9 +1281,15 @@ impl Runtime {
                 return Err(e);
             }
         };
-        inner.registry.lock().insert(slot, (lifecycle.clone(), Arc::downgrade(&cell)));
-        *cell.drive.lock() = Some(Box::new(drive));
-        if inner.stopped.load(Ordering::Acquire) {
+        if let Some(cells) = &inner.cells {
+            let weak: std::sync::Weak<dyn Runnable> = Arc::downgrade(&cell) as _;
+            cells.lock().insert(slot, weak);
+        }
+        inner.registry.lock().insert(slot, lifecycle);
+        *cell.drive.lock() = Some(drive);
+        if inner.stopped.load(Ordering::Acquire)
+            && let Some(lifecycle) = inner.registry.lock().get(slot).cloned()
+        {
             lifecycle.stop_with(StopReason::RuntimeShutdown);
         }
         cell.notify();
@@ -1216,9 +1302,19 @@ impl Runtime {
         execution: Execution,
         config: impl Into<MailboxConfig<A::Message>>,
     ) -> Result<SpawnHandle<A::Message>, SpawnError> {
-        let (config, clock) = (config.into(), self.0.config.clock.clone());
+        self.spawn_with_limits(actor, execution, config.into(), None)
+    }
+
+    pub(crate) fn spawn_with_limits<A: Actor + Send>(
+        &self,
+        actor: A,
+        execution: Execution,
+        config: MailboxConfig<A::Message>,
+        shared_limits: Option<Arc<MailboxLimits>>,
+    ) -> Result<SpawnHandle<A::Message>, SpawnError> {
+        let clock = self.0.config.clock.clone();
         self.place(execution, move |incarnation, jobs, notify| {
-            let driver = Driver::new(actor, config, clock, incarnation, jobs, Some(notify))?;
+            let driver = Driver::new_with_limits(actor, config, shared_limits, clock, incarnation, jobs, Some(notify))?;
             let handle = SpawnHandle::new(driver.address());
             let lifecycle = handle.lifecycle.clone();
             Ok((driver, handle, lifecycle))
@@ -1272,11 +1368,19 @@ fn watch(runtime: std::sync::Weak<Inner>) {
         std::thread::sleep(STALL_LOOK);
         let Some(inner) = runtime.upgrade().filter(|i| !i.stopped.load(Ordering::Acquire)) else { return };
         // Copied out, so spawns and exits do not wait on the look.
-        let cells: Vec<_> = inner.registry.lock().values().cloned().collect();
+        let tracked: Vec<_> = inner
+            .cells
+            .as_ref()
+            .map(|c| c.lock().range_from(0).map(|(slot, cell)| (slot, cell.clone())).collect())
+            .unwrap_or_default();
+        let cells: Vec<_> = {
+            let reg = inner.registry.lock();
+            tracked.into_iter().filter_map(|(slot, cell)| Some((reg.get(slot)?.incarnation(), cell))).collect()
+        };
         let mut stalls: Vec<String> = (cells.iter())
-            .filter_map(|(h, c)| {
+            .filter_map(|(incarnation, c)| {
                 let stall = c.upgrade()?.stalled()?;
-                Some(format!("actor {} {stall}", h.incarnation()))
+                Some(format!("actor {incarnation} {stall}"))
             })
             .collect();
         // A dedicated actor's worker is its cell's alone, which `Cell::stalled` already covers.
@@ -1300,19 +1404,21 @@ fn watch(runtime: std::sync::Weak<Inner>) {
 }
 
 #[cfg(test)]
-impl Cell {
+impl<D: Drive + 'static> Cell<D> {
     /// A cell homed on worker 0 of `pool`, in no runtime.
-    fn bare(pool: Arc<Pool>, drive: Box<dyn Drive>, dedicated: bool) -> Arc<Self> {
+    fn bare(pool: Arc<Pool>, drive: D, dedicated: bool) -> Arc<Self> {
         Arc::new(Self {
-            scheduled: Scheduled::new(),
-            skip_here: AtomicU8::new(HERE_FRESH),
+            head: CellHead {
+                scheduled: Scheduled::new(),
+                skip_here: AtomicU8::new(HERE_FRESH),
+                dedicated,
+                home: 0,
+                pool,
+                custom_budget: None,
+                slot: 0,
+                runtime: std::sync::Weak::new(),
+            },
             drive: Mutex::new(Some(drive)),
-            pool,
-            home: 0,
-            budget: TurnBudget::default(),
-            slot: 0,
-            dedicated,
-            runtime: std::sync::Weak::new(),
         })
     }
 }

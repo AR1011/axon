@@ -8,7 +8,8 @@ use parking_lot::Mutex;
 use crate::dead::DeadLetters;
 use crate::lifecycle::{ExitWatcher, LifecycleHandle, Member, Watched};
 use crate::system::{ActorHandle, SupervisedHandle, SystemError};
-use crate::types::{ActorIncarnation, Enqueued, Exit, Reject};
+use crate::trace::TraceContext;
+use crate::types::{ActorIncarnation, Enqueued, Exit, Reject, RejectReason};
 
 /// A system's topics by name, each an `Arc<Shared<M>>` of its own message type.
 pub(crate) type Registry = Mutex<HashMap<Arc<str>, Arc<dyn Any + Send + Sync>>>;
@@ -39,10 +40,13 @@ impl<M: Send + 'static> Subscriber<M> {
         }
     }
 
-    fn tell(&self, msg: M) -> Result<Enqueued, Reject<M>> {
+    fn tell(&self, msg: M, ambient: Option<TraceContext>) -> Result<Enqueued, Reject<M>> {
         match self {
-            Self::Actor(actor) => actor.tell(msg),
-            Self::Supervised(family) => family.tell(msg),
+            Self::Actor(actor) => actor.address.0.try_tell_with_trace(msg, ambient),
+            Self::Supervised(family) => match family.family.current() {
+                Some(address) => address.0.try_tell_with_trace(msg, ambient),
+                None => Err(Reject { reason: RejectReason::NotReady, message: msg }),
+            },
         }
     }
 }
@@ -147,7 +151,16 @@ impl<M: Send + 'static> Topic<M> {
     /// took it. Clones `msg` for each subscriber; its `Clone` and `Drop` run while the topic is held, so they must not
     /// subscribe or unsubscribe.
     pub fn publish<T: Into<M> + Clone>(&self, msg: T) -> usize {
-        self.0.list.read().iter().map(|to| self.0.tell(&to.subscriber, msg.clone().into())).sum()
+        let ambient = TraceContext::current();
+        let list = self.0.list.read();
+        let Some((last, rest)) = list.split_last() else {
+            return 0;
+        };
+        let mut delivered = 0;
+        for to in rest {
+            delivered += self.0.tell(&to.subscriber, msg.clone().into(), ambient);
+        }
+        delivered + self.0.tell(&last.subscriber, msg.into(), ambient)
     }
 
     pub fn subscribers(&self) -> usize {
@@ -156,8 +169,8 @@ impl<M: Send + 'static> Topic<M> {
 }
 
 impl<M: Send + 'static> Shared<M> {
-    fn tell(&self, to: &Subscriber<M>, msg: M) -> usize {
-        let Err(Reject { reason, .. }) = to.tell(msg) else { return 1 };
+    fn tell(&self, to: &Subscriber<M>, msg: M, ambient: Option<TraceContext>) -> usize {
+        let Err(Reject { reason, .. }) = to.tell(msg, ambient) else { return 1 };
         self.dead.record_missed(reason, &self.name);
         0
     }

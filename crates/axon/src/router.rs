@@ -1,4 +1,5 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
+use std::ops::BitXor;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -117,14 +118,36 @@ impl<M: Send + 'static> Router<M> {
         let at = match self.0.routing {
             // A turn per member passed over, so the next one does not take its share too; other callers' turns can
             // skip the one that admits, hence the scan after.
-            Routing::RoundRobin => (0..n).map(|_| turn() % n).find(admits).or_else(|| (0..n).find(admits)),
+            Routing::RoundRobin => {
+                let first = turn() % n;
+                if admits(&first) {
+                    Some(first)
+                } else {
+                    (1..n).map(|_| turn() % n).find(admits).or_else(|| (0..n).find(admits))
+                }
+            }
             // ponytail: a look at every member per message; sample two members if pools grow large.
             Routing::LeastLoaded => {
-                let turn = turn();
-                (0..n)
-                    .map(|k| turn.wrapping_add(k) % n)
-                    .filter(admits)
-                    .min_by_key(|&i| list[i].handle.address.0.queued())
+                let mut i = turn() % n;
+                let mut best: Option<(usize, usize)> = None;
+                for _ in 0..n {
+                    let mb = &list[i].handle.address.0;
+                    if mb.admission_phase().is_ok() {
+                        let q = mb.queued();
+                        if q == 0 {
+                            best = Some((i, 0));
+                            break;
+                        }
+                        if best.is_none_or(|(_, bq)| q < bq) {
+                            best = Some((i, q));
+                        }
+                    }
+                    i += 1;
+                    if i == n {
+                        i = 0;
+                    }
+                }
+                best.map(|(i, _)| i)
             }
         }
         .unwrap_or(0); // none admits: the member's own refusal, Closed
@@ -138,8 +161,47 @@ impl<M: Send + 'static> ExitWatcher for Members<M> {
     }
 }
 
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        mix(self.0)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            h = h.rotate_left(5).bitxor(word).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = h.rotate_left(5).bitxor(u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = self.0.rotate_left(5).bitxor(i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+}
+
+#[inline]
 fn hash(value: &(impl Hash + ?Sized)) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = FastHasher(0);
     value.hash(&mut h);
     h.finish()
 }

@@ -1,4 +1,3 @@
-use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,7 +12,7 @@ use crate::context::{Actor, Context, Core, TimerKind};
 use crate::histogram::sampled;
 use crate::jobs::{JobExecutor, ManualJobs};
 use crate::lifecycle::{Lifecycle, LifecycleHandle};
-use crate::mailbox::{ActorRef, DrainEnd, Entry, JobKind, JobState, Mailbox, MailboxConfig};
+use crate::mailbox::{ActorRef, DrainEnd, JobKind, JobState, Mailbox, MailboxConfig, QueueBuf};
 use crate::runtime::Drive;
 use crate::trace::{self, Span, SpanKind, TraceContext};
 use crate::types::*;
@@ -34,7 +33,8 @@ impl OpenSpan {
     ) -> Self {
         let (began, here) = (mailbox.clock.now(), parent.child());
         let outer = trace::replace_current(Some(here));
-        let mut span = Span::begin(parent, here.span, SpanKind::Handle, label);
+        let start_us = mailbox.clock.wall_micros_at(began);
+        let mut span = Span::begin_at(parent, here.span, SpanKind::Handle, label.into(), start_us);
         span.wait = admitted.map_or(Duration::ZERO, |at| began.saturating_sub(at));
         Self { span, began, outer }
     }
@@ -67,7 +67,7 @@ fn failure(outcome: &Result<(), StopReason>) -> Option<&'static str> {
 /// Owned-message iterator over one turn's share of the mailbox.
 pub struct MailboxBatch<'a, M: Send + 'static> {
     /// What the actor holds, of which the turn hands out the first `limit`.
-    entries: &'a mut VecDeque<Entry<M>>,
+    entries: &'a mut QueueBuf<M>,
     limit: usize,
     mailbox: &'a Mailbox<M>,
     until: Option<Duration>,
@@ -75,9 +75,15 @@ pub struct MailboxBatch<'a, M: Send + 'static> {
     actor_type: &'static str,
     open: Option<(&'static str, Duration)>,
     span: Option<OpenSpan>,
+    outer: Option<TraceContext>,
+    pending_spans: Vec<Span>,
     slots: usize,
     bytes: usize,
     overrun: bool,
+    has_fence: bool,
+    has_timings: bool,
+    has_outer: bool,
+    immediate_trace: bool,
 }
 
 impl<M: Send + 'static> MailboxBatch<'_, M> {
@@ -88,76 +94,164 @@ impl<M: Send + 'static> MailboxBatch<'_, M> {
     /// Ends the message handed out last: its timing sample and its span.
     #[inline]
     fn close(&mut self, error: Option<&'static str>) {
-        if self.open.is_some() {
-            self.close_sample();
+        if self.open.is_some()
+            || self.span.is_some()
+            || self.has_outer
+            || !self.pending_spans.is_empty()
+            || self.pending_spans.capacity() > 0
+        {
+            self.close_slow(None, error);
         }
-        if self.span.is_some() {
-            self.close_span(error);
+    }
+
+    #[inline]
+    fn queue_finished_span(&mut self, mut open: OpenSpan, now: Duration, error: Option<&'static str>) {
+        let Some(tracer) = &self.mailbox.tracer else { return };
+        open.span.actor = Some((self.mailbox.incarnation(), self.actor_type));
+        open.span.busy = now.saturating_sub(open.began);
+        open.span.error = error;
+        if self.immediate_trace {
+            tracer.record(open.span);
+            return;
+        }
+        if self.pending_spans.capacity() == 0 {
+            self.pending_spans = trace::take_span_scratch();
+            if self.pending_spans.capacity() < trace::SEGMENT {
+                self.pending_spans.reserve(trace::SEGMENT);
+            }
+        }
+        self.pending_spans.push(open.span);
+        if self.pending_spans.len() >= trace::SEGMENT {
+            tracer.record_batch(&mut self.pending_spans);
         }
     }
 
     #[cold]
-    fn close_sample(&mut self) {
+    #[inline(never)]
+    fn close_slow(&mut self, cached_now: Option<Duration>, error: Option<&'static str>) {
+        let now = if self.open.is_some() || self.span.is_some() {
+            Some(cached_now.unwrap_or_else(|| self.mailbox.clock.now()))
+        } else {
+            None
+        };
+        if let (Some((label, at)), Some(t), Some(now)) = (self.open.take(), self.mailbox.timings(), now) {
+            t.lock().record_message(label, now.saturating_sub(at));
+        }
+        if let (Some(prev), Some(now)) = (self.span.take(), now) {
+            self.queue_finished_span(prev, now, error);
+        }
+        if self.has_outer {
+            trace::replace_current(self.outer.take());
+            self.has_outer = false;
+        }
+        if !self.pending_spans.is_empty()
+            && let Some(tracer) = &self.mailbox.tracer
+        {
+            tracer.record_batch(&mut self.pending_spans);
+        }
+        if self.pending_spans.capacity() > 0 {
+            trace::put_span_scratch(std::mem::take(&mut self.pending_spans));
+        }
+    }
+
+    #[inline(never)]
+    fn next_with_extras(&mut self, cached_now: Option<Duration>) -> Option<M> {
+        let (msg, bytes, at, trace) = self.entries.pop_front()?;
+        self.slots += 1;
+        self.bytes += bytes;
+        if self.open.is_none() && self.span.is_none() && !self.has_outer && at.is_none() && trace.is_none() {
+            return Some(msg);
+        }
+        let now = cached_now.unwrap_or_else(|| self.mailbox.clock.now());
         if let (Some((label, at)), Some(t)) = (self.open.take(), self.mailbox.timings()) {
-            t.lock().record_message(label, self.mailbox.clock.now().saturating_sub(at));
+            t.lock().record_message(label, now.saturating_sub(at));
         }
-    }
-
-    #[cold]
-    fn close_span(&mut self, error: Option<&'static str>) {
-        if let Some(span) = self.span.take() {
-            span.finish(self.mailbox, self.actor_type, error);
+        if let Some(prev) = self.span.take() {
+            self.queue_finished_span(prev, now, None);
+            if trace.is_none() && self.has_outer {
+                trace::replace_current(self.outer.take());
+                self.has_outer = false;
+            }
         }
-    }
-
-    #[cold]
-    fn open_span(&mut self, parent: TraceContext, at: Option<Duration>, msg: &M) {
-        self.span = Some(OpenSpan::begin(self.mailbox, parent, (self.label)(msg), at));
-    }
-
-    #[cold]
-    fn sample(&mut self, at: Duration, msg: &M) {
-        let Some(t) = self.mailbox.timings() else { return };
-        let now = self.mailbox.clock.now();
-        t.lock().mailbox_wait.record(now.saturating_sub(at));
-        let label = (self.label)(msg);
-        self.open = (!label.is_empty()).then_some((label, now));
+        let mut cached_label = None;
+        if let Some(at) = at
+            && self.has_timings
+            && let Some(t) = self.mailbox.timings()
+        {
+            t.lock().mailbox_wait.record(now.saturating_sub(at));
+            let label = (self.label)(&msg);
+            cached_label = Some(label);
+            self.open = (!label.is_empty()).then_some((label, now));
+        }
+        if let Some(parent) = trace {
+            let label = cached_label.unwrap_or_else(|| (self.label)(&msg));
+            let here = parent.child();
+            if self.has_outer {
+                trace::set_current_active(here);
+            } else {
+                self.outer = trace::replace_current(Some(here));
+                self.has_outer = true;
+            }
+            let start_us = self.mailbox.clock.wall_micros_at(now);
+            let mut span = Span::begin_at(parent, here.span, SpanKind::Handle, label.into(), start_us);
+            span.wait = at.map_or(Duration::ZERO, |admitted| now.saturating_sub(admitted));
+            self.span = Some(OpenSpan { span, began: now, outer: None });
+        }
+        Some(msg)
     }
 }
 
 impl<M: Send + 'static> Iterator for MailboxBatch<'_, M> {
     type Item = M;
 
+    #[inline]
     fn next(&mut self) -> Option<M> {
-        self.close(None);
-        if self.mailbox.stop_requested.load(Ordering::Relaxed)
+        if !self.entries.has_extras() {
+            if self.slots >= self.limit
+                || self.mailbox.stop_requested.load(Ordering::Relaxed)
+                || self.mailbox.paused.load(Ordering::Relaxed)
+                || self.mailbox.unstashed.load(Ordering::Relaxed)
+                || (self.has_fence && self.mailbox.fenced())
+            {
+                return None;
+            }
+            if self.until.is_some() && self.slots > 0 && self.until.is_some_and(|u| self.mailbox.clock.now() >= u) {
+                self.overrun = !self.entries.is_empty();
+                return None;
+            }
+            let msg = self.entries.pop_front_plain()?;
+            self.slots += 1;
+            self.bytes += size_of::<M>();
+            return Some(msg);
+        }
+        if self.slots >= self.limit
+            || self.mailbox.stop_requested.load(Ordering::Relaxed)
             || self.mailbox.paused.load(Ordering::Relaxed)
             || self.mailbox.unstashed.load(Ordering::Relaxed)
-            || self.mailbox.fenced()
+            || (self.has_fence && self.mailbox.fenced())
+            || self.entries.is_empty()
         {
+            self.close(None);
             return None;
         }
-        if self.slots >= self.limit {
-            return None;
-        }
-        if self.slots > 0 && self.until.is_some_and(|u| self.mailbox.clock.now() >= u) {
-            self.overrun = !self.entries.is_empty();
-            return None;
-        }
-        let entry = self.entries.pop_front()?;
-        self.slots += 1;
-        self.bytes += entry.bytes;
-        if let Some(at) = entry.at {
-            self.sample(at, &entry.msg);
-        }
-        if let Some(parent) = entry.trace {
-            self.open_span(parent, entry.at, &entry.msg);
-        }
-        Some(entry.msg)
+        let cached_now = if self.slots > 0
+            && let Some(u) = self.until
+        {
+            let now = self.mailbox.clock.now();
+            if now >= u {
+                self.overrun = true;
+                self.close_slow(Some(now), None);
+                return None;
+            }
+            Some(now)
+        } else {
+            None
+        };
+        self.next_with_extras(cached_now)
     }
 }
 
-struct Ending {
+pub(crate) struct Ending {
     reason: StopReason,
     deadline: Option<Duration>,
     discarded: Vec<Discarded>,
@@ -167,25 +261,65 @@ struct Ending {
 
 pub(crate) struct Driver<A: Actor> {
     actor: Option<A>,
+    mailbox: Arc<Mailbox<A::Message>>,
     core: Core<A::Message>,
-    /// The messages taken from the mailbox and not yet handled, oldest first.
-    batch: VecDeque<Entry<A::Message>>,
-    wake: Option<WakeId>,
-    // Boxed: only an actor that is ending needs it.
-    ending: Option<Box<Ending>>,
+    /// The messages taken from the mailbox and not yet handled, oldest first; allocated once an actor warms up.
+    batch: Option<Box<QueueBuf<A::Message>>>,
     /// `on_start` returned `Ok`. The actor opens once it has and no pause holds it.
     started: bool,
     stopped: bool,
-    dropped_timers: usize,
-    handler_observed: u64,
-    /// The idle time, and when the actor last handled a message. Boxed: most actors have none.
-    idle: Option<Box<(Duration, Duration)>>,
+    /// Tracks whether the actor has seen sustained/burst traffic so single-message cold actors release empty buffers.
+    warm_msgs: u8,
 }
 
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_runtime_id() -> u64 {
     NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)
+}
+
+fn invoke_actor<A: Actor>(
+    actor: &mut Option<A>,
+    mailbox: &Arc<Mailbox<A::Message>>,
+    core: &mut Core<A::Message>,
+    f: impl FnOnce(&mut A, &mut Context<'_, A>) -> Result<(), A::Error>,
+) -> Result<(), StopReason> {
+    let actor = actor.as_mut().expect("actor present while running");
+    let mut cx = Context { mailbox, core, _actor: PhantomData };
+    let result = catch_unwind(AssertUnwindSafe(|| f(actor, &mut cx)));
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            let text = catch_unwind(AssertUnwindSafe(|| format!("{error:?}")));
+            let dropped = catch_unwind(AssertUnwindSafe(|| drop(error)));
+            Err(match (text, dropped) {
+                (Ok(text), Ok(())) => StopReason::Failed(text),
+                _ => StopReason::Panicked,
+            })
+        }
+        Err(_) => Err(StopReason::Panicked),
+    }
+}
+
+fn call_actor<A: Actor>(
+    actor: &mut Option<A>,
+    mailbox: &Arc<Mailbox<A::Message>>,
+    core: &mut Core<A::Message>,
+    f: impl FnOnce(&mut A, &mut Context<'_, A>) -> Result<(), A::Error>,
+) -> Result<(), StopReason> {
+    let every = mailbox.sample_every;
+    let started = if every != 0 {
+        let ex = core.extras_mut();
+        ex.handler_observed += 1;
+        sampled(every, ex.handler_observed).then(|| mailbox.clock.now())
+    } else {
+        None
+    };
+    let result = invoke_actor(actor, mailbox, core, f);
+    if let (Some(at), Some(t)) = (started, mailbox.timings()) {
+        t.lock().handler.record(mailbox.clock.now().saturating_sub(at));
+    }
+    result
 }
 
 impl<A: Actor> Driver<A> {
@@ -197,45 +331,39 @@ impl<A: Actor> Driver<A> {
         jobs: Option<JobExecutor>,
         notify: Option<Waker>,
     ) -> Result<Self, SpawnError> {
+        Self::new_with_limits(actor, config, None, clock, incarnation, jobs, notify)
+    }
+
+    pub(crate) fn new_with_limits(
+        actor: A,
+        config: MailboxConfig<A::Message>,
+        shared_limits: Option<Arc<MailboxLimits>>,
+        clock: Clock,
+        incarnation: ActorIncarnation,
+        jobs: Option<JobExecutor>,
+        notify: Option<Waker>,
+    ) -> Result<Self, SpawnError> {
         config.limits.validate().map_err(SpawnError::InvalidLimits)?;
-        let idle = config.idle.map(|after| Box::new((after, Duration::ZERO)));
-        let mailbox = Mailbox::new(config, clock, incarnation, notify);
+        let idle = config.idle.map(|after| (after, Duration::ZERO));
+        let mailbox = Mailbox::new_with_limits(config, shared_limits, clock, incarnation, notify);
+        let extras = idle.map(|idle| Box::new(crate::context::CoreExtras { idle: Some(idle), ..Default::default() }));
         Ok(Self {
             actor: Some(actor),
-            core: Core {
-                mailbox,
-                timers: BTreeMap::new(),
-                timer_seq: 0,
-                children: Vec::new(),
-                jobs,
-                job_seq: 1,
-                stash: None,
-            },
-            batch: VecDeque::new(),
-            wake: None,
-            ending: None,
+            mailbox,
+            core: Core { jobs, extras },
+            batch: None,
             started: false,
             stopped: false,
-            dropped_timers: 0,
-            handler_observed: 0,
-            idle,
+            warm_msgs: 0,
         })
     }
 
     pub(crate) fn address(&self) -> ActorRef<A::Message> {
-        ActorRef(self.core.mailbox.clone())
+        ActorRef(self.mailbox.clone())
     }
 
     fn call(&mut self, f: impl FnOnce(&mut A, &mut Context<'_, A>) -> Result<(), A::Error>) -> Result<(), StopReason> {
-        self.handler_observed += 1;
-        let mb = &self.core.mailbox;
-        let started = sampled(mb.sample_every, self.handler_observed).then(|| mb.clock.now());
-        let result = self.invoke(f);
-        let mb = &self.core.mailbox;
-        if let (Some(at), Some(t)) = (started, mb.timings()) {
-            t.lock().handler.record(mb.clock.now().saturating_sub(at));
-        }
-        result
+        call_actor(&mut self.actor, &self.mailbox, &mut self.core, f)
     }
 
     /// Runs a callback without counting it as a handled message.
@@ -243,32 +371,17 @@ impl<A: Actor> Driver<A> {
         &mut self,
         f: impl FnOnce(&mut A, &mut Context<'_, A>) -> Result<(), A::Error>,
     ) -> Result<(), StopReason> {
-        let actor = self.actor.as_mut().expect("actor present while running");
-        let mut cx = Context { core: &mut self.core, _actor: PhantomData };
-        let result = catch_unwind(AssertUnwindSafe(|| f(actor, &mut cx)));
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                let text = catch_unwind(AssertUnwindSafe(|| format!("{error:?}")));
-                let dropped = catch_unwind(AssertUnwindSafe(|| drop(error)));
-                Err(match (text, dropped) {
-                    (Ok(text), Ok(())) => StopReason::Failed(text),
-                    _ => StopReason::Panicked,
-                })
-            }
-            Err(_) => Err(StopReason::Panicked),
-        }
+        invoke_actor(&mut self.actor, &self.mailbox, &mut self.core, f)
     }
 
     /// One message outside the mailbox batch: a timer, a finished job or a replayed stash message. Its handler time is
     /// sampled as any is, but it has no mailbox wait and no timing by label.
     fn handle(&mut self, msg: A::Message, trace: Option<TraceContext>) -> Result<(), StopReason> {
         let Some(parent) = trace else { return self.call(|a, cx| a.on_message(msg, cx)) };
-        let mb = self.core.mailbox.clone();
         let label = catch_unwind(AssertUnwindSafe(|| A::label(&msg))).unwrap_or("");
-        let open = OpenSpan::begin(&mb, parent, label, None);
-        let outcome = self.call(|a, cx| a.on_message(msg, cx));
-        open.finish(&mb, std::any::type_name::<A>(), failure(&outcome));
+        let open = OpenSpan::begin(&self.mailbox, parent, label, None);
+        let outcome = call_actor(&mut self.actor, &self.mailbox, &mut self.core, |a, cx| a.on_message(msg, cx));
+        open.finish(&self.mailbox, std::any::type_name::<A>(), failure(&outcome));
         outcome
     }
 
@@ -278,43 +391,47 @@ impl<A: Actor> Driver<A> {
             report.stopped = true;
             return report;
         }
-        let mb = self.core.mailbox.clone();
         // The driver is the only writer: the count lives there alone, and the driver stays a word smaller.
-        let turns = mb.stats.turns.load(Ordering::Relaxed) + 1;
-        mb.stats.turns.store(turns, Ordering::Relaxed);
-        let timed = sampled(mb.sample_every, turns);
-        let began = (timed || budget.max_elapsed.is_some()).then(|| mb.clock.now());
+        let turns = self.mailbox.stats.turns.load(Ordering::Relaxed) + 1;
+        self.mailbox.stats.turns.store(turns, Ordering::Relaxed);
+        let timed = sampled(self.mailbox.sample_every, turns);
+        let began = (timed || budget.max_elapsed.is_some()).then(|| self.mailbox.clock.now());
         let until = budget.max_elapsed.zip(began).map(|(max, at)| at.saturating_add(max));
 
-        let advanced = match self.ending {
-            None => self.advance(&mb, budget, until, &mut report),
-            Some(_) => Ok(()),
+        let ending = self.core.extras.as_deref().is_some_and(|e| e.ending.is_some());
+        let advanced = match ending {
+            false => self.advance(budget, until, &mut report),
+            true => Ok(()),
         };
         // Counted before the actor can end: its exit retires these counters into the per-type totals.
         if report.budget_overrun {
-            mb.stats.budget_overruns.fetch_add(1, Ordering::Relaxed);
+            self.mailbox.cold().budget_overruns.fetch_add(1, Ordering::Relaxed);
         }
         let processed = (report.ordinary + report.completions + report.timers) as u64;
         // The driver is the only writer.
-        mb.stats.processed.store(mb.stats.processed.load(Ordering::Relaxed) + processed, Ordering::Relaxed);
+        let prev_processed = self.mailbox.stats.processed.load(Ordering::Relaxed);
+        self.mailbox.stats.processed.store(prev_processed + processed, Ordering::Relaxed);
         if let Err(reason) = advanced {
             self.terminate(reason);
         }
-        self.poll_ending();
+        if self.core.extras.as_deref().is_some_and(|e| e.ending.is_some()) {
+            self.poll_ending();
+        }
 
-        if let (true, Some(at), Some(t)) = (timed, began, mb.timings()) {
-            t.lock().turn.record(mb.clock.now().saturating_sub(at));
+        if let (true, Some(at), Some(t)) = (timed, began, self.mailbox.timings()) {
+            t.lock().turn.record(self.mailbox.clock.now().saturating_sub(at));
         }
         report.stopped = self.stopped;
-        report.next_timer = self.core.timers.first_key_value().map(|(k, _)| k.0);
+        report.next_timer = self.core.extras.as_deref().and_then(|e| e.timers.first_key_value().map(|(k, _)| k.0));
         report.runnable &= !self.stopped;
-        self.rearm();
+        if self.core.extras.is_some() || self.mailbox.drain_requested.load(Ordering::Relaxed) {
+            self.rearm();
+        }
         report
     }
 
     fn advance(
         &mut self,
-        mb: &Arc<Mailbox<A::Message>>,
         budget: TurnBudget,
         until: Option<Duration>,
         report: &mut TurnReport,
@@ -325,7 +442,7 @@ impl<A: Actor> Driver<A> {
             }
             Ok(())
         };
-        stop_check(mb)?;
+        stop_check(&self.mailbox)?;
         if !self.started {
             self.call(|a, cx| a.on_start(cx)).map_err(|reason| match reason {
                 StopReason::Failed(text) => StopReason::StartFailed(text),
@@ -334,8 +451,8 @@ impl<A: Actor> Driver<A> {
             self.started = true;
         }
 
-        if mb.settled() {
-            let (failure, mut left, lifted) = mb.take_settled();
+        if self.mailbox.settled() {
+            let (failure, mut left, lifted) = self.mailbox.take_settled();
             if let Some(reason) = failure {
                 return Err(reason);
             }
@@ -344,10 +461,10 @@ impl<A: Actor> Driver<A> {
             }
             // Only what was there: what settles meanwhile raised the flag again, and waits for the next turn.
             while left > 0 {
-                stop_check(mb)?;
-                let paused = mb.paused.load(Ordering::Relaxed);
+                stop_check(&self.mailbox)?;
+                let paused = self.mailbox.paused.load(Ordering::Relaxed);
                 let (next, lifted) = {
-                    let mut jobs = mb.jobs.lock();
+                    let mut jobs = self.mailbox.jobs.lock();
                     let jobs = jobs.get_or_insert_default();
                     let next = match jobs.next_done(paused) {
                         Some((_, msg, trace)) => Some(Ok((msg, trace))),
@@ -361,7 +478,7 @@ impl<A: Actor> Driver<A> {
                 left -= 1;
                 if lifted {
                     // Its handler may pause again, which holds the rest.
-                    mb.paused.store(false, Ordering::Relaxed);
+                    self.mailbox.paused.store(false, Ordering::Relaxed);
                     self.active();
                 }
                 match next {
@@ -379,126 +496,173 @@ impl<A: Actor> Driver<A> {
                 }
             }
         }
-        if !mb.opened() && !mb.paused.load(Ordering::Relaxed) {
+        if !self.mailbox.opened() && !self.mailbox.paused.load(Ordering::Relaxed) {
             self.active();
-            mb.open();
+            self.mailbox.open();
         }
 
-        if mb.drain_requested.load(Ordering::SeqCst) {
-            if !self.core.timers.is_empty() {
-                let timers = std::mem::take(&mut self.core.timers);
-                self.dropped_timers += timers.len();
+        if self.mailbox.drain_requested.load(Ordering::SeqCst) {
+            if let Some(ex) = self.core.extras.as_deref_mut()
+                && !ex.timers.is_empty()
+            {
+                let timers = std::mem::take(&mut ex.timers);
+                ex.dropped_timers += timers.len();
                 let _ = catch_unwind(AssertUnwindSafe(|| drop(timers)));
             }
-            if let Some(jobs) = mb.jobs.lock().as_deref() {
+            if let Some(jobs) = self.mailbox.jobs.lock().as_deref() {
                 jobs.live.values().filter(|j| matches!(j.kind, JobKind::Source)).for_each(|j| j.cancel.cancel());
             }
         }
-        let now = if self.core.timers.is_empty() { Duration::ZERO } else { mb.clock.now() };
-        for _ in 0..self.core.timers.len() {
-            let Some(entry) = self.core.timers.first_entry().filter(|e| e.key().0 <= now) else { break };
-            let ((at, seq), kind) = entry.remove_entry();
-            stop_check(mb)?;
-            if let Some(t) = mb.timings().filter(|_| sampled(mb.sample_every, report.timers as u64 + 1)) {
-                t.lock().timer_lag.record(now.saturating_sub(at));
-            }
-            let (msg, trace) = match kind {
-                TimerKind::Once(msg, trace) => (msg, trace),
-                TimerKind::Every(period, mut make) => {
-                    let msg = catch_unwind(AssertUnwindSafe(&mut make)).map_err(|_| StopReason::Panicked)?;
-                    let next = at.saturating_add(period).max(now.saturating_add(Duration::from_nanos(1)));
-                    self.core.timers.insert((next, seq), TimerKind::Every(period, make));
-                    (msg, None)
+        let timer_count = self.core.extras.as_deref().map_or(0, |e| e.timers.len());
+        if timer_count > 0 {
+            let now = self.mailbox.clock.now();
+            for _ in 0..timer_count {
+                let removed = self
+                    .core
+                    .extras
+                    .as_deref_mut()
+                    .and_then(|ex| ex.timers.first_entry().filter(|e| e.key().0 <= now).map(|e| e.remove_entry()));
+                let Some(((at, seq), kind)) = removed else { break };
+                stop_check(&self.mailbox)?;
+                if let Some(t) =
+                    self.mailbox.timings().filter(|_| sampled(self.mailbox.sample_every, report.timers as u64 + 1))
+                {
+                    t.lock().timer_lag.record(now.saturating_sub(at));
                 }
-            };
-            report.timers += 1;
-            self.handle(msg, trace)?;
+                let (msg, trace) = match kind {
+                    TimerKind::Once(msg, trace) => (msg, trace),
+                    TimerKind::Every(period, mut make) => {
+                        let msg = catch_unwind(AssertUnwindSafe(&mut make)).map_err(|_| StopReason::Panicked)?;
+                        let next = at.saturating_add(period).max(now.saturating_add(Duration::from_nanos(1)));
+                        self.core.extras_mut().timers.insert((next, seq), TimerKind::Every(period, make));
+                        (msg, None)
+                    }
+                };
+                report.timers += 1;
+                self.handle(msg, trace)?;
+            }
+            self.core.publish_timer_count(&self.mailbox);
+        } else if self.core.extras.is_some() {
+            self.core.publish_timer_count(&self.mailbox);
         }
-        self.core.publish_timer_count();
 
         // The replay and the batch after it share the turn's budget, and as a batch it hands out one message before
         // time can end it.
         let max = budget.max_messages.get();
-        let spent = |n: usize| n >= max || (n > 0 && until.is_some_and(|u| mb.clock.now() >= u));
-        while self.core.released() && !spent(report.ordinary) && !mb.paused.load(Ordering::Relaxed) {
-            stop_check(mb)?;
-            let stash = self.core.stash.as_deref_mut().expect("released");
+        let spent =
+            |n: usize, mb: &Mailbox<A::Message>| n >= max || (n > 0 && until.is_some_and(|u| mb.clock.now() >= u));
+        while self.core.released()
+            && !spent(report.ordinary, &self.mailbox)
+            && !self.mailbox.paused.load(Ordering::Relaxed)
+        {
+            stop_check(&self.mailbox)?;
+            let stash = self.core.extras.as_deref_mut().and_then(|e| e.stash.as_deref_mut()).expect("released");
             let (msg, trace, bytes) = stash.held.pop_front().expect("released from what is held");
             stash.released -= 1;
             stash.bytes -= bytes;
-            mb.unstashed.store(stash.released > 0, Ordering::Relaxed);
+            self.mailbox.unstashed.store(stash.released > 0, Ordering::Relaxed);
             report.ordinary += 1;
             self.handle(msg, trace)?;
             self.active();
         }
 
-        stop_check(mb)?;
+        stop_check(&self.mailbox)?;
         if let Some(after) = self.idle_due() {
             // Closes admission first, as any drain: a message that raced it is still handled. The deadline keeps a job
             // that never ends from holding an actor nobody talks to.
-            mb.request_drain(Some(mb.clock.now().saturating_add(after)));
+            self.mailbox.request_drain(Some(self.mailbox.clock.now().saturating_add(after)));
         }
         // Read before the pull: a drain seen here closed admission first, so what the pull leaves is final.
-        let draining = mb.drain_requested.load(Ordering::SeqCst);
-        let replaying = self.core.released() || spent(report.ordinary);
-        let mut batch = std::mem::take(&mut self.batch);
-        let limit = match mb.paused.load(Ordering::Relaxed) || replaying {
+        let draining = self.mailbox.drain_requested.load(Ordering::SeqCst);
+        let replaying = self.core.released() || spent(report.ordinary, &self.mailbox);
+        let mut batch = self.batch.as_deref_mut().map(std::mem::take).unwrap_or_default();
+        let limit = match self.mailbox.paused.load(Ordering::Relaxed) || replaying {
             true => 0,
             false => max - report.ordinary,
         };
-        let remaining = if limit == 0 { 0 } else { mb.pull(limit, &mut batch) };
+        let pulled = if limit == 0 { 0 } else { self.mailbox.pull(limit, &mut batch) };
+        let has_extras = batch.has_extras();
         let mut view = MailboxBatch {
             entries: &mut batch,
             limit,
-            mailbox: mb,
+            mailbox: &self.mailbox,
             until,
             label: A::label,
             actor_type: std::any::type_name::<A>(),
             open: None,
             span: None,
+            outer: None,
+            pending_spans: Vec::new(),
             slots: 0,
             bytes: 0,
             overrun: false,
+            has_fence: self.mailbox.has_fence(),
+            has_timings: self.mailbox.sample_every != 0,
+            has_outer: false,
+            immediate_trace: has_extras && self.mailbox.tracer.is_some() && trace::Tracer::bridge_active(),
         };
-        let outcome = if view.is_empty() { Ok(()) } else { self.call(|a, cx| a.on_batch(&mut view, cx)) };
-        view.close(failure(&outcome));
+        let outcome = if view.is_empty() {
+            Ok(())
+        } else {
+            call_actor(&mut self.actor, &self.mailbox, &mut self.core, |a, cx| a.on_batch(&mut view, cx))
+        };
+        if has_extras {
+            view.close(failure(&outcome));
+        }
         let (slots, bytes, overrun) = (view.slots, view.bytes, view.overrun);
         // The batch hands out at least one message unless a stop, a pause or a replay is pending, so an `on_batch` that
         // took none would be handed the same batch for ever.
-        let paused = mb.paused.load(Ordering::Relaxed);
+        let paused = self.mailbox.paused.load(Ordering::Relaxed);
         // An `on_batch` may have released the stash before it took anything.
         let replaying = replaying || self.core.released();
-        let stalled =
-            slots == 0 && !batch.is_empty() && !paused && !replaying && !mb.stop_requested.load(Ordering::SeqCst);
+        let stalled = slots == 0
+            && !batch.is_empty()
+            && !paused
+            && !replaying
+            && !self.mailbox.stop_requested.load(Ordering::SeqCst);
         let outcome =
             if stalled { outcome.and(Err(StopReason::Failed("on_batch took no message".into()))) } else { outcome };
         report.ordinary += slots;
         if slots > 0 {
             self.active();
         }
-        report.budget_overrun = overrun || until.is_some_and(|u| mb.clock.now() > u);
-        if outcome.is_err() || mb.stop_requested.load(Ordering::SeqCst) {
+        report.budget_overrun = overrun || until.is_some_and(|u| self.mailbox.clock.now() > u);
+        if outcome.is_err() || self.mailbox.stop_requested.load(Ordering::SeqCst) {
             // Closed before the slots are freed, or a sender waiting for room is admitted to a mailbox about to be
             // discarded. A stop request has closed it already.
-            mb.close(Phase::Stopping);
-            self.batch = batch;
-            mb.release(slots, bytes);
+            self.mailbox.close(Phase::Stopping);
+            if !batch.is_empty() {
+                **self.batch.get_or_insert_with(Default::default) = batch;
+            }
+            self.mailbox.release(slots, bytes);
             outcome?;
-            return stop_check(mb);
+            return stop_check(&self.mailbox);
         }
+        let remaining =
+            if slots == 0 && batch.is_empty() { pulled } else { self.mailbox.finish_batch(slots, bytes, &batch) };
         report.runnable = !paused && (remaining > 0 || !batch.is_empty() || replaying);
-        mb.finish_batch(slots, bytes, &batch);
-        self.batch = batch;
+        if slots > 1 || !batch.is_empty() || remaining > 0 {
+            self.warm_msgs = 2;
+        } else if slots > 0 {
+            self.warm_msgs = self.warm_msgs.saturating_add(1);
+        }
+        if self.warm_msgs < 2 && batch.is_empty() {
+            if batch.capacity() > 0 {
+                batch.release_buffer();
+            }
+        } else {
+            **self.batch.get_or_insert_with(Default::default) = batch;
+        }
 
         if report.ordinary + report.completions + report.timers > 0 {
             self.invoke(|a, cx| a.on_turn_end(cx))?;
-            stop_check(mb)?;
-            report.runnable |= !mb.paused.load(Ordering::Relaxed) && self.core.released();
+            stop_check(&self.mailbox)?;
+            report.runnable |= !self.mailbox.paused.load(Ordering::Relaxed) && self.core.released();
         }
 
         if draining {
             if !report.runnable && !paused {
-                let jobs = mb.jobs.lock();
+                let jobs = self.mailbox.jobs.lock();
                 match JobState::drain_end(jobs.as_deref()) {
                     Some(DrainEnd::Drained) => return Err(StopReason::Drained),
                     Some(DrainEnd::CloseSinks) => jobs.iter().flat_map(|jobs| jobs.live.values()).for_each(|j| {
@@ -509,20 +673,20 @@ impl<A: Actor> Driver<A> {
                     None => {}
                 }
             }
-            if mb.drain_deadline().is_some_and(|d| mb.clock.now() >= d) {
+            if self.mailbox.drain_deadline().is_some_and(|d| self.mailbox.clock.now() >= d) {
                 return Err(StopReason::DrainDeadline);
             }
         }
-        report.runnable |= self.core.timer_due();
+        report.runnable |= self.core.timer_due(&self.mailbox);
         Ok(())
     }
 
     /// As `Drive::owed`, which `EmbeddedDriver` asks too, of an actor that need not be `Send`.
     pub(crate) fn owed(&self) -> Option<&'static str> {
-        if self.stopped || self.ending.is_some() {
+        if self.stopped || self.core.extras.as_deref().is_some_and(|e| e.ending.is_some()) {
             return None;
         }
-        let mb = &self.core.mailbox;
+        let mb = &self.mailbox;
         if !self.started {
             return Some("on_start");
         }
@@ -532,10 +696,12 @@ impl<A: Actor> Driver<A> {
         if mb.settled() {
             return Some("a job result");
         }
-        if !mb.paused.load(Ordering::Relaxed) && (!self.batch.is_empty() || mb.depth() > 0 || self.core.released()) {
+        if !mb.paused.load(Ordering::Relaxed)
+            && (self.batch.as_deref().is_some_and(|b| !b.is_empty()) || mb.depth() > 0 || self.core.released())
+        {
             return Some("a message");
         }
-        if self.core.timer_due() {
+        if self.core.timer_due(mb) {
             return Some("a timer");
         }
         if self.idle_due().is_some() {
@@ -551,12 +717,11 @@ impl<A: Actor> Driver<A> {
     }
 
     fn terminate(&mut self, mut reason: StopReason) {
-        let mb = self.core.mailbox.clone();
+        let mb = &self.mailbox;
         mb.close(Phase::Stopping);
         let queued = mb.discard();
-        let batch = std::mem::take(&mut self.batch);
-        let held = batch.iter().chain(&queued).fold((0, 0), |(slots, bytes), e| (slots + 1, bytes + e.bytes));
-        mb.release(held.0, held.1);
+        let batch = self.batch.take().map(|b| *b).unwrap_or_default();
+        mb.release(batch.len() + queued.len(), batch.total_bytes() + queued.total_bytes());
         let (done, pending_jobs, watches, fired) = {
             match mb.jobs.lock().as_deref_mut() {
                 Some(jobs) => {
@@ -574,9 +739,9 @@ impl<A: Actor> Driver<A> {
         // must drop here, inside the catch_unwind.
         let maps = watches.iter().map(|(_, w)| w).chain(fired.iter().map(|(w, _)| w));
         let maps: Vec<_> = maps.filter_map(|w| w.map.lock().take()).collect();
-        let stash = self.core.stash.take().map(|s| s.held).unwrap_or_default();
+        let stash = self.core.extras.as_deref_mut().and_then(|e| e.stash.take()).map(|s| s.held).unwrap_or_default();
         // Oldest first: what the actor held came before what senders queued since.
-        let lost = batch.iter().chain(&queued).map(|e| (&e.msg, e.trace));
+        let lost = batch.iter_with_trace().chain(queued.iter_with_trace());
         let lost = lost.chain(done.iter().map(|(_, m, t)| (m, *t))).chain(stash.iter().map(|(m, t, _)| (m, *t)));
         let mut discarded: Vec<Discarded> = Vec::new();
         for (msg, trace) in lost {
@@ -587,9 +752,15 @@ impl<A: Actor> Driver<A> {
                 None => discarded.push(Discarded { label, count: 1, trace }),
             }
         }
-        let timers = std::mem::take(&mut self.core.timers);
-        let pending_timers = self.dropped_timers + timers.len();
-        self.core.publish_timer_count();
+        let (timers, pending_timers) = match self.core.extras.as_deref_mut() {
+            Some(ex) => {
+                let timers = std::mem::take(&mut ex.timers);
+                let pending = ex.dropped_timers + timers.len();
+                (timers, pending)
+            }
+            None => (std::collections::BTreeMap::new(), 0),
+        };
+        self.core.publish_timer_count(&self.mailbox);
         let mut actor = self.actor.take();
         let started = self.started;
         let clean = catch_unwind(AssertUnwindSafe(|| drop((queued, batch, done, stash, timers, maps, watches, fired))))
@@ -605,34 +776,37 @@ impl<A: Actor> Driver<A> {
             reason = StopReason::Panicked;
         }
         let drained = reason == StopReason::Drained;
-        let deadline = mb.drain_deadline();
-        for child in &self.core.children {
-            if drained { child.drain(deadline) } else { child.stop() }
+        let deadline = self.mailbox.drain_deadline();
+        if let Some(ex) = self.core.extras.as_deref() {
+            for child in &ex.children {
+                if drained { child.drain(deadline) } else { child.stop() }
+            }
         }
         let deadline = drained.then_some(deadline).flatten();
-        self.ending = Some(Box::new(Ending { reason, deadline, discarded, pending_jobs, pending_timers }));
+        self.core.extras_mut().ending = Some(Ending { reason, deadline, discarded, pending_jobs, pending_timers });
     }
 
     fn poll_ending(&mut self) {
-        let Some(ending) = &mut self.ending else { return };
-        let mb = &self.core.mailbox;
+        let Some(ex) = self.core.extras.as_deref_mut() else { return };
+        let Some(ending) = &mut ex.ending else { return };
+        let mb = &self.mailbox;
         let waker = mb.notify.as_ref();
         let wait = ending.reason == StopReason::Drained;
-        self.core.children.retain(|c| match (wait, waker) {
+        ex.children.retain(|c| match (wait, waker) {
             (true, Some(w)) => c.0.signal().poll(w).is_none(),
             _ => c.exit().is_none(),
         });
         let expired = ending.deadline.is_some_and(|d| mb.clock.now() >= d);
-        if wait && !self.core.children.is_empty() && !expired {
+        if wait && !ex.children.is_empty() && !expired {
             return;
         }
-        let ending = self.ending.take().expect("checked above");
-        let children_pending = self.core.children.len();
+        let ending = ex.ending.take().expect("checked above");
+        let children_pending = ex.children.len();
         let reason = match ending.reason {
             StopReason::Drained if children_pending > 0 => StopReason::DrainDeadline,
             other => other,
         };
-        self.core.children.clear();
+        ex.children.clear();
         self.stopped = true;
         mb.finish(Exit {
             incarnation: mb.incarnation(),
@@ -645,16 +819,18 @@ impl<A: Actor> Driver<A> {
     }
 
     fn active(&mut self) {
-        if let Some(idle) = &mut self.idle {
-            idle.1 = self.core.mailbox.clock.now();
+        if let Some(ex) = self.core.extras.as_deref_mut()
+            && let Some(idle) = &mut ex.idle
+        {
+            idle.1 = self.mailbox.clock.now();
         }
     }
 
     /// The idle time, once it has passed.
     fn idle_due(&self) -> Option<Duration> {
-        let mb = &self.core.mailbox;
-        let &(after, since) = self.idle.as_deref()?;
-        let due = self.batch.is_empty()
+        let mb = &self.mailbox;
+        let (after, since) = self.core.extras.as_deref()?.idle?;
+        let due = self.batch.as_deref().is_none_or(QueueBuf::is_empty)
             && !mb.paused.load(Ordering::Relaxed)
             && mb.clock.now() >= since.saturating_add(after)
             && !mb.drain_requested.load(Ordering::SeqCst)
@@ -664,31 +840,34 @@ impl<A: Actor> Driver<A> {
 
     // One clock registration covers the earliest of: next timer, drain deadline, idle time, ending deadline.
     fn rearm(&mut self) {
-        let mb = &self.core.mailbox;
+        let mb = &self.mailbox;
         let target = if self.stopped {
             None
-        } else if let Some(ending) = &self.ending {
+        } else if let Some(ending) = self.core.extras.as_deref().and_then(|e| e.ending.as_ref()) {
             ending.deadline
         } else {
-            let timer = self.core.timers.first_key_value().map(|(k, _)| k.0);
+            let ex = self.core.extras.as_deref();
+            let timer = ex.and_then(|e| e.timers.first_key_value().map(|(k, _)| k.0));
             let draining = mb.drain_requested.load(Ordering::SeqCst);
             let drain = draining.then(|| mb.drain_deadline()).flatten();
             // A wake still to come before the idle time serves it: that turn looks again, so an actor kept busy
             // does not register a wake every turn.
-            let idle = self.idle.as_deref().filter(|_| !draining).map(|&(after, since)| {
+            let idle = ex.and_then(|e| e.idle).filter(|_| !draining).map(|(after, since)| {
                 let at = since.saturating_add(after);
-                self.wake.map(WakeId::at).filter(|&w| w <= at && w > mb.clock.now()).unwrap_or(at)
+                ex.and_then(|e| e.wake).map(WakeId::at).filter(|&w| w <= at && w > mb.clock.now()).unwrap_or(at)
             });
             [timer, drain, idle].into_iter().flatten().min()
         };
-        if self.wake.map(WakeId::at) == target {
+        let current_wake = self.core.extras.as_deref().and_then(|e| e.wake);
+        if current_wake.map(WakeId::at) == target {
             return;
         }
-        if let Some(id) = self.wake.take() {
+        if let Some(id) = self.core.extras.as_deref_mut().and_then(|e| e.wake.take()) {
             mb.clock.cancel(id);
         }
         if let (Some(at), Some(waker)) = (target, &mb.notify) {
-            self.wake = Some(mb.clock.register(at, waker.clone()));
+            let wake_id = mb.clock.register(at, waker.clone());
+            self.core.extras_mut().wake = Some(wake_id);
         }
     }
 }
@@ -700,7 +879,7 @@ impl<A: Actor + Send> Drive for Driver<A> {
     }
 
     fn abandon(&mut self) {
-        if !self.stopped && self.ending.is_none() {
+        if !self.stopped && self.core.extras.as_deref().is_none_or(|e| e.ending.is_none()) {
             self.terminate(StopReason::Panicked);
         }
     }
@@ -717,10 +896,10 @@ impl<A: Actor + Send> Drive for Driver<A> {
 impl<A: Actor> Drop for Driver<A> {
     fn drop(&mut self) {
         if !self.stopped {
-            if self.ending.is_none() {
+            if self.core.extras.as_deref().is_none_or(|e| e.ending.is_none()) {
                 self.terminate(StopReason::DriverDropped);
             }
-            if let Some(ending) = &mut self.ending {
+            if let Some(ending) = self.core.extras.as_deref_mut().and_then(|e| e.ending.as_mut()) {
                 ending.deadline = Some(Duration::ZERO);
                 if ending.reason == StopReason::Drained {
                     ending.reason = StopReason::DrainDeadline;
@@ -728,7 +907,9 @@ impl<A: Actor> Drop for Driver<A> {
             }
             self.poll_ending();
         }
-        self.rearm();
+        if self.core.extras.is_some() {
+            self.rearm();
+        }
     }
 }
 
@@ -835,7 +1016,7 @@ impl<A: Actor> EmbeddedDriver<A> {
     /// Runs the jobs a manual executor holds, and turns, until nothing is due now: no job queued, message, timer due
     /// or job result. Returns how many turns handled something, or `NotIdle` if work is still due after `max_rounds`.
     pub fn run_until_idle(&mut self, max_rounds: usize) -> Result<usize, NotIdle> {
-        let manual = self.0.core.jobs.as_ref().and_then(|jobs| jobs.manual.clone());
+        let manual = self.0.core.jobs.as_ref().and_then(|jobs| jobs.manual_jobs().cloned());
         let mut busy = 0;
         for round in 0..=max_rounds {
             let queued = manual.as_ref().map_or(0, ManualJobs::pending);

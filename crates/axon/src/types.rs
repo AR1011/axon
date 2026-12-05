@@ -407,3 +407,93 @@ impl std::hash::Hasher for IdHasher {
         self.0 = id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
 }
+
+/// Chunked sorted table keyed by monotonically assigned `u64` actor slots.
+/// Achieves near-100% slot density on sequential spawns while preserving O(log(N/64)) ordered lookups and full
+/// chunk reclamation when actors exit.
+pub(crate) struct SlotTable<T> {
+    chunks: std::collections::BTreeMap<u64, Box<SlotChunk<T>>>,
+    len: usize,
+}
+
+const SLOT_CHUNK_SHIFT: u32 = 6;
+const SLOT_CHUNK_SIZE: usize = 1 << SLOT_CHUNK_SHIFT;
+
+struct SlotChunk<T> {
+    len: u8,
+    slots: [Option<T>; SLOT_CHUNK_SIZE],
+}
+
+impl<T> SlotChunk<T> {
+    fn new() -> Box<Self> {
+        Box::new(Self { len: 0, slots: std::array::from_fn(|_| None) })
+    }
+}
+
+impl<T> Default for SlotTable<T> {
+    fn default() -> Self {
+        Self { chunks: std::collections::BTreeMap::new(), len: 0 }
+    }
+}
+
+impl<T> SlotTable<T> {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn insert(&mut self, slot: u64, value: T) -> Option<T> {
+        let key = slot >> SLOT_CHUNK_SHIFT;
+        let idx = (slot as usize) & (SLOT_CHUNK_SIZE - 1);
+        let chunk = self.chunks.entry(key).or_insert_with(SlotChunk::new);
+        let prev = chunk.slots[idx].replace(value);
+        if prev.is_none() {
+            chunk.len += 1;
+            self.len += 1;
+        }
+        prev
+    }
+
+    pub(crate) fn get(&self, slot: u64) -> Option<&T> {
+        let key = slot >> SLOT_CHUNK_SHIFT;
+        let idx = (slot as usize) & (SLOT_CHUNK_SIZE - 1);
+        self.chunks.get(&key)?.slots[idx].as_ref()
+    }
+
+    pub(crate) fn remove(&mut self, slot: u64) -> Option<T> {
+        let key = slot >> SLOT_CHUNK_SHIFT;
+        let idx = (slot as usize) & (SLOT_CHUNK_SIZE - 1);
+        let std::collections::btree_map::Entry::Occupied(mut entry) = self.chunks.entry(key) else {
+            return None;
+        };
+        let chunk = entry.get_mut();
+        let removed = chunk.slots[idx].take()?;
+        chunk.len -= 1;
+        self.len -= 1;
+        if chunk.len == 0 {
+            entry.remove();
+        }
+        Some(removed)
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
+        self.chunks.values().flat_map(|c| c.slots.iter().filter_map(Option::as_ref))
+    }
+
+    pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
+        self.chunks.into_values().flat_map(|c| c.slots.into_iter().flatten())
+    }
+
+    /// Iterates `(slot, &T)` in strictly ascending `slot` order starting at `start_slot` (inclusive).
+    pub(crate) fn range_from(&self, start_slot: u64) -> impl Iterator<Item = (u64, &T)> {
+        let start_key = start_slot >> SLOT_CHUNK_SHIFT;
+        self.chunks.range(start_key..).flat_map(move |(&key, chunk)| {
+            let base = key << SLOT_CHUNK_SHIFT;
+            let skip = if key == start_key { (start_slot as usize) & (SLOT_CHUNK_SIZE - 1) } else { 0 };
+            chunk.slots[skip..]
+                .iter()
+                .enumerate()
+                .filter_map(move |(offset, item)| item.as_ref().map(|v| (base + (skip + offset) as u64, v)))
+        })
+    }
+}

@@ -41,17 +41,17 @@ fn the_watchdog_aborts_on_a_lost_wakeup() {
         let handle = rt.spawn(Idle, Execution::Shared, MailboxLimits::default()).unwrap();
         handle.wait_ready(Duration::from_secs(5)).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        let cell = rt.0.registry.lock().values().next().and_then(|(_, c)| c.upgrade()).unwrap();
-        assert!(cell.scheduled.claim(), "idle after its start");
+        let cell = rt.0.cells.as_ref().unwrap().lock().values().next().and_then(|c| c.upgrade()).unwrap();
+        assert!(cell.head().scheduled.claim(), "idle after its start");
         if kind == "late" {
             // A machine too loaded to run a woken worker at once: every wake is sent, and arrives 100 ms later,
             // so every look finds a worker asleep with the actor queued, but never in the same sleep twice.
-            let queue = &rt.0.pools[0].pool.queues[cell.home];
+            let queue = &rt.0.pools[0].pool.queues[cell.head().home as usize];
             for _ in 0..STALL_LOOKS * 4 {
                 let parks = {
                     let mut ready = queue.ready.lock();
                     assert!(ready.sleeping);
-                    cell.scheduled.0.store(true, Ordering::SeqCst);
+                    cell.head().scheduled.0.store(true, Ordering::SeqCst);
                     ready.cells.push_back(cell.clone());
                     queue.queued.len.store(ready.cells.len(), Ordering::Relaxed);
                     ready.notified = true;
@@ -71,7 +71,7 @@ fn the_watchdog_aborts_on_a_lost_wakeup() {
             _ => {}
         }
         if kind != "scheduled" {
-            cell.scheduled.begin();
+            cell.head().scheduled.begin();
         }
         // Far past the abort, which a loaded machine may delay well beyond its two seconds.
         std::thread::sleep(STALL_LOOK * STALL_LOOKS * 20);
@@ -111,10 +111,10 @@ fn a_sleeping_worker_is_not_counted_busy() {
 #[test]
 fn a_turn_that_unwinds_ends_the_actor_and_frees_its_thread() {
     let seen = Arc::new(AtomicUsize::new(0));
-    let cell = Cell::bare(Pool::new(1, true, false), Box::new(Unwinds(seen.clone())), true);
+    let cell = Cell::bare(Pool::new(1, true, false), Unwinds(seen.clone()), true);
     cell.run();
     assert_eq!(seen.load(Ordering::Relaxed), 11, "abandoned once, then dropped");
-    assert!(cell.drive.lock().is_none() && cell.pool.queues[0].ready.lock().shutdown);
+    assert!(cell.drive.lock().is_none() && cell.head.pool.queues[0].ready.lock().shutdown);
 }
 
 /// A sender from outside the pool does not wait for a thread that holds its actor's home queue, as a worker
@@ -126,8 +126,8 @@ fn a_tell_from_outside_does_not_wait_for_a_held_home_queue() {
     let rt = Runtime::new(RuntimeConfig { workers: 2, ..Default::default() }).unwrap();
     let handle = rt.spawn(Idle, Execution::Shared, MailboxLimits::default()).unwrap();
     handle.wait_ready(Duration::from_secs(5)).unwrap();
-    let cell = rt.0.registry.lock().values().next().and_then(|(_, c)| c.upgrade()).unwrap();
-    let queue = &rt.0.pools[0].pool.queues[cell.home];
+    let cell = rt.0.cells.as_ref().unwrap().lock().values().next().and_then(|c| c.upgrade()).unwrap();
+    let queue = &rt.0.pools[0].pool.queues[cell.head().home as usize];
     let (held, told) = (std::sync::Barrier::new(2), AtomicBool::new(false));
     let released_late = std::thread::scope(|s| {
         let holder = s.spawn(|| {

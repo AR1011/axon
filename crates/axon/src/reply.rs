@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::clock::DeadlineWake;
+use crate::clock::Deadline;
 use crate::mailbox::{ActorRef, Mailbox, SendMessage};
 #[cfg(axon_loom)]
 use crate::sync::TryUpdate as _;
@@ -93,7 +93,7 @@ pub struct Request<M: Send + 'static, R> {
     send: Option<SendMessage<M>>,
     reply: Arc<Slot<R>>,
     deadline: Option<Duration>,
-    wake: DeadlineWake,
+    wake: Option<Deadline>,
     /// This request's place in the count of its thread's requests, held while it may still wait there.
     asking: Option<Arc<AtomicUsize>>,
     slot: bool,
@@ -114,18 +114,18 @@ impl<M: Send + 'static> ActorRef<M> {
         let mb = &self.0;
         let cell = Cell { value: None, waker: None, replier_gone: false, requester_gone: false };
         let reply = Arc::new(Slot { settled: AtomicBool::new(false), cell: Mutex::new(cell) });
+        let max_requests = mb.limits.requests.min(u32::MAX as usize) as u32;
         let before =
-            mb.requests.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < mb.limits.requests).then_some(n + 1));
+            mb.requests.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max_requests).then_some(n + 1));
         let slot = before.is_ok();
-        mb.stats.asks.fetch_add(1, Ordering::Relaxed);
+        mb.cold().asks.fetch_add(1, Ordering::Relaxed);
         // A thread with other asks outstanding has other tasks to run: none of its asks waits on it.
         let asking = (slot && mb.clock.is_system() && !crate::runtime::on_worker())
             .then(|| ASKING.try_with(Arc::clone).ok())
             .flatten();
         let spin = asking.as_ref().is_some_and(|n| n.fetch_add(1, Ordering::Relaxed) == 0) && before == Ok(0);
         let send = slot.then(|| self.send(build(ReplyTo(reply.clone())), deadline));
-        let wake = DeadlineWake::default();
-        Request { mailbox: mb.clone(), send, reply, deadline, wake, asking, slot, spin, done: !slot }
+        Request { mailbox: mb.clone(), send, reply, deadline, wake: None, asking, slot, spin, done: !slot }
     }
 }
 
@@ -167,7 +167,7 @@ impl<M: Send + 'static, R> Future for Request<M, R> {
             if let Err(reject) = outcome {
                 return Poll::Ready(Err(match reject.reason {
                     RejectReason::Deadline => {
-                        this.mailbox.stats.ask_timeouts.fetch_add(1, Ordering::Relaxed);
+                        this.mailbox.cold().ask_timeouts.fetch_add(1, Ordering::Relaxed);
                         RequestError::Deadline { admitted: false }
                     }
                     reason => RequestError::NotAdmitted(reason),
@@ -192,22 +192,32 @@ impl<M: Send + 'static, R> Future for Request<M, R> {
             this.done = true;
             return Poll::Ready(Err(RequestError::ReplyDropped { admitted: true }));
         }
-        if expired || (lazy && this.wake.armed() && this.deadline.is_some_and(|d| clock.now() >= d)) {
+        if expired || (lazy && this.wake.is_some() && this.deadline.is_some_and(|d| clock.now() >= d)) {
             drop(cell);
-            this.mailbox.stats.ask_timeouts.fetch_add(1, Ordering::Relaxed);
+            this.mailbox.cold().ask_timeouts.fetch_add(1, Ordering::Relaxed);
             return Poll::Ready(Err(RequestError::Deadline { admitted: true }));
         }
-        let old = cell.waker.replace(cx.waker().clone());
+        let same_waker = cell.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker()));
+        let old = if same_waker { None } else { cell.waker.replace(cx.waker().clone()) };
         drop(cell);
         drop(old);
-        this.wake.arm(&this.mailbox.clock, this.deadline, cx.waker());
+        if let Some(at) = this.deadline
+            && (!same_waker || this.wake.is_none())
+        {
+            if let Some(prev) = this.wake.take() {
+                clock.cancel_deadline(prev);
+            }
+            this.wake = Some(clock.register_deadline(at, cx.waker().clone()));
+        }
         Poll::Pending
     }
 }
 
 impl<M: Send + 'static, R> Drop for Request<M, R> {
     fn drop(&mut self) {
-        self.wake.disarm(&self.mailbox.clock);
+        if let Some(deadline) = self.wake.take() {
+            self.mailbox.clock.cancel_deadline(deadline);
+        }
         if self.slot {
             self.mailbox.requests.fetch_sub(1, Ordering::AcqRel);
         }
