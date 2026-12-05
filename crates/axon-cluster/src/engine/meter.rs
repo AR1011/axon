@@ -1,6 +1,8 @@
 //! What crossed the links to each region, on each lane, by protocol, for the node's life: spec/lanes.md § 8.1.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -19,30 +21,21 @@ use crate::wire::CONTROL_PROTOCOL;
 pub(crate) struct Meter([AtomicU64; 4]);
 
 impl Meter {
+    #[inline]
     fn bytes(frame: &Frame) -> u64 {
         (HEADER_LEN + frame.decoded_len().unwrap_or(0)) as u64
     }
 
+    #[inline]
     fn sent(&self, bytes: u64) {
         self.0[0].fetch_add(1, Relaxed);
         self.0[1].fetch_add(bytes, Relaxed);
     }
 
-    pub fn received(&self, frame: &Frame) {
+    #[inline]
+    fn received_bytes(&self, bytes: u64) {
         self.0[2].fetch_add(1, Relaxed);
-        self.0[3].fetch_add(Self::bytes(frame), Relaxed);
-    }
-
-    /// Puts `frame` in `sender`'s outbox now, and counts it if it went in.
-    pub fn try_submit(&self, sender: &Sender, frame: Frame) -> Result<(), SubmitError> {
-        let bytes = Self::bytes(&frame);
-        sender.try_submit(frame).inspect(|()| self.sent(bytes))
-    }
-
-    /// Waits for room in `sender`'s outbox until `deadline`, and counts `frame` if it went in.
-    pub async fn submit(&self, sender: &Sender, frame: Frame, deadline: Option<Instant>) -> Result<(), SubmitError> {
-        let bytes = Self::bytes(&frame);
-        sender.submit(frame, deadline).await.inspect(|()| self.sent(bytes))
+        self.0[3].fetch_add(bytes, Relaxed);
     }
 
     fn read(&self) -> [u64; 4] {
@@ -50,32 +43,129 @@ impl Meter {
     }
 }
 
+type ExtraMeters = RwLock<BTreeMap<u64, Arc<Meter>>>;
+
 /// One link's meters: a meter per protocol it carried, its session's bytes, and the peer's region once the view names
 /// the peer. A link accepted before the view lists its peer is counted from then on, all of it. The region is looked
 /// for when the link opens, on each protocol's first frame, on each read and at the close; a link whose peer the view
 /// named at none of those is filed under `""`.
 pub(crate) struct LinkMeters {
     id: u64,
-    node: Arc<str>,
-    lane: Lane,
     region: OnceLock<Arc<str>>,
     sender: Sender,
-    protocols: RwLock<BTreeMap<u64, Arc<Meter>>>,
+    /// Inline fast slot for the first protocol seen on this link: zero locks and zero extra heap allocation on the
+    /// common single-protocol link.
+    first: OnceLock<(u64, Meter)>,
+    /// Additional protocols beyond the first, allocated lazily.
+    extra: OnceLock<Box<ExtraMeters>>,
     book: Arc<Meters>,
     membership: Arc<Membership>,
 }
 
 impl LinkMeters {
-    /// The meter of `protocol` on this link; 0 where the protocol is unknown: a call that has gone, an endpoint that is
-    /// not here and was not withdrawn lately, and the verdict on a tell to an endpoint that has gone, at its sender. A
-    /// protocol's first frame also looks for the peer's region, so that a link the view named while it was up keeps it.
-    pub fn meter(&self, protocol: u64) -> Arc<Meter> {
-        // Read-locked on the path every frame takes, so the callers on one link do not queue on each other.
-        if let Some(meter) = self.protocols.read().get(&protocol) {
-            return meter.clone();
+    /// Calls `f` with the meter of `protocol` on this link; 0 where the protocol is unknown: a call that has gone, an
+    /// endpoint that is not here and was not withdrawn lately, and the verdict on a tell to an endpoint that has gone,
+    /// at its sender. A protocol's first frame also looks for the peer's region, so that a link the view named while it
+    /// was up keeps it.
+    #[inline]
+    fn with_meter<R>(&self, protocol: u64, f: impl FnOnce(&Meter) -> R) -> R {
+        if let Some((first_proto, meter)) = self.first.get() {
+            if *first_proto == protocol {
+                return f(meter);
+            }
+            return self.with_extra_meter(protocol, f);
+        }
+        self.with_meter_cold(protocol, f)
+    }
+
+    #[cold]
+    fn with_meter_cold<R>(&self, protocol: u64, f: impl FnOnce(&Meter) -> R) -> R {
+        self.region();
+        let (first_proto, meter) = self.first.get_or_init(|| (protocol, Meter::default()));
+        if *first_proto == protocol {
+            return f(meter);
+        }
+        self.with_extra_meter(protocol, f)
+    }
+
+    #[cold]
+    fn with_extra_meter<R>(&self, protocol: u64, f: impl FnOnce(&Meter) -> R) -> R {
+        let extra = self.extra.get_or_init(|| Box::new(RwLock::default()));
+        {
+            let map = extra.read();
+            if let Some(meter) = map.get(&protocol) {
+                return f(meter);
+            }
         }
         self.region();
-        self.protocols.write().entry(protocol).or_default().clone()
+        let meter = extra.write().entry(protocol).or_default().clone();
+        f(&meter)
+    }
+
+    #[inline]
+    pub fn frame_bytes(frame: &Frame) -> u64 {
+        Meter::bytes(frame)
+    }
+
+    #[inline]
+    pub fn received_bytes(&self, protocol: u64, bytes: u64) {
+        self.with_meter(protocol, |meter| meter.received_bytes(bytes));
+    }
+
+    #[inline]
+    pub fn received(&self, protocol: u64, frame: &Frame) {
+        self.received_bytes(protocol, Meter::bytes(frame));
+    }
+
+    /// Puts `frame` in `sender`'s outbox now, and counts it under `protocol` if it went in.
+    #[inline]
+    pub fn try_submit(&self, protocol: u64, sender: &Sender, frame: Frame) -> Result<(), SubmitError> {
+        let bytes = Meter::bytes(&frame);
+        if let Some((first_proto, meter)) = self.first.get()
+            && *first_proto == protocol
+        {
+            return sender.try_submit(frame).inspect(|()| meter.sent(bytes));
+        }
+        self.try_submit_slow(protocol, sender, frame, bytes)
+    }
+
+    #[cold]
+    fn try_submit_slow(&self, protocol: u64, sender: &Sender, frame: Frame, bytes: u64) -> Result<(), SubmitError> {
+        self.with_meter(protocol, |_| {});
+        sender.try_submit(frame).inspect(|()| self.with_meter(protocol, |meter| meter.sent(bytes)))
+    }
+
+    /// Waits for room in `sender`'s outbox until `deadline`, and counts `frame` under `protocol` if it went in.
+    #[inline]
+    pub async fn submit(
+        &self,
+        protocol: u64,
+        sender: &Sender,
+        frame: Frame,
+        deadline: Option<Instant>,
+    ) -> Result<(), SubmitError> {
+        let bytes = Meter::bytes(&frame);
+        if let Some((first_proto, meter)) = self.first.get()
+            && *first_proto == protocol
+        {
+            return sender.submit(frame, deadline).await.inspect(|()| meter.sent(bytes));
+        }
+        self.submit_slow(protocol, sender, frame, bytes, deadline).await
+    }
+
+    #[cold]
+    fn submit_slow<'a>(
+        &'a self,
+        protocol: u64,
+        sender: &'a Sender,
+        frame: Frame,
+        bytes: u64,
+        deadline: Option<Instant>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), SubmitError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.with_meter(protocol, |_| {});
+            sender.submit(frame, deadline).await.inspect(|()| self.with_meter(protocol, |meter| meter.sent(bytes)))
+        })
     }
 
     /// The peer's `region` label, `""` for none, fixed once the view has named the peer.
@@ -84,17 +174,17 @@ impl LinkMeters {
             return Some(region);
         }
         let view = self.membership.view();
-        let region = view.get(&self.node)?.record.label("region").unwrap_or("");
-        Some(self.region.get_or_init(|| region.into()))
+        let region = view.get(&self.sender.peer().identity.node_id)?.record.label("region").unwrap_or("");
+        Some(self.region.get_or_init(|| self.book.intern_region(region)))
     }
 
     /// Takes the link's counts into its region's for good, in one step under the lock a reader takes, so that no total
     /// ever drops. Called once nothing counts on it any more: when its link is dropped.
     pub fn close(&self) {
-        let mut book = self.book.0.lock();
+        let mut book = self.book.book.lock();
         book.open.remove(&self.id);
         let region = self.region().cloned().unwrap_or_default();
-        book.closed.entry((region, self.lane)).or_default().add(self);
+        book.closed.entry((region, self.sender.peer().lane)).or_default().add(self);
     }
 }
 
@@ -110,9 +200,15 @@ impl Totals {
         let stats = link.sender.stats();
         self.wire[0] += stats.tx_wire_bytes;
         self.wire[1] += stats.rx_wire_bytes;
-        for (protocol, meter) in &*link.protocols.read() {
+        if let Some((protocol, meter)) = link.first.get() {
             let sum = self.protocols.entry(*protocol).or_default();
             sum.iter_mut().zip(meter.read()).for_each(|(sum, n)| *sum += n);
+        }
+        if let Some(extra) = link.extra.get() {
+            for (protocol, meter) in &*extra.read() {
+                let sum = self.protocols.entry(*protocol).or_default();
+                sum.iter_mut().zip(meter.read()).for_each(|(sum, n)| *sum += n);
+            }
         }
     }
 }
@@ -127,20 +223,33 @@ struct Book {
 
 /// Every link this node has had.
 #[derive(Default)]
-pub(crate) struct Meters(Mutex<Book>);
+pub(crate) struct Meters {
+    book: Mutex<Book>,
+    /// Shared region labels across links on this node so idle links do not duplicate region strings.
+    regions: Mutex<Vec<Arc<str>>>,
+}
 
 impl Meters {
+    fn intern_region(&self, region: &str) -> Arc<str> {
+        let mut regions = self.regions.lock();
+        if let Some(existing) = regions.iter().find(|r| &***r == region) {
+            return existing.clone();
+        }
+        let shared: Arc<str> = region.into();
+        regions.push(shared.clone());
+        shared
+    }
+
     /// Meters for a link on `sender`'s session.
     pub fn open(self: &Arc<Self>, sender: &Sender, membership: &Arc<Membership>) -> Arc<LinkMeters> {
-        let (mut book, peer) = (self.0.lock(), sender.peer());
+        let mut book = self.book.lock();
         book.next += 1;
         let link = Arc::new(LinkMeters {
             id: book.next,
-            node: peer.identity.node_id.as_str().into(),
-            lane: peer.lane,
             region: OnceLock::new(),
             sender: sender.clone(),
-            protocols: RwLock::default(),
+            first: OnceLock::new(),
+            extra: OnceLock::new(),
             book: self.clone(),
             membership: membership.clone(),
         });
@@ -152,11 +261,11 @@ impl Meters {
     /// Two rows a protocol, sent and received, and two a region and lane with the session bytes, in a stable order.
     pub fn read(&self, here: &str) -> Vec<LinkMeter> {
         let totals = {
-            let book = self.0.lock();
+            let book = self.book.lock();
             let mut totals = book.closed.clone();
             for link in book.open.values() {
                 if let Some(region) = link.region() {
-                    totals.entry((region.clone(), link.lane)).or_default().add(link);
+                    totals.entry((region.clone(), link.sender.peer().lane)).or_default().add(link);
                 }
             }
             totals

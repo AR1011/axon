@@ -18,11 +18,10 @@ use axon_net::{Frame, SubmitReason};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::runtime::Handle;
-use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
-use super::{Link, Meter, Outcome, Reply, ReplyCore, Sink, end, ended};
+use super::{Link, Outcome, OwnedBudgetPermit, Reply, ReplyCore, Sink, end, ended};
 use crate::wire::{ADMITTED, BODY, CREDIT, END, NO_REPLY, PART, WireProtocol};
 use crate::{CallError, Rejection};
 
@@ -195,10 +194,10 @@ impl Flow {
 
 /// Puts `frame` in `to`'s outbox, or, when it is full, waits up to its `wait` for room on a task.
 fn submit_soon(to: &Grants, frame: Frame) {
-    let Err(e) = to.meter.try_submit(&to.link.sender, frame) else { return };
+    let Err(e) = to.link.meters.try_submit(to.protocol, &to.link.sender, frame) else { return };
     if e.reason == SubmitReason::Full {
-        let (link, meter, at) = (to.link.clone(), to.meter.clone(), Instant::now() + to.wait);
-        to.tokio.spawn(async move { drop(meter.submit(&link.sender, e.frame, Some(at)).await) });
+        let (link, protocol, at) = (to.link.clone(), to.protocol, Instant::now() + to.wait);
+        to.tokio.spawn(async move { drop(link.meters.submit(protocol, &link.sender, e.frame, Some(at)).await) });
     }
 }
 
@@ -206,8 +205,8 @@ fn submit_soon(to: &Grants, frame: Frame) {
 #[derive(Clone)]
 pub(crate) struct Grants {
     pub link: Arc<Link>,
-    /// The call's protocol's, on `link`.
-    pub meter: Arc<Meter>,
+    /// The call's protocol, metered on `link`.
+    pub protocol: u64,
     pub id: u64,
     pub tokio: Handle,
     pub wait: Duration,
@@ -229,7 +228,7 @@ impl Grants {
         if more > 0 && !flow.may_grant(more) {
             return;
         }
-        let Err(e) = self.meter.try_submit(&self.link.sender, self.frame(more)) else { return };
+        let Err(e) = self.link.meters.try_submit(self.protocol, &self.link.sender, self.frame(more)) else { return };
         if e.reason != SubmitReason::Full {
             return;
         }
@@ -240,7 +239,11 @@ impl Grants {
         self.tokio.spawn(async move {
             let mut frame = e.frame;
             loop {
-                let _ = this.meter.submit(&this.link.sender, frame, Some(Instant::now() + this.wait)).await;
+                let _ = this
+                    .link
+                    .meters
+                    .submit(this.protocol, &this.link.sender, frame, Some(Instant::now() + this.wait))
+                    .await;
                 match flow.owed(more > 0) {
                     Some(owed) => frame = this.frame(owed),
                     None => return,
@@ -252,9 +255,11 @@ impl Grants {
     /// The read has ended: the frames still coming for it are dropped.
     fn forget(&self) {
         if self.body {
-            self.link.bodies.lock().remove(&self.id);
+            if let Some(streaming) = self.link.streaming_if_init() {
+                streaming.bodies.lock().remove(&self.id);
+            }
         } else {
-            self.link.pending.lock().remove(&self.id);
+            self.link.remove_streaming_pending(self.id);
         }
     }
 }
@@ -265,7 +270,7 @@ struct Reader {
     flow: Arc<Flow>,
     /// `None` on this node.
     remote: Option<Grants>,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedBudgetPermit>,
     /// Each wait's bound from when it starts; `None` when `sleep` bounds the whole flow.
     idle: Option<Duration>,
     sleep: Pin<Box<Sleep>>,
@@ -282,7 +287,7 @@ impl Reader {
     fn new(
         flow: Arc<Flow>,
         remote: Option<Grants>,
-        permit: Option<OwnedSemaphorePermit>,
+        permit: Option<OwnedBudgetPermit>,
         idle: Option<Duration>,
         deadline: Option<Instant>,
     ) -> Self {
@@ -373,7 +378,7 @@ impl<P> Parts<P> {
     pub(crate) fn new(
         flow: Arc<Flow>,
         remote: Option<Grants>,
-        permit: OwnedSemaphorePermit,
+        permit: OwnedBudgetPermit,
         idle: Option<Duration>,
         deadline: Instant,
     ) -> Self {
@@ -498,8 +503,9 @@ where
     E: From<CallError> + 'static,
     R: 'static,
 {
-    let Reply { answer, encode } = reply;
-    let core = answer.0.clone();
+    let Reply { mut answer, encode } = reply;
+    let core = answer.core.clone();
+    answer.answered = true;
     let claimed = core.state.reply();
     drop(answer);
     let refused = core.flow().is_none();
@@ -517,7 +523,9 @@ where
         let core = cut.core.clone();
         let flow = core.flow().expect("a reply in parts");
         let to = match &core.sink {
-            Sink::Remote { link, meter, id, .. } => Some((&**link, &**meter, *id, PART, core.compress.load(Relaxed))),
+            Sink::Remote { link, protocol, id, .. } => {
+                Some((&**link, *protocol, *id, PART, core.compress.load(Relaxed)))
+            }
             _ => None,
         };
         let ended = pump(flow, parts, encode, to, core.max_payload, core.deadline, None).await?;
@@ -564,7 +572,7 @@ impl Body {
     where
         S: Stream<Item = Result<Bytes, CallError>>,
     {
-        let to = self.to.as_ref().map(|to| (&*to.link, &*to.meter, to.id, PART | BODY, false));
+        let to = self.to.as_ref().map(|to| (&*to.link, to.protocol, to.id, PART | BODY, false));
         let max = to.map_or(usize::MAX, |(link, ..)| link.sender.peer().max_frame);
         pump(&self.flow, parts, Ok, to, max, None, Some(starve)).await
     }
@@ -593,9 +601,11 @@ impl Drop for Body {
     fn drop(&mut self) {
         self.tell();
         if let Some(to) = &self.to {
-            to.link.uploading.lock().remove(&to.id);
+            if let Some(streaming) = to.link.streaming_if_init() {
+                streaming.uploading.lock().remove(&to.id);
+            }
             if self.one {
-                to.link.pending.lock().remove(&to.id);
+                to.link.remove_streaming_pending(to.id);
             }
         }
     }
@@ -603,14 +613,14 @@ impl Drop for Body {
 
 /// Pulls a part only while the reader has credit, and stops as soon as the reader has gone or `deadline` has passed,
 /// even in the middle of a poll of the stream or of a wait for room in the outbox. `to` is the session, the call's
-/// meter, the id, the kind and whether to compress, `None` on this node. A wait for credit, or for room in the outbox,
-/// longer than `starve` fails with `Timeout`.
+/// protocol, the id, the kind and whether to compress, `None` on this node. A wait for credit, or for room in the
+/// outbox, longer than `starve` fails with `Timeout`.
 /// `Ok(true)` once the stream ended, `Ok(false)` once the reader has gone.
 async fn pump<R, E, S>(
     flow: &Arc<Flow>,
     parts: S,
     encode: fn(R) -> Result<Bytes, CallError>,
-    to: Option<(&Link, &Meter, u64, u16, bool)>,
+    to: Option<(&Link, u64, u64, u16, bool)>,
     max: usize,
     deadline: Option<Instant>,
     starve: Option<Duration>,
@@ -650,13 +660,13 @@ where
         if part.len() > max {
             return Err(CallError::NotSent(SubmitReason::Oversized).into());
         }
-        let Some((link, meter, id, kind, compress)) = to else {
+        let Some((link, protocol, id, kind, compress)) = to else {
             flow.push(part);
             continue;
         };
         flow.spend(&part);
         let frame = Frame { kind, id, payload: part, compress, ..Frame::default() };
-        let mut submit = pin!(meter.submit(&link.sender, frame, deadline));
+        let mut submit = pin!(link.meters.submit(protocol, &link.sender, frame, deadline));
         // An outbox smaller than the window fills before the credit runs out: no room is as stuck as no credit.
         let mut stalled = starve.map(|starve| Box::pin(sleep(starve)));
         let sent = poll_fn(|cx| match gone(cx) {

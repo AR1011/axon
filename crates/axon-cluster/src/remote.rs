@@ -8,8 +8,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::engine::{Engine, LONGEST, Parts, Target};
-use crate::wire::{REQUEST, SEND, TELL, WireProtocol};
+use crate::engine::{Engine, LONGEST, LinkCache, Parts, Target};
+use crate::wire::{REQUEST, SEND, WireProtocol};
 use crate::{CallError, ClusterError, Placement, Retry, WeakCluster};
 
 /// A typed reference to one endpoint on one boot of one node. It never retargets: after the
@@ -17,13 +17,22 @@ use crate::{CallError, ClusterError, Placement, Retry, WeakCluster};
 pub struct RemoteRef<P> {
     engine: Arc<Engine>,
     target: Target,
+    cached: LinkCache,
+    local: bool,
     epoch: Option<u64>,
     protocol: PhantomData<fn() -> P>,
 }
 
 impl<P> Clone for RemoteRef<P> {
     fn clone(&self) -> Self {
-        Self { engine: self.engine.clone(), target: self.target.clone(), epoch: self.epoch, protocol: PhantomData }
+        Self {
+            engine: self.engine.clone(),
+            target: self.target.clone(),
+            cached: self.cached.clone(),
+            local: self.local,
+            epoch: self.epoch,
+            protocol: PhantomData,
+        }
     }
 }
 
@@ -36,7 +45,8 @@ impl<P> std::fmt::Debug for RemoteRef<P> {
 impl<P: WireProtocol> RemoteRef<P> {
     /// `target` takes `P`: `Route::target` checked it.
     pub(crate) fn new(engine: Arc<Engine>, target: Target, epoch: Option<u64>) -> Self {
-        Self { engine, target, epoch, protocol: PhantomData }
+        let local = engine.is_local(&target);
+        Self { engine, target, cached: LinkCache::default(), local, epoch, protocol: PhantomData }
     }
 
     pub(crate) fn target(&self) -> &Target {
@@ -58,24 +68,30 @@ impl<P: WireProtocol> RemoteRef<P> {
 
     /// Fire and forget: returns once the local outbox has the message.
     pub async fn tell(&self, message: P::Message) -> Result<(), CallError> {
-        self.engine.call(&self.target, TELL, P::encode(message)?).await.map(drop)
+        self.engine.tell_cached(&self.target, &self.cached, self.local, P::encode(message)?).await
     }
 
     /// Returns once the destination mailbox admitted the message. A full one refuses it at once with
     /// `Rejected(Full)` rather than waiting, which would hold back every later call to that node.
     pub async fn send(&self, message: P::Message) -> Result<(), CallError> {
-        self.engine.call(&self.target, SEND, P::encode(message)?).await.map(drop)
+        self.engine.call_fast(&self.target, &self.cached, self.local, SEND, P::encode(message)?, None).await.map(drop)
     }
 
     pub async fn request(&self, message: P::Message) -> Result<P::Reply, CallError> {
-        self.request_by(message, None).await
+        let body =
+            self.engine.call_fast(&self.target, &self.cached, self.local, REQUEST, P::encode(message)?, None).await?;
+        P::decode_reply(body.ok_or(CallError::NoReply)?)
     }
 
     /// A request given `within` instead of `request_timeout`, which travels with it: the far node drops it unrun if it
     /// comes in past that deadline, as that node reads it, and counts it in `inbound_expired`. After the deadline the
     /// caller gets `Timeout`, and the handler's [`Reply::is_abandoned`](crate::Reply::is_abandoned) turns true.
     pub async fn request_within(&self, message: P::Message, within: Duration) -> Result<P::Reply, CallError> {
-        self.request_by(message, Some(within)).await
+        let body = self
+            .engine
+            .call_fast(&self.target, &self.cached, self.local, REQUEST, P::encode(message)?, Some(within))
+            .await?;
+        P::decode_reply(body.ok_or(CallError::NoReply)?)
     }
 
     /// Requests again after each error whose `retry()` is `Later`, waiting 10 ms, doubling to 100 ms, between tries,
@@ -136,11 +152,6 @@ impl<P: WireProtocol> RemoteRef<P> {
         S: axon::Stream<Item = Result<Bytes, CallError>> + Send + 'static,
     {
         self.engine.call_upload_parts(&self.target, P::encode(message)?, parts).await
-    }
-
-    async fn request_by(&self, message: P::Message, within: Option<Duration>) -> Result<P::Reply, CallError> {
-        let body = self.engine.call_with(&self.target, REQUEST, P::encode(message)?, false, within).await?;
-        P::decode_reply(body.ok_or(CallError::NoReply)?)
     }
 }
 

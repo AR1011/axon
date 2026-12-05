@@ -11,14 +11,16 @@
 use loom::sync::atomic::AtomicU8;
 use std::collections::{BTreeMap, HashMap, btree_map};
 use std::future::Future;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
-use std::sync::Arc;
 #[cfg(not(axon_loom))]
 use std::sync::atomic::AtomicU8;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use axon::trace::{Scoped, enter, unix_micros};
@@ -32,7 +34,7 @@ use axon_net::{
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 
 use crate::discovery::NodeRecord;
@@ -43,7 +45,7 @@ use crate::{CallError, Rejection};
 mod meter;
 mod parts;
 pub use meter::LinkMeter;
-use meter::{LinkMeters, Meter, Meters};
+use meter::{LinkMeters, Meters};
 use parts::{Body, Flow, Grants};
 pub use parts::{Parts, Upload};
 
@@ -123,10 +125,150 @@ fn shuttle(from: &mut axon_net::rustls::Connection, to: &mut axon_net::rustls::C
 /// microseconds.
 pub(crate) const LONGEST: Duration = Duration::from_secs(86_400 * 365 * 30);
 
+/// Deterministic fast integer hasher for monotonic `u64` endpoint ids.
+#[derive(Default)]
+struct U64Hasher(u64);
+
+impl Hasher for U64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95).wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type U64BuildHasher = BuildHasherDefault<U64Hasher>;
+
+/// Non-blocking bounded concurrency slot counter replacing `tokio::sync::Semaphore` where permits are never awaited.
+#[repr(align(64))]
+pub(super) struct Budget {
+    limit: usize,
+    in_use: AtomicUsize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self { limit, in_use: AtomicUsize::new(0) }
+    }
+
+    #[inline]
+    fn try_acquire(&self) -> bool {
+        if self.in_use.fetch_add(1, Ordering::Acquire) < self.limit {
+            return true;
+        }
+        self.in_use.fetch_sub(1, Ordering::Release);
+        false
+    }
+
+    #[inline]
+    fn acquire_guard(&self) -> Option<BudgetGuard<'_>> {
+        self.try_acquire().then(|| BudgetGuard(self))
+    }
+
+    #[inline]
+    fn try_acquire_owned(self: &Arc<Self>) -> Option<OwnedBudgetPermit> {
+        self.try_acquire().then(|| OwnedBudgetPermit(self.clone()))
+    }
+
+    #[inline]
+    fn release(&self) {
+        self.in_use.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn in_use(&self) -> usize {
+        self.in_use.load(Ordering::Acquire).min(self.limit)
+    }
+}
+
+struct BudgetGuard<'a>(&'a Budget);
+
+impl Drop for BudgetGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+pub(super) struct OwnedBudgetPermit(Arc<Budget>);
+
+impl Drop for OwnedBudgetPermit {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+struct CachedEndpoint {
+    endpoint: u64,
+    protocol: u64,
+    schema: u16,
+    admit: Weak<AdmitFn>,
+}
+
+/// Per-link 2-slot weak endpoint cache on `serve()`'s single consumer task.
+#[derive(Default)]
+struct InboundCache {
+    version: u64,
+    slots: [Option<CachedEndpoint>; 2],
+    next: u8,
+}
+
+impl InboundCache {
+    #[inline]
+    fn get(&self, version: u64, endpoint: u64) -> Option<(u64, u16, Admit)> {
+        if self.version != version {
+            return None;
+        }
+        for slot in self.slots.iter().flatten() {
+            if slot.endpoint == endpoint
+                && let Some(admit) = slot.admit.upgrade()
+            {
+                return Some((slot.protocol, slot.schema, admit));
+            }
+        }
+        None
+    }
+
+    fn put(&mut self, version: u64, endpoint: u64, protocol: u64, schema: u16, admit: &Admit) {
+        if self.version != version {
+            self.version = version;
+            self.slots = [None, None];
+            self.next = 0;
+        }
+        let idx = (self.next & 1) as usize;
+        self.next = self.next.wrapping_add(1);
+        self.slots[idx] = Some(CachedEndpoint { endpoint, protocol, schema, admit: Arc::downgrade(admit) });
+    }
+}
+
+enum InboundTarget {
+    Directory,
+    Admit(Admit),
+    Reject(Rejection),
+}
+
+/// Runs `f` with `trace` entered, skipping TLS writes when both `trace` and the ambient context are absent.
+#[inline]
+fn enter_if_traced<T>(trace: Option<TraceContext>, f: impl FnOnce() -> T) -> T {
+    if trace.is_none() && TraceContext::current().is_none() { f() } else { enter(trace, f) }
+}
 /// The verdict on a message that has to wait for its actor: a supervised one between generations.
 pub(crate) type Waiting = Pin<Box<dyn Future<Output = Result<(), Rejection>> + Send>>;
+type AdmitFn = dyn Fn(&Peer, Bytes, Option<Reply>) -> Result<Option<Waiting>, Rejection> + Send + Sync;
 /// `Ok(None)` is admitted, `Ok(Some(wait))` once `wait` says so.
-pub(crate) type Admit = Arc<dyn Fn(&Peer, Bytes, Option<Reply>) -> Result<Option<Waiting>, Rejection> + Send + Sync>;
+pub(crate) type Admit = Arc<AdmitFn>;
 
 pub(crate) struct Entry {
     pub name: Arc<str>,
@@ -139,14 +281,14 @@ pub(crate) struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    by_id: HashMap<u64, Entry>,
+    by_id: HashMap<u64, Entry, U64BuildHasher>,
     /// One endpoint per schema a name is published at, in the order they were.
     by_name: HashMap<Arc<str>, Vec<u64>>,
     /// Here, under the lock every admission already takes, so that swapping it costs a call nothing.
     authorizer: Option<Arc<dyn Authorizer>>,
     /// The id and protocol of the endpoint withdrawn last in each of `RETIRED` slots, by `id % RETIRED`: what still
     /// comes for one counts under its protocol.
-    retired: HashMap<u64, (u64, u64)>,
+    retired: HashMap<u64, (u64, u64), U64BuildHasher>,
 }
 
 /// Slots of `Registry::retired`. Dynamic ids are handed out in turn, so an endpoint is remembered until one withdrawn
@@ -193,15 +335,21 @@ fn end(id: u64, code: u8) -> Frame {
     Frame { kind: END, id, payload: Bytes::from_static(&CODES[code..code + 1]), ..Frame::default() }
 }
 
+/// Cold streaming state for a request answered in parts or carrying an uploaded body.
+struct ReplyExtra {
+    /// Credit flow for a remote reply in parts.
+    parts: Option<Arc<Flow>>,
+    /// The body of a request in parts, until the handler takes it.
+    body: Mutex<Option<Upload>>,
+}
+
 enum Sink {
-    /// `parts` for a reply in parts: the credit the caller has granted.
+    /// A remote reply on `link`; `has_permit` tracks the `max_inbound_replies` slot released before sending.
     Remote {
         link: Arc<Link>,
-        meter: Arc<Meter>,
+        protocol: u64,
         id: u64,
-        tokio: Handle,
-        wait: Duration,
-        parts: Option<Arc<Flow>>,
+        has_permit: AtomicBool,
     },
     Local(Mutex<Option<oneshot::Sender<Outcome>>>),
     /// A reply in parts on this node: the reader's own flow.
@@ -258,49 +406,99 @@ struct ReplyCore {
     /// The caller's, when it sent one, on this node's clock.
     deadline: Option<Instant>,
     max_payload: usize,
-    permit: Mutex<Option<OwnedSemaphorePermit>>,
-    /// The body of a request in parts, until the handler takes it.
-    body: Mutex<Option<Upload>>,
+    /// Allocated only for requests using `Parts` or `Upload`.
+    extra: Option<Box<ReplyExtra>>,
 }
 
 impl ReplyCore {
-    fn new(
-        sink: Sink,
-        deadline: Option<Instant>,
-        max_payload: usize,
-        permit: Option<OwnedSemaphorePermit>,
-    ) -> Arc<Self> {
-        let (state, compress, permit) = (ReplyState::new(), AtomicBool::new(false), Mutex::new(permit));
-        Arc::new(Self { state, compress, sink, deadline, max_payload, permit, body: Mutex::default() })
+    fn new(sink: Sink, deadline: Option<Instant>, max_payload: usize, extra: Option<Box<ReplyExtra>>) -> Arc<Self> {
+        Arc::new(Self {
+            state: ReplyState::new(),
+            compress: AtomicBool::new(false),
+            sink,
+            deadline,
+            max_payload,
+            extra,
+        })
     }
 
+    #[inline]
     fn flow(&self) -> Option<&Arc<Flow>> {
         match &self.sink {
-            Sink::Remote { parts, .. } => parts.as_ref(),
+            Sink::Remote { .. } => self.extra.as_ref().and_then(|e| e.parts.as_ref()),
             Sink::Flow(flow) => Some(flow),
             Sink::Local(_) => None,
         }
     }
 
+    #[inline]
+    fn release_permit(&self) -> bool {
+        if let Sink::Remote { link, has_permit, .. } = &self.sink
+            && has_permit.swap(false, Ordering::AcqRel)
+        {
+            link.replies.release();
+            return true;
+        }
+        false
+    }
+
     /// A reply in parts leaves the session's count, so the caller's next one finds room before it hears this end.
+    #[inline]
     fn unlist(&self) {
-        if let Sink::Remote { link, id, parts: Some(_), .. } = &self.sink {
-            link.producing.lock().remove(id);
+        if self.extra.as_ref().is_some_and(|e| e.parts.is_some())
+            && let Sink::Remote { link, id, .. } = &self.sink
+            && let Some(streaming) = link.streaming_if_init()
+        {
+            streaming.producing.lock().remove(id);
         }
     }
 
     /// Frees the reply's slots and tells the caller nothing: it has gone.
     fn release(&self) {
         self.unlist();
-        drop(self.permit.lock().take());
+        self.release_permit();
+    }
+
+    #[cold]
+    fn finish_slow(
+        link: &Arc<Link>,
+        protocol: u64,
+        had_permit: bool,
+        err: axon_net::SubmitError,
+        rest_frame: Option<Frame>,
+    ) {
+        // A full outbox costs this one reply a bounded wait, never the session. It waits holding a slot again, so
+        // what waits stays bounded; with none free it is dropped, and its caller times out.
+        if err.reason == SubmitReason::Full
+            && had_permit
+            && let Some(permit) = link.replies.try_acquire_owned()
+        {
+            // The link, not only its sender: its meters take what this sends before they close.
+            let (owned, at) = (link.clone(), Instant::now() + link.write_timeout);
+            let mut rest = Vec::with_capacity(1 + usize::from(rest_frame.is_some()));
+            rest.push(err.frame);
+            if let Some(frame) = rest_frame {
+                rest.push(frame);
+            }
+            link.tokio.spawn(async move {
+                for frame in rest {
+                    if owned.meters.submit(protocol, &owned.sender, frame, Some(at)).await.is_err() {
+                        break;
+                    }
+                }
+                drop(permit);
+            });
+        }
     }
 
     fn finish(&self, outcome: Outcome) {
-        // A body the handler did not take is stopped: it answered without it.
-        let body = self.body.lock().take();
-        drop(body);
+        if let Some(extra) = &self.extra {
+            // A body the handler did not take is stopped: it answered without it.
+            let body = extra.body.lock().take();
+            drop(body);
+        }
         // The slot is free before the answer can reach the caller, so the caller's next call finds it.
-        let mut slot = self.permit.lock().take().map(|permit| permit.semaphore().clone());
+        let had_permit = self.release_permit();
         self.unlist();
         match &self.sink {
             Sink::Local(tx) => drop(tx.lock().take().map(|tx| tx.send(outcome))),
@@ -311,44 +509,48 @@ impl ReplyCore {
                 }
                 Outcome::End(code) => flow.end(ended(code)),
             },
-            // A caller that stopped its reply in parts hears nothing more.
-            Sink::Remote { parts: Some(flow), .. } if flow.stopped() => {}
-            Sink::Remote { link, meter, id, tokio, wait, parts } => {
-                let compress = self.compress.load(Relaxed);
-                let (kind, last) = if parts.is_some() { (PART, Some(end(*id, ADMITTED))) } else { (REPLY, None) };
-                let frames = match outcome {
-                    Outcome::Reply(payload) => {
-                        [Some(Frame { kind, id: *id, payload, compress, ..Frame::default() }), last]
+            Sink::Remote { link, protocol, id, .. } => {
+                if let Some(flow) = self.extra.as_ref().and_then(|e| e.parts.as_ref()) {
+                    // A caller that stopped its reply in parts hears nothing more.
+                    if flow.stopped() {
+                        return;
                     }
-                    Outcome::End(code) => [Some(end(*id, code)), None],
-                };
-                let mut frames = frames.into_iter().flatten();
-                while let Some(frame) = frames.next() {
-                    let Err(e) = meter.try_submit(&link.sender, frame) else { continue };
-                    // A full outbox costs this one reply a bounded wait, never the session. It waits holding a slot
-                    // again, so what waits stays bounded; with none free it is dropped, and its caller times out.
-                    if e.reason == SubmitReason::Full
-                        && let Some(permit) = slot.take().and_then(|slot| slot.try_acquire_owned().ok())
+                    let compress = self.compress.load(Relaxed);
+                    let (first, second) = match outcome {
+                        Outcome::Reply(payload) => (
+                            Frame { kind: PART, id: *id, payload, compress, ..Frame::default() },
+                            Some(end(*id, ADMITTED)),
+                        ),
+                        Outcome::End(code) => (end(*id, code), None),
+                    };
+                    if let Err(e) = link.meters.try_submit(*protocol, &link.sender, first) {
+                        Self::finish_slow(link, *protocol, had_permit, e, second);
+                    } else if let Some(last) = second
+                        && let Err(e) = link.meters.try_submit(*protocol, &link.sender, last)
                     {
-                        // The link, not only its sender: its meters take what this sends before they close.
-                        let (link, meter, at) = (link.clone(), meter.clone(), Instant::now() + *wait);
-                        let rest: Vec<_> = std::iter::once(e.frame).chain(frames).collect();
-                        tokio.spawn(async move {
-                            for frame in rest {
-                                if meter.submit(&link.sender, frame, Some(at)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            drop(permit);
-                        });
+                        Self::finish_slow(link, *protocol, had_permit, e, None);
                     }
-                    break;
+                    return;
+                }
+                let frame = match outcome {
+                    Outcome::Reply(payload) => Frame {
+                        kind: REPLY,
+                        id: *id,
+                        payload,
+                        compress: self.compress.load(Relaxed),
+                        ..Frame::default()
+                    },
+                    Outcome::End(code) => end(*id, code),
+                };
+                if let Err(e) = link.meters.try_submit(*protocol, &link.sender, frame) {
+                    Self::finish_slow(link, *protocol, had_permit, e, None);
                 }
             }
         }
     }
 
     /// Called once the endpoint has returned.
+    #[inline]
     fn settle(&self, admitted: Result<(), Rejection>) {
         if let Some(code) = self.state.settle(admitted) {
             self.finish(Outcome::End(code));
@@ -360,16 +562,25 @@ impl Drop for ReplyCore {
     /// A request that expired waiting for its actor is dropped unanswered.
     fn drop(&mut self) {
         self.unlist();
+        if let Sink::Remote { link, has_permit, .. } = &mut self.sink
+            && *has_permit.get_mut()
+        {
+            link.replies.release();
+        }
     }
 }
 
 /// Answers `NoReply` when dropped unanswered.
-struct Answer(Arc<ReplyCore>);
+struct Answer {
+    core: Arc<ReplyCore>,
+    answered: bool,
+}
 
 impl Drop for Answer {
+    #[inline]
     fn drop(&mut self) {
-        if self.0.state.drop_reply() {
-            self.0.finish(Outcome::End(NO_REPLY));
+        if !self.answered && self.core.state.drop_reply() {
+            self.core.finish(Outcome::End(NO_REPLY));
         }
     }
 }
@@ -390,7 +601,7 @@ impl Reply {
 impl<R> Reply<R> {
     /// Largest body the caller's session accepts.
     pub fn max_payload(&self) -> usize {
-        self.answer.0.max_payload
+        self.answer.core.max_payload
     }
 
     /// Whether the caller has stopped waiting: its deadline has passed, as this node reads it (on this node too), its
@@ -399,7 +610,7 @@ impl<R> Reply<R> {
     /// [`request_within`](crate::RemoteRef::request_within) sends a deadline: a remote caller that sent none gave up at
     /// its own `request_timeout`, which this node does not see.
     pub fn is_abandoned(&self) -> bool {
-        let core = &self.answer.0;
+        let core = &self.answer.core;
         core.deadline.is_some_and(|at| at <= Instant::now())
             || core.flow().is_some_and(|flow| flow.stopped())
             || match &core.sink {
@@ -412,19 +623,19 @@ impl<R> Reply<R> {
     /// What is left, as this node reads it, of the deadline a [`request_within`](crate::RemoteRef::request_within)
     /// sent, zero once it has passed; `None` without one, as after a plain `request`.
     pub fn time_left(&self) -> Option<Duration> {
-        self.answer.0.deadline.map(|at| at.saturating_duration_since(Instant::now()))
+        self.answer.core.deadline.map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     /// Asks for the reply to be compressed even on a session without a codec.
     pub fn compress(&self) {
-        self.answer.0.compress.store(true, Relaxed);
+        self.answer.core.compress.store(true, Relaxed);
     }
 
     /// The body of an [`upload`](crate::RemoteRef::upload), the first time it is asked for; `None` for any other
     /// request. Answering without taking it, or dropping it, stops the body. The answer may go at any point, before the
     /// body ends too.
     pub fn upload(&self) -> Option<Upload> {
-        self.answer.0.body.lock().take()
+        self.answer.core.extra.as_ref().and_then(|e| e.body.lock().take())
     }
 
     /// Never blocks. A reply that does not encode fails with the encoder's error, one over
@@ -432,12 +643,14 @@ impl<R> Reply<R> {
     /// A caller that has gone is not an error: the reply is dropped and this answers `Ok`. So an `Err` is about the
     /// reply itself, the caller has been told, and this `Reply` is spent: log it or ignore it, nothing else is owed.
     /// To a [`request_parts`](crate::RemoteRef::request_parts) it is one part.
-    pub fn send(self, reply: R) -> Result<(), CallError> {
+    #[inline]
+    pub fn send(mut self, reply: R) -> Result<(), CallError> {
         let body = (self.encode)(reply)?;
-        let core = &self.answer.0;
+        let core = &self.answer.core;
         if body.len() > core.max_payload {
             return Err(CallError::NotSent(SubmitReason::Oversized));
         }
+        self.answer.answered = true;
         if core.state.reply() {
             core.finish(Outcome::Reply(body));
         }
@@ -469,75 +682,590 @@ enum Waiter {
     Parts(Arc<Flow>),
 }
 
-/// A flow on a link and the meter of its call's protocol.
-type Metered = (Arc<Flow>, Arc<Meter>);
+/// A flow on a link and its call's protocol.
+type Metered = (Arc<Flow>, u64);
+
+const SLOT_BITS: u32 = 20;
+const SLOT_SHIFT: u32 = SLOT_BITS + 1;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+/// Number of cache-line-aligned freelist/active shards in `OverflowSlots`.
+const FREE_SHARDS: usize = 16;
+/// Geometric overflow chunks: chunk 0 has 16 slots (`o = 0..16`), chunk `k >= 1` has `8 << k` slots (`o = 8<<k .. 16<<k`);
+/// 16 chunks cover `524,288` overflow slots plus inline `slot0` (`< 1 << SLOT_BITS`).
+const NUM_OV_CHUNKS: usize = 16;
+
+#[inline]
+fn ov_to_chunk(o: usize) -> (usize, usize) {
+    if o < 16 {
+        (0, o)
+    } else {
+        let bit = (usize::BITS - 1 - o.leading_zeros()) as usize;
+        (bit - 3, o - (1 << bit))
+    }
+}
+
+#[inline]
+fn ov_chunk_base_len(chunk: usize) -> (usize, usize) {
+    if chunk == 0 {
+        (0, 16)
+    } else {
+        let n = 8usize << chunk;
+        (n, n)
+    }
+}
+
+enum SlotOutcome {
+    Reply(Bytes),
+    End(u8),
+    Timeout,
+    OutcomeUnknown,
+}
+
+impl SlotOutcome {
+    #[inline]
+    fn into_result(self) -> Result<Outcome, CallError> {
+        match self {
+            SlotOutcome::Reply(b) => Ok(Outcome::Reply(b)),
+            SlotOutcome::End(code) => Ok(Outcome::End(code)),
+            SlotOutcome::Timeout => Err(CallError::Timeout),
+            SlotOutcome::OutcomeUnknown => Err(CallError::OutcomeUnknown),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SlotState {
+    /// Active call id (`!= 0` while awaiting reply/close/timeout; `0` once settled or free).
+    id: u64,
+    /// Protocol id for `LinkMeters` accounting when the reply arrives.
+    protocol: u64,
+    /// Absolute deadline in nanos since `Engine::epoch` (`u64::MAX` until set by `start_request`).
+    deadline_ns: u64,
+    outcome: Option<SlotOutcome>,
+    waker: Option<Waker>,
+}
+
+#[derive(Default)]
+struct CallSlot {
+    state: Mutex<SlotState>,
+    done: AtomicBool,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct OverflowSlot(CallSlot);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct FreeShard {
+    free: Mutex<Vec<u32>>,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct ActiveShard(AtomicUsize);
+
+type SlotChunk = OnceLock<Box<[OverflowSlot]>>;
+
+struct OverflowSlots {
+    chunks: [SlotChunk; NUM_OV_CHUNKS],
+    shards: [FreeShard; FREE_SHARDS],
+    active: [ActiveShard; FREE_SHARDS],
+    grow: Mutex<usize>,
+    allocated: AtomicUsize,
+}
+
+impl OverflowSlots {
+    fn new() -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| OnceLock::new()),
+            shards: std::array::from_fn(|_| FreeShard::default()),
+            active: std::array::from_fn(|_| ActiveShard::default()),
+            grow: Mutex::new(0),
+            allocated: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, o: usize) -> Option<&CallSlot> {
+        let (chunk, off) = ov_to_chunk(o);
+        self.chunks.get(chunk)?.get().and_then(|slice| slice.get(off)).map(|s| &s.0)
+    }
+
+    #[inline]
+    fn alloc(&self, hint: usize) -> Option<u32> {
+        let start = hint & (FREE_SHARDS - 1);
+        for step in 0..FREE_SHARDS {
+            let shard = &self.shards[(start + step) & (FREE_SHARDS - 1)];
+            if let Some(mut free) = shard.free.try_lock()
+                && let Some(idx) = free.pop()
+            {
+                return Some(idx);
+            }
+        }
+        self.alloc_slow(start)
+    }
+
+    #[cold]
+    fn alloc_slow(&self, start: usize) -> Option<u32> {
+        for step in 0..FREE_SHARDS {
+            let shard = &self.shards[(start + step) & (FREE_SHARDS - 1)];
+            if let Some(idx) = shard.free.lock().pop() {
+                return Some(idx);
+            }
+        }
+        let mut next = self.grow.lock();
+        // Another caller may have just grown and populated the shards while we waited on `grow`.
+        for step in 0..FREE_SHARDS {
+            let shard = &self.shards[(start + step) & (FREE_SHARDS - 1)];
+            if let Some(idx) = shard.free.lock().pop() {
+                return Some(idx);
+            }
+        }
+        let chunk = *next;
+        if chunk >= NUM_OV_CHUNKS {
+            return None;
+        }
+        let (o_base, len) = ov_chunk_base_len(chunk);
+        self.chunks[chunk]
+            .get_or_init(|| (0..len).map(|_| OverflowSlot::default()).collect::<Vec<_>>().into_boxed_slice());
+        *next = chunk + 1;
+        self.allocated.store(o_base + len, Ordering::Release);
+        drop(next);
+        let first_idx = (o_base + 1) as u32;
+        for shard_id in 0..FREE_SHARDS {
+            let mut free = self.shards[shard_id].free.lock();
+            for o in (o_base + 1..o_base + len).rev() {
+                let idx = (o + 1) as u32;
+                if (idx as usize) & (FREE_SHARDS - 1) == shard_id {
+                    free.push(idx);
+                }
+            }
+        }
+        Some(first_idx)
+    }
+}
+
+/// Zero-allocation direct-indexed correlation table for in-flight one-shot remote calls (`request`/`send`).
+/// Single-in-flight callers use compact inline `slot0` with zero locks or extra allocations; higher concurrency spills
+/// lazily into cache-line-aligned chunks with sharded freelists and active counters, keeping `more` read-only.
+struct PendingTable {
+    slot0: CallSlot,
+    slot0_busy: AtomicBool,
+    slot0_active: AtomicBool,
+    more: OnceLock<Box<OverflowSlots>>,
+}
+
+impl PendingTable {
+    fn new() -> Self {
+        Self {
+            slot0: CallSlot::default(),
+            slot0_busy: AtomicBool::new(false),
+            slot0_active: AtomicBool::new(false),
+            more: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, idx: usize) -> Option<&CallSlot> {
+        if idx == 0 {
+            return Some(&self.slot0);
+        }
+        self.more.get()?.slot(idx - 1)
+    }
+
+    #[inline]
+    fn alloc_slot(&self, hint: usize) -> Option<u32> {
+        if !self.slot0_busy.load(Relaxed) && !self.slot0_busy.swap(true, Ordering::Acquire) {
+            return Some(0);
+        }
+        self.more.get_or_init(|| Box::new(OverflowSlots::new())).alloc(hint)
+    }
+
+    #[inline]
+    fn release_slot(&self, idx: u32) {
+        if idx == 0 {
+            self.slot0_busy.store(false, Ordering::Release);
+            return;
+        }
+        if let Some(ov) = self.more.get() {
+            ov.shards[(idx as usize) & (FREE_SHARDS - 1)].free.lock().push(idx);
+        }
+    }
+
+    #[inline]
+    fn inc_active(&self, slot_idx: u32) {
+        if slot_idx == 0 {
+            self.slot0_active.store(true, Ordering::SeqCst);
+        } else if let Some(ov) = self.more.get() {
+            ov.active[(slot_idx as usize) & (FREE_SHARDS - 1)].0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[inline]
+    fn dec_active(&self, slot_idx: usize) {
+        if slot_idx == 0 {
+            self.slot0_active.store(false, Ordering::Release);
+        } else if let Some(ov) = self.more.get() {
+            ov.active[slot_idx & (FREE_SHARDS - 1)].0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        let mut total = usize::from(self.slot0_active.load(Ordering::Acquire));
+        if let Some(ov) = self.more.get() {
+            for shard in &ov.active {
+                total += shard.0.load(Ordering::Acquire);
+            }
+        }
+        total
+    }
+
+    fn is_empty(&self) -> bool {
+        if self.slot0_active.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.more.get().is_none_or(|ov| ov.active.iter().all(|s| s.0.load(Ordering::SeqCst) == 0))
+    }
+
+    /// Arms a slot for a new one-shot call and returns `(slot_idx, wire_id)`.
+    #[inline]
+    fn arm(&self, seq: u64, protocol: u64, deadline_ns: u64) -> Option<(u32, u64)> {
+        self.arm_inner(seq, protocol, deadline_ns, None)
+    }
+
+    /// Arms a slot with the caller's initial waker already installed, saving a second lock before parking.
+    #[inline]
+    fn arm_with_waker(&self, seq: u64, protocol: u64, deadline_ns: u64, waker: Waker) -> Option<(u32, u64)> {
+        self.arm_inner(seq, protocol, deadline_ns, Some(waker))
+    }
+
+    #[inline]
+    fn arm_inner(&self, seq: u64, protocol: u64, deadline_ns: u64, waker: Option<Waker>) -> Option<(u32, u64)> {
+        let slot_idx = self.alloc_slot(seq as usize)?;
+        let id = (seq << SLOT_SHIFT) | (u64::from(slot_idx) << 1) | 1;
+        let slot = self.slot(slot_idx as usize).expect("allocated slot");
+        {
+            let mut s = slot.state.lock();
+            s.id = id;
+            s.protocol = protocol;
+            s.deadline_ns = deadline_ns;
+            s.outcome = None;
+            s.waker = waker;
+            slot.done.store(false, Relaxed);
+            self.inc_active(slot_idx);
+        }
+        Some((slot_idx, id))
+    }
+
+    fn sweep_slot(
+        &self,
+        slot_idx: usize,
+        slot: &CallSlot,
+        now_ns: u64,
+        min_ns: &mut u64,
+        to_wake: &mut Vec<(u64, Waker)>,
+    ) {
+        let mut s = slot.state.lock();
+        if s.id == 0 {
+            return;
+        }
+        if s.deadline_ns <= now_ns {
+            let seq = s.id >> SLOT_SHIFT;
+            s.id = 0;
+            s.outcome = Some(SlotOutcome::Timeout);
+            slot.done.store(true, Ordering::Release);
+            self.dec_active(slot_idx);
+            if let Some(waker) = s.waker.take() {
+                to_wake.push((seq, waker));
+            }
+        } else if s.deadline_ns < *min_ns {
+            *min_ns = s.deadline_ns;
+        }
+    }
+
+    /// Expires all pending calls whose `deadline_ns <= now_ns` into `to_wake` and returns the earliest remaining
+    /// `deadline_ns` (or `u64::MAX` if none remain).
+    fn sweep_expired(&self, now_ns: u64, to_wake: &mut Vec<(u64, Waker)>) -> u64 {
+        let mut min_ns = u64::MAX;
+        self.sweep_slot(0, &self.slot0, now_ns, &mut min_ns, to_wake);
+        if let Some(ov) = self.more.get() {
+            let n = ov.allocated.load(Ordering::Acquire);
+            for o in 0..n {
+                let Some(slot) = ov.slot(o) else { break };
+                self.sweep_slot(o + 1, slot, now_ns, &mut min_ns, to_wake);
+            }
+        }
+        min_ns
+    }
+
+    fn fail_slot(&self, slot_idx: usize, slot: &CallSlot, to_wake: &mut Vec<(u64, Waker)>) {
+        let mut s = slot.state.lock();
+        if s.id != 0 {
+            let seq = s.id >> SLOT_SHIFT;
+            s.id = 0;
+            s.outcome = Some(SlotOutcome::OutcomeUnknown);
+            slot.done.store(true, Ordering::Release);
+            self.dec_active(slot_idx);
+            if let Some(waker) = s.waker.take() {
+                to_wake.push((seq, waker));
+            }
+        }
+    }
+
+    /// Resolves all in-flight calls with `OutcomeUnknown` on session close, waking callers in deterministic call order.
+    fn fail_all(&self) {
+        if self.is_empty() {
+            return;
+        }
+        let mut to_wake: Vec<(u64, Waker)> = Vec::new();
+        self.fail_slot(0, &self.slot0, &mut to_wake);
+        if let Some(ov) = self.more.get() {
+            let n = ov.allocated.load(Ordering::Acquire);
+            for o in 0..n {
+                let Some(slot) = ov.slot(o) else { break };
+                self.fail_slot(o + 1, slot, &mut to_wake);
+            }
+        }
+        to_wake.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, waker) in to_wake {
+            waker.wake();
+        }
+    }
+}
+
+/// Cold streaming flow maps on a link, allocated lazily only when `Parts` or `Upload` is used.
+#[derive(Default)]
+pub(super) struct Streaming {
+    /// Outbound streaming calls (`request_parts`, `upload`, `upload_parts`) keyed by even call id.
+    parts: Mutex<BTreeMap<u64, (Waiter, u64)>>,
+    /// The peer's requests answered in parts, by its call id: where its credit goes.
+    pub(super) producing: Mutex<BTreeMap<u64, Metered>>,
+    /// The bodies of the peer's requests in parts, by its call id, while their handlers read them.
+    pub(super) bodies: Mutex<BTreeMap<u64, Metered>>,
+    /// The bodies of this node's requests in parts, by call id: where the peer's credit goes.
+    pub(super) uploading: Mutex<BTreeMap<u64, Metered>>,
+}
+
+pub(crate) struct LinkCache(Mutex<Weak<Link>>);
+
+impl Default for LinkCache {
+    fn default() -> Self {
+        Self(Mutex::new(Weak::new()))
+    }
+}
+
+impl Clone for LinkCache {
+    fn clone(&self) -> Self {
+        Self(Mutex::new(self.0.lock().clone()))
+    }
+}
+
+impl LinkCache {
+    #[inline]
+    fn get(&self) -> Option<Arc<Link>> {
+        self.0.lock().upgrade()
+    }
+
+    #[cold]
+    fn set(&self, link: &Arc<Link>) {
+        *self.0.lock() = Arc::downgrade(link);
+    }
+}
 
 pub(crate) struct Link {
     pub sender: Sender,
     pub outgoing: bool,
     /// Runs `ClusterConfig::near`'s timings.
     near: bool,
-    /// Each with the meter of its call's protocol, as the flows below.
-    pending: Mutex<HashMap<u64, (Waiter, Arc<Meter>)>>,
-    /// The peer's requests answered in parts, by its call id: where its credit goes.
-    producing: Mutex<BTreeMap<u64, Metered>>,
-    /// The bodies of the peer's requests in parts, by its call id, while their handlers read them.
-    bodies: Mutex<BTreeMap<u64, Metered>>,
-    /// The bodies of this node's requests in parts, by call id: where the peer's credit goes.
-    uploading: Mutex<BTreeMap<u64, Metered>>,
+    /// True while this outgoing link is the active `LinkState::Up` session in its `PeerSlot`.
+    current: AtomicBool,
+    /// Shared liveness flag of the `Control` boot this outgoing link belongs to (`None` for incoming links).
+    boot_flag: Option<Arc<AtomicBool>>,
+    /// Direct-indexed correlation table for in-flight one-shot calls. Lazy so incoming links allocate nothing.
+    pending: OnceLock<Box<PendingTable>>,
+    /// Streaming flows, allocated only when a streaming call uses this link.
+    streaming: OnceLock<Box<Streaming>>,
     /// Its protocols' and its session's, taken into its region's when it is dropped.
-    meters: Arc<LinkMeters>,
+    pub(super) meters: Arc<LinkMeters>,
+    /// Shared inbound reply concurrency budget, runtime handle, and outbox wait timeout for `ReplyCore`.
+    replies: Arc<Budget>,
+    tokio: Handle,
+    write_timeout: Duration,
+    /// Sampled request round trips on this link, allocated lazily on first sample.
+    rtt: OnceLock<Box<AtomicHistogram>>,
+    /// Endpoints the peer said are gone, by `id % 256`: allocated lazily on first withdrawn tell.
+    gone: OnceLock<Box<[AtomicU64; 256]>>,
+    /// Monotonic call sequence starting at 1 (`calls()` is `next_id - 1`).
     next_id: AtomicU64,
-    calls: AtomicU64,
-    rtt: AtomicHistogram,
-    /// Endpoints the peer said are gone, by `id % 256`: dynamic ids are handed out in turn, and one pushed out by
-    /// another only loses a tell once more before it is named again.
-    gone: [AtomicU64; 256],
 }
 
 impl Link {
-    fn new(sender: Sender, outgoing: bool, near: bool, meters: Arc<LinkMeters>) -> Arc<Self> {
+    fn new(
+        sender: Sender,
+        (outgoing, near): (bool, bool),
+        boot_flag: Option<Arc<AtomicBool>>,
+        meters: Arc<LinkMeters>,
+        replies: Arc<Budget>,
+        tokio: Handle,
+        write_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             sender,
             outgoing,
             near,
-            pending: Mutex::default(),
-            producing: Mutex::default(),
-            bodies: Mutex::default(),
-            uploading: Mutex::default(),
+            current: AtomicBool::new(outgoing),
+            boot_flag,
+            pending: OnceLock::new(),
+            streaming: OnceLock::new(),
             meters,
+            replies,
+            tokio,
+            write_timeout,
+            rtt: OnceLock::new(),
+            gone: OnceLock::new(),
             next_id: AtomicU64::new(1),
-            calls: AtomicU64::new(0),
-            rtt: AtomicHistogram::default(),
-            gone: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
 
-    /// Counts a frame in on its call's meter, or on 0's when the call has gone.
-    fn received(&self, meter: Option<&Meter>, frame: &Frame) {
-        match meter {
-            Some(meter) => meter.received(frame),
-            None => self.meters.meter(0).received(frame),
+    #[inline]
+    fn calls(&self) -> u64 {
+        self.next_id.load(Relaxed).saturating_sub(1)
+    }
+
+    #[inline]
+    fn next_seq(&self) -> u64 {
+        self.next_id.fetch_add(1, Relaxed)
+    }
+
+    #[inline]
+    fn is_usable(&self) -> bool {
+        self.current.load(Ordering::Acquire)
+            && self.sender.is_active()
+            && self.boot_flag.as_ref().is_none_or(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn mark_stale(&self) {
+        self.current.store(false, Ordering::Release);
+        if self.sender.peer().lane == Lane::Control
+            && let Some(flag) = &self.boot_flag
+        {
+            flag.store(false, Ordering::Release);
         }
     }
 
+    #[inline]
+    fn pending_table(&self) -> &PendingTable {
+        self.pending.get_or_init(|| Box::new(PendingTable::new()))
+    }
+
+    #[inline]
+    pub(super) fn remove_streaming_pending(&self, id: u64) {
+        if let Some(streaming) = self.streaming_if_init() {
+            streaming.parts.lock().remove(&id);
+        }
+    }
+
+    #[inline]
+    fn pending_len(&self) -> usize {
+        let one = self.pending.get().map_or(0, |pending| pending.active_count());
+        let parts = self.streaming_if_init().map_or(0, |streaming| streaming.parts.lock().len());
+        one + parts
+    }
+
+    #[inline]
+    fn pending_is_empty(&self) -> bool {
+        self.pending.get().is_none_or(|pending| pending.is_empty())
+            && self.streaming_if_init().is_none_or(|streaming| streaming.parts.lock().is_empty())
+    }
+
+    #[inline]
+    pub(super) fn streaming(&self) -> &Streaming {
+        self.streaming.get_or_init(|| Box::new(Streaming::default()))
+    }
+
+    #[inline]
+    pub(super) fn streaming_if_init(&self) -> Option<&Streaming> {
+        self.streaming.get().map(|s| &**s)
+    }
+
+    /// Counts a frame in on its call's protocol, or on 0 when the call has gone.
+    #[inline]
+    fn received(&self, protocol: Option<u64>, frame: &Frame) {
+        self.meters.received(protocol.unwrap_or(0), frame);
+    }
+
+    #[inline]
     fn is_gone(&self, endpoint: u64) -> bool {
-        self.gone[endpoint as usize % 256].load(Relaxed) == endpoint
+        self.gone.get().is_some_and(|gone| gone[endpoint as usize % 256].load(Relaxed) == endpoint)
+    }
+
+    #[cold]
+    fn mark_gone(&self, endpoint: u64) {
+        let gone = self.gone.get_or_init(|| Box::new([const { AtomicU64::new(0) }; 256]));
+        gone[endpoint as usize % 256].store(endpoint, Relaxed);
+    }
+
+    #[cold]
+    fn record_rtt(&self, rtt: Duration) {
+        self.rtt.get_or_init(|| Box::new(AtomicHistogram::default())).record(rtt);
     }
 
     fn complete(&self, frame: Frame) {
-        let Some((waiter, meter)) = self.pending.lock().remove(&frame.id) else {
+        if frame.id & 1 != 0 {
+            let slot_idx = ((frame.id >> 1) & SLOT_MASK) as usize;
+            if let Some(pending) = self.pending.get()
+                && let Some(slot) = pending.slot(slot_idx)
+            {
+                let rx_bytes = LinkMeters::frame_bytes(&frame);
+                let matched = {
+                    let mut s = slot.state.lock();
+                    if s.id == frame.id {
+                        s.id = 0;
+                        let protocol = s.protocol;
+                        s.outcome = Some(match frame.kind {
+                            REPLY => SlotOutcome::Reply(frame.payload),
+                            _ => SlotOutcome::End(
+                                frame.payload.first().copied().unwrap_or(Rejection::InvalidMessage as u8),
+                            ),
+                        });
+                        slot.done.store(true, Ordering::Release);
+                        let waker = s.waker.take();
+                        pending.dec_active(slot_idx);
+                        Some((protocol, waker))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((protocol, waker)) = matched {
+                    self.meters.received_bytes(protocol, rx_bytes);
+                    if let Some(waker) = waker {
+                        waker.wake();
+                    }
+                    return;
+                }
+                self.meters.received_bytes(0, rx_bytes);
+                return;
+            }
+        }
+        self.complete_cold(frame);
+    }
+
+    #[cold]
+    fn complete_cold(&self, frame: Frame) {
+        let entry = self.streaming_if_init().and_then(|streaming| streaming.parts.lock().remove(&frame.id));
+        let Some((waiter, protocol)) = entry else {
             self.received(None, &frame);
             // Nobody waits on a tell: its END only ever names an endpoint that is gone. The system endpoints never are.
             if frame.kind == END
                 && frame.payload[..] == [Rejection::UnknownActor as u8]
                 && frame.protocol >= FIRST_DYNAMIC
             {
-                self.gone[frame.protocol as usize % 256].store(frame.protocol, Relaxed);
+                self.mark_gone(frame.protocol);
             }
             return;
         };
-        meter.received(&frame);
+        self.meters.received(protocol, &frame);
         let outcome = match frame.kind {
             REPLY => Outcome::Reply(frame.payload),
             _ => Outcome::End(frame.payload.first().copied().unwrap_or(Rejection::InvalidMessage as u8)),
@@ -557,19 +1285,36 @@ impl Link {
     /// body that has ended is dropped: its reader stopped it.
     fn part(&self, frame: Frame) {
         let fits = if frame.kind & BODY != 0 {
-            let bodies = self.bodies.lock();
-            let body = bodies.get(&frame.id);
-            self.received(body.map(|b| &*b.1), &frame);
-            body.is_none_or(|(flow, _)| flow.push(frame.payload))
-        } else {
-            let pending = self.pending.lock();
-            let call = pending.get(&frame.id);
-            self.received(call.map(|c| &*c.1), &frame);
+            if let Some(streaming) = self.streaming_if_init() {
+                let bodies = streaming.bodies.lock();
+                let body = bodies.get(&frame.id);
+                self.received(body.map(|b| b.1), &frame);
+                body.is_none_or(|(flow, _)| flow.push(frame.payload))
+            } else {
+                self.received(None, &frame);
+                true
+            }
+        } else if frame.id & 1 != 0 {
+            // A PART for an active one-shot call closes the session; one for an already-ended call is dropped.
+            let slot_idx = ((frame.id >> 1) & SLOT_MASK) as usize;
+            let active_proto = self.pending.get().and_then(|p| p.slot(slot_idx)).and_then(|slot| {
+                let s = slot.state.lock();
+                (s.id == frame.id).then_some(s.protocol)
+            });
+            self.received(active_proto, &frame);
+            active_proto.is_none()
+        } else if let Some(streaming) = self.streaming_if_init() {
+            let parts = streaming.parts.lock();
+            let call = parts.get(&frame.id);
+            self.received(call.map(|c| c.1), &frame);
             match call {
                 Some((Waiter::Parts(flow), _)) => flow.push(frame.payload),
                 Some((Waiter::One(_), _)) => false,
                 None => true,
             }
+        } else {
+            self.received(None, &frame);
+            true
         };
         if !fits {
             self.sender.close();
@@ -578,11 +1323,14 @@ impl Link {
 
     /// The end of a body: one byte, `ADMITTED` or `NO_REPLY`.
     fn body_end(&self, frame: Frame) {
-        let flow = {
-            let bodies = self.bodies.lock();
+        let flow = if let Some(streaming) = self.streaming_if_init() {
+            let bodies = streaming.bodies.lock();
             let body = bodies.get(&frame.id);
-            self.received(body.map(|b| &*b.1), &frame);
+            self.received(body.map(|b| b.1), &frame);
             body.map(|(flow, _)| flow.clone())
+        } else {
+            self.received(None, &frame);
+            None
         };
         let code = match frame.payload[..] {
             [code @ (ADMITTED | NO_REPLY)] => code,
@@ -594,12 +1342,15 @@ impl Link {
     }
 
     fn credit(&self, frame: Frame) {
-        let flows = if frame.kind & BODY != 0 { &self.uploading } else { &self.producing };
-        let flow = {
+        let flow = if let Some(streaming) = self.streaming_if_init() {
+            let flows = if frame.kind & BODY != 0 { &streaming.uploading } else { &streaming.producing };
             let flows = flows.lock();
             let entry = flows.get(&frame.id);
-            self.received(entry.map(|e| &*e.1), &frame);
+            self.received(entry.map(|e| e.1), &frame);
             entry.map(|(flow, _)| flow.clone())
+        } else {
+            self.received(None, &frame);
+            None
         };
         let Ok(credit) = <[u8; 4]>::try_from(&frame.payload[..]).map(u32::from_be_bytes) else {
             return self.sender.close();
@@ -614,34 +1365,116 @@ impl Link {
 
 impl Drop for Link {
     fn drop(&mut self) {
+        self.mark_stale();
         self.meters.close();
     }
 }
 
-/// Where an admitted request's answer comes, and on another node its entry on the session, taken back when the wait
-/// ends without the answer, with when it was sent where its round trip is sampled.
-struct Admitted {
-    rx: oneshot::Receiver<Outcome>,
-    entry: Option<(Arc<Link>, u64, Option<Instant>)>,
+/// Guard for an in-flight one-shot remote call in `PendingTable`, releasing its slot on completion or drop.
+struct RemoteSlotGuard {
+    link: Arc<Link>,
+    slot_idx: u32,
+    id: u64,
+    started: Option<Instant>,
+    done: bool,
+    /// True when `arm_with_waker` already stored this poll's `cx.waker()` and no yield occurred in between.
+    waker_fresh: bool,
 }
 
-impl Admitted {
-    async fn wait(mut self, counters: &Counters, deadline: Instant) -> Result<Outcome, CallError> {
-        let outcome = timeout_at(deadline, &mut self.rx).await.map_err(|_| CallError::Timeout)?;
-        // Whatever ended the wait removed the entry, so it need not be locked to find it gone.
-        if let Some((link, _, Some(at))) = self.entry.take() {
-            let rtt = at.elapsed();
-            link.rtt.record(rtt);
-            counters.rtt.record(rtt);
+impl RemoteSlotGuard {
+    #[inline]
+    fn poll(&mut self, engine: &Engine, cx: &mut Context<'_>) -> Poll<Result<Outcome, CallError>> {
+        let pending = self.link.pending_table();
+        let slot = pending.slot(self.slot_idx as usize).expect("allocated slot");
+        if self.waker_fresh {
+            self.waker_fresh = false;
+            if !slot.done.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
         }
-        outcome.map_err(|_| CallError::OutcomeUnknown)
+        let ready = {
+            let mut s = slot.state.lock();
+            if let Some(outcome) = s.outcome.take() {
+                Some(outcome)
+            } else {
+                if !s.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                    s.waker = Some(cx.waker().clone());
+                }
+                None
+            }
+        };
+        let Some(outcome) = ready else {
+            return Poll::Pending;
+        };
+        self.done = true;
+        pending.release_slot(self.slot_idx);
+        if let Some(at) = self.started
+            && !matches!(outcome, SlotOutcome::Timeout)
+        {
+            let rtt = at.elapsed();
+            self.link.record_rtt(rtt);
+            engine.counters.rtt.record(rtt);
+        }
+        Poll::Ready(outcome.into_result())
     }
 }
 
-impl Drop for Admitted {
+impl Drop for RemoteSlotGuard {
     fn drop(&mut self) {
-        if let Some((link, id, _)) = self.entry.take() {
-            link.pending.lock().remove(&id);
+        if self.done {
+            return;
+        }
+        let pending = self.link.pending_table();
+        let slot = pending.slot(self.slot_idx as usize).expect("allocated slot");
+        {
+            let mut s = slot.state.lock();
+            if s.id == self.id {
+                s.id = 0;
+                s.waker = None;
+                pending.dec_active(self.slot_idx as usize);
+            } else {
+                s.outcome = None;
+                s.waker = None;
+            }
+        }
+        pending.release_slot(self.slot_idx);
+    }
+}
+
+enum AdmittedWait {
+    Remote(RemoteSlotGuard),
+    Local(oneshot::Receiver<Outcome>),
+}
+
+/// Where an admitted request's answer comes, and on another node its slot on the session, taken back when the wait
+/// ends without the answer, with when it was sent where its round trip is sampled.
+struct Admitted {
+    wait: AdmittedWait,
+}
+
+impl Admitted {
+    fn set_deadline(&mut self, engine: &Arc<Engine>, due: Instant) {
+        if let AdmittedWait::Remote(guard) = &self.wait {
+            let due_ns = engine.deadline_ns(due);
+            let pending = guard.link.pending_table();
+            let slot = pending.slot(guard.slot_idx as usize).expect("allocated slot");
+            let mut s = slot.state.lock();
+            if s.id == guard.id {
+                s.deadline_ns = due_ns;
+                drop(s);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                engine.arm_deadline(due_ns);
+            }
+        }
+    }
+
+    async fn wait(mut self, engine: &Engine, deadline: Instant) -> Result<Outcome, CallError> {
+        match &mut self.wait {
+            AdmittedWait::Local(rx) => {
+                let outcome = timeout_at(deadline, rx).await.map_err(|_| CallError::Timeout)?;
+                outcome.map_err(|_| CallError::OutcomeUnknown)
+            }
+            AdmittedWait::Remote(guard) => std::future::poll_fn(|cx| guard.poll(engine, cx)).await,
         }
     }
 }
@@ -745,6 +1578,7 @@ impl<E: Deref<Target = Engine>> Drop for Counted<E> {
     }
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 struct Counters {
     calls: AtomicU64,
@@ -850,13 +1684,18 @@ pub(crate) struct Engine {
     /// Bumped whenever a peer reports an unknown endpoint, so cached routes can be dropped.
     pub stale_routes: AtomicU64,
     registry: RwLock<Registry>,
+    /// Bumped under `registry.write()` on register, unregister, or authorizer swap to validate per-link endpoint caches.
+    registry_version: AtomicU64,
+    /// Fast check for whether an `Authorizer` is configured (updated under `registry.write()`).
+    has_authorizer: AtomicBool,
     next_endpoint: AtomicU64,
-    peers: Mutex<HashMap<Arc<str>, PeerLanes>>,
+    peers: RwLock<HashMap<Arc<str>, PeerLanes>>,
     /// At most two sessions a peer and lane, the newest and the one it replaced, which may still owe replies.
     incoming: Mutex<BTreeMap<PeerLane, Accepted>>,
-    pending: Arc<Semaphore>,
-    replies: Arc<Semaphore>,
+    pending: Arc<Budget>,
+    replies: Arc<Budget>,
     closed: watch::Sender<bool>,
+    closed_flag: AtomicBool,
     accepting: Mutex<Option<tokio::task::JoinHandle<()>>>,
     listener: ListenerStatsReader,
     /// What the listener serves, and what dials present, both swapped by `set_tls`.
@@ -867,6 +1706,15 @@ pub(crate) struct Engine {
     pub meters: Arc<Meters>,
     /// By lane, whether a socket refused its congestion control: told once.
     congestion_refused: [AtomicBool; 3],
+    /// Monotonic origin for compact `u64` nanosecond deadlines on this engine (respects simulated time).
+    epoch: Instant,
+    /// Earliest armed deadline in nanos since `epoch` (`u64::MAX` when no sweeper timer is armed).
+    next_deadline_ns: AtomicU64,
+    /// Wakes the single lazy deadline sweeper when an earlier deadline is armed.
+    deadline_notify: Notify,
+    sweeper_started: AtomicBool,
+    /// Links removed from `peers` on idle timeout that are still draining in-flight calls.
+    draining: Mutex<Vec<Arc<Link>>>,
 }
 
 impl Engine {
@@ -892,6 +1740,7 @@ impl Engine {
             lane: Lane::Control,
             congestion_refused: None,
         };
+        let has_authorizer = authorizer.is_some();
         let engine = Arc::new(Self {
             local,
             membership,
@@ -900,29 +1749,156 @@ impl Engine {
             meters: Arc::default(),
             congestion_refused: Default::default(),
             registry: RwLock::new(Registry { authorizer, ..Registry::default() }),
+            registry_version: AtomicU64::new(1),
+            has_authorizer: AtomicBool::new(has_authorizer),
             next_endpoint: AtomicU64::new(FIRST_DYNAMIC),
-            peers: Mutex::default(),
+            peers: RwLock::default(),
             incoming: Mutex::default(),
-            pending: Arc::new(Semaphore::new(cfg.max_pending)),
-            replies: Arc::new(Semaphore::new(cfg.max_inbound_replies)),
+            pending: Arc::new(Budget::new(cfg.max_pending)),
+            replies: Arc::new(Budget::new(cfg.max_inbound_replies)),
             closed: watch::Sender::new(false),
+            closed_flag: AtomicBool::new(false),
             accepting: Mutex::default(),
             listener: listener.stats_reader(),
             tls,
             tokio: Handle::current(),
             counters: Counters::default(),
+            epoch: Instant::now(),
+            next_deadline_ns: AtomicU64::new(u64::MAX),
+            deadline_notify: Notify::new(),
+            sweeper_started: AtomicBool::new(false),
+            draining: Mutex::default(),
             cfg,
         });
         *engine.accepting.lock() = Some(tokio::spawn(engine.clone().accept(listener)));
         Ok((engine, address))
     }
 
+    #[inline]
     pub fn is_closed(&self) -> bool {
-        *self.closed.borrow()
+        self.closed_flag.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn is_local(&self, target: &Target) -> bool {
+        *target.node == *self.local.identity.node_id
+    }
+
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        Instant::now().saturating_duration_since(self.epoch).as_nanos().min((u64::MAX - 1) as u128) as u64
+    }
+
+    #[inline]
+    fn deadline_ns(&self, deadline: Instant) -> u64 {
+        deadline.saturating_duration_since(self.epoch).as_nanos().min((u64::MAX - 1) as u128) as u64
+    }
+
+    /// Ensures the shared exact deadline sweeper will wake no later than `deadline_ns`.
+    /// Uses `SeqCst` to pair with `deadline_loop`'s `next_deadline_ns.store(u64::MAX, SeqCst)` and `PendingTable`'s
+    /// `SeqCst` active-flag writes so no armed call can be missed across threads.
+    #[inline]
+    fn arm_deadline(self: &Arc<Self>, deadline_ns: u64) {
+        if deadline_ns >= self.next_deadline_ns.load(Ordering::SeqCst) {
+            return;
+        }
+        self.arm_deadline_slow(deadline_ns);
+    }
+
+    #[cold]
+    fn arm_deadline_slow(self: &Arc<Self>, deadline_ns: u64) {
+        if !self.sweeper_started.swap(true, Ordering::AcqRel) {
+            self.tokio.spawn(self.clone().deadline_loop());
+        }
+        let mut cur = self.next_deadline_ns.load(Ordering::SeqCst);
+        while deadline_ns < cur {
+            match self.next_deadline_ns.compare_exchange_weak(cur, deadline_ns, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => {
+                    self.deadline_notify.notify_one();
+                    return;
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn sweep_expired(&self, now_ns: u64) -> u64 {
+        let mut min_ns = u64::MAX;
+        let mut to_wake: Vec<(u64, Waker)> = Vec::new();
+        for (_, slots) in self.peer_lanes() {
+            for slot in slots.into_iter().flatten() {
+                let link = match &*slot.state.borrow() {
+                    LinkState::Up(link, _) => link.clone(),
+                    _ => continue,
+                };
+                if let Some(pending) = link.pending.get()
+                    && !pending.is_empty()
+                {
+                    let m = pending.sweep_expired(now_ns, &mut to_wake);
+                    min_ns = min_ns.min(m);
+                }
+            }
+        }
+        let draining = self.draining.lock().clone();
+        for link in draining {
+            if let Some(pending) = link.pending.get()
+                && !pending.is_empty()
+            {
+                let m = pending.sweep_expired(now_ns, &mut to_wake);
+                min_ns = min_ns.min(m);
+            }
+        }
+        if !to_wake.is_empty() {
+            to_wake.sort_unstable_by_key(|(seq, _)| *seq);
+            for (_, waker) in to_wake {
+                waker.wake();
+            }
+        }
+        min_ns
+    }
+
+    async fn deadline_loop(self: Arc<Self>) {
+        let mut closed = self.closed.subscribe();
+        loop {
+            if *closed.borrow() {
+                return;
+            }
+            let notified = self.deadline_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            self.next_deadline_ns.store(u64::MAX, Ordering::SeqCst);
+            let now_ns = self.now_ns();
+            let min_ns = self.sweep_expired(now_ns);
+
+            let armed = if min_ns < u64::MAX {
+                self.next_deadline_ns.fetch_min(min_ns, Ordering::SeqCst).min(min_ns)
+            } else {
+                self.next_deadline_ns.load(Ordering::SeqCst)
+            };
+
+            if armed == u64::MAX {
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = closed.wait_for(|c| *c) => return,
+                }
+                continue;
+            }
+            if armed <= self.now_ns() {
+                continue;
+            }
+            let wake_at = self.epoch + Duration::from_nanos(armed);
+            tokio::select! {
+                _ = tokio::time::sleep_until(wake_at) => {}
+                _ = &mut notified => {}
+                _ = closed.wait_for(|c| *c) => return,
+            }
+        }
     }
 
     /// Flushes what was admitted on every session, then closes them. Peer tasks exit.
     pub async fn shutdown(&self, deadline: Instant) {
+        self.closed_flag.store(true, Ordering::Release);
         self.closed.send_replace(true);
         let mut flushing = tokio::task::JoinSet::new();
         for link in self.links(&self.peer_lanes(), true) {
@@ -941,6 +1917,7 @@ impl Engine {
     }
 
     pub fn close(&self) {
+        self.closed_flag.store(true, Ordering::Release);
         self.closed.send_replace(true);
         self.membership.close();
         self.links(&self.peer_lanes(), true).iter().for_each(|link| link.sender.close());
@@ -949,7 +1926,7 @@ impl Engine {
     /// Every peer's slots, by peer.
     fn peer_lanes(&self) -> Vec<(Arc<str>, PeerLanes)> {
         #[expect(clippy::disallowed_methods, reason = "the hash order never shows: sorted by peer before use")]
-        let mut peers: Vec<_> = self.peers.lock().iter().map(|(peer, lanes)| (peer.clone(), lanes.clone())).collect();
+        let mut peers: Vec<_> = self.peers.read().iter().map(|(peer, lanes)| (peer.clone(), lanes.clone())).collect();
         peers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         peers
     }
@@ -991,6 +1968,7 @@ impl Engine {
             registry.by_name.entry(entry.name.clone()).or_default().push(id);
         }
         registry.by_id.insert(id, entry);
+        self.registry_version.fetch_add(1, Ordering::Release);
         Ok(id)
     }
 
@@ -1005,10 +1983,16 @@ impl Engine {
                 registry.by_name.remove(&entry.name);
             }
         }
+        self.registry_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_authorizer(&self, authorizer: Option<Arc<dyn Authorizer>>) {
-        let old = std::mem::replace(&mut self.registry.write().authorizer, authorizer);
+        let old = {
+            let mut registry = self.registry.write();
+            self.has_authorizer.store(authorizer.is_some(), Ordering::Release);
+            self.registry_version.fetch_add(1, Ordering::Release);
+            std::mem::replace(&mut registry.authorizer, authorizer)
+        };
         drop(old);
     }
 
@@ -1066,7 +2050,7 @@ impl Engine {
             }
             entry.admit.clone()
         };
-        let reply = reply.map(|core| Reply { answer: Answer(core.clone()), encode: Ok });
+        let reply = reply.map(|core| Reply { answer: Answer { core: core.clone(), answered: false }, encode: Ok });
         match catch_unwind(AssertUnwindSafe(|| admit(peer, body, reply))).unwrap_or(Err(Rejection::InvalidMessage)) {
             // A tell does not wait: its sender hears nothing either way.
             Ok(Some(_)) if kind == TELL => Err(Rejection::Stopped),
@@ -1076,86 +2060,275 @@ impl Engine {
 
     // ---- inbound ----
 
-    fn inbound(self: &Arc<Self>, link: &Arc<Link>, frame: Frame) {
+    /// Resolves `(meter_protocol, target)` for an inbound call frame in a single registry lookup, hitting the per-link
+    /// weak endpoint cache when no `Authorizer` is installed.
+    fn resolve_inbound(
+        &self,
+        peer: &Peer,
+        (endpoint, req_protocol, schema): (u64, Option<u64>, u16),
+        malformed: bool,
+        skip_auth: bool,
+        cache: &mut Option<Box<InboundCache>>,
+    ) -> (u64, InboundTarget) {
+        if endpoint == DIRECTORY {
+            let target = if malformed {
+                InboundTarget::Reject(Rejection::InvalidMessage)
+            } else if req_protocol != Some(CONTROL_PROTOCOL) {
+                InboundTarget::Reject(Rejection::ProtocolMismatch)
+            } else {
+                InboundTarget::Directory
+            };
+            return (CONTROL_PROTOCOL, target);
+        }
+        let no_auth = !self.has_authorizer.load(Ordering::Acquire);
+        if no_auth && endpoint >= FIRST_DYNAMIC {
+            let ver = self.registry_version.load(Ordering::Acquire);
+            if let Some(c) = cache.as_deref()
+                && let Some((proto, entry_schema, admit)) = c.get(ver, endpoint)
+            {
+                let target = if malformed {
+                    InboundTarget::Reject(Rejection::InvalidMessage)
+                } else if proto != req_protocol.unwrap_or_default() {
+                    InboundTarget::Reject(Rejection::ProtocolMismatch)
+                } else if entry_schema != schema {
+                    InboundTarget::Reject(Rejection::SchemaMismatch)
+                } else {
+                    InboundTarget::Admit(admit)
+                };
+                return (proto, target);
+            }
+        }
+        let registry = self.registry.read();
+        let ver = self.registry_version.load(Relaxed);
+        let Some(entry) = registry.by_id.get(&endpoint) else {
+            let meter_protocol = if endpoint < FIRST_DYNAMIC {
+                CONTROL_PROTOCOL
+            } else {
+                registry.retired.get(&(endpoint % RETIRED)).filter(|(id, _)| *id == endpoint).map_or(0, |r| r.1)
+            };
+            let rejection = if malformed { Rejection::InvalidMessage } else { Rejection::UnknownActor };
+            return (meter_protocol, InboundTarget::Reject(rejection));
+        };
+        let meter_protocol = entry.protocol;
+        if registry.authorizer.is_none() && endpoint >= FIRST_DYNAMIC {
+            cache.get_or_insert_with(|| Box::new(InboundCache::default())).put(
+                ver,
+                endpoint,
+                entry.protocol,
+                entry.schema,
+                &entry.admit,
+            );
+        }
+        if malformed {
+            return (meter_protocol, InboundTarget::Reject(Rejection::InvalidMessage));
+        }
+        if entry.protocol != req_protocol.unwrap_or_default() {
+            return (meter_protocol, InboundTarget::Reject(Rejection::ProtocolMismatch));
+        }
+        if entry.schema != schema {
+            return (meter_protocol, InboundTarget::Reject(Rejection::SchemaMismatch));
+        }
+        if !skip_auth
+            && let Some(authorizer) = &registry.authorizer
+            && !authorizer.authorize(peer, Action::Call { name: &entry.name })
+        {
+            return (meter_protocol, InboundTarget::Reject(Rejection::Forbidden));
+        }
+        (meter_protocol, InboundTarget::Admit(entry.admit.clone()))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inbound_streaming_extra(
+        &self,
+        link: &Arc<Link>,
+        meter_protocol: u64,
+        id: u64,
+        (parts, has_body, window): (bool, bool, u32),
+    ) -> Result<Box<ReplyExtra>, bool> {
+        let flow = parts.then(|| Flow::new(window));
+        let body = has_body.then(|| Flow::new(parts::WINDOW));
+        let streaming = link.streaming();
+        let (mut producing, mut bodies) = (streaming.producing.lock(), streaming.bodies.lock());
+        let full = |list: &BTreeMap<u64, _>, flow: &Option<_>| flow.is_some() && list.len() >= parts::MOST;
+        let taken = |list: &BTreeMap<u64, _>, flow: &Option<_>| flow.is_some() && list.contains_key(&id);
+        if full(&producing, &flow) || full(&bodies, &body) {
+            return Err(true);
+        }
+        if taken(&producing, &flow) || taken(&bodies, &body) {
+            // The peer reused the id of a reply or a body in parts still under way.
+            return Err(false);
+        }
+        producing.extend(flow.iter().map(|flow| (id, (flow.clone(), meter_protocol))));
+        bodies.extend(body.iter().map(|body| (id, (body.clone(), meter_protocol))));
+        drop((producing, bodies));
+        let upload = body.map(|body| {
+            let grants = Grants {
+                link: link.clone(),
+                protocol: meter_protocol,
+                id,
+                tokio: self.tokio.clone(),
+                wait: self.cfg.transport.write_timeout,
+                body: true,
+            };
+            Upload::new(body, Some(grants), self.cfg.request_timeout)
+        });
+        Ok(Box::new(ReplyExtra { parts: flow, body: Mutex::new(upload) }))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_refused_tell(
+        &self,
+        link: &Link,
+        peer: &Peer,
+        (meter_protocol, endpoint, id): (u64, u64, u64),
+        rejection: Rejection,
+        trace: Option<TraceContext>,
+    ) {
+        if rejection == Rejection::UnknownActor && endpoint >= FIRST_DYNAMIC {
+            let verdict = Frame { protocol: endpoint, ..end(id, rejection as u8) };
+            drop(link.meters.try_submit(meter_protocol, &link.sender, verdict));
+        }
+        self.counters.refuse(rejection);
+        let target = self.registry.read().by_id.get(&endpoint).map(|e| e.name.clone());
+        let letter = DeadLetter {
+            seq: 0,
+            at_us: unix_micros(),
+            reason: REJECTION_NAMES[rejection as usize - 2],
+            label: "tell",
+            actor: None,
+            target: target.or_else(|| Some(format!("endpoint {:x}", endpoint).into())),
+            peer: Some(peer.identity.node_id.as_str().into()),
+            trace: None,
+            count: 1,
+        };
+        self.cfg.dead.record(letter, trace);
+    }
+
+    fn inbound(self: &Arc<Self>, link: &Arc<Link>, frame: Frame, cache: &mut Option<Box<InboundCache>>) {
         self.counters.inbound.fetch_add(1, Relaxed);
-        let (kind, id, peer) = (frame.kind & !(TRACED | DEADLINE | PARTS | BODY), frame.id, link.sender.peer());
-        let meter = link.meters.meter(self.protocol_of(frame.protocol));
-        meter.received(&frame);
+        let rx_bytes = LinkMeters::frame_bytes(&frame);
+        let flags = frame.kind & (TRACED | DEADLINE | PARTS | BODY);
+        let (kind, id, peer) = (frame.kind & !flags, frame.id, link.sender.peer());
+        let (endpoint, schema) = (frame.protocol, frame.schema);
         let mut payload = frame.payload;
         let protocol = payload.try_get_u64().ok();
-        let trace = (frame.kind & TRACED != 0 && payload.len() >= TraceContext::WIRE_LEN)
-            .then(|| TraceContext::from_bytes(payload.split_to(TraceContext::WIRE_LEN)[..].try_into().ok()?))
-            .flatten();
-        let mut malformed = protocol.is_none() || frame.kind & TRACED != 0 && trace.is_none();
-        let left = match (frame.kind & DEADLINE != 0 && !malformed).then(|| payload.try_get_u64()) {
-            Some(Ok(us)) => Some(Duration::from_micros(us)),
-            Some(Err(_)) => {
-                malformed = true;
-                None
-            }
-            None => None,
+        let (trace, malformed, bad_window, expired, deadline, window) = if flags == 0 {
+            (None, protocol.is_none(), false, false, None, 0)
+        } else {
+            let trace = (flags & TRACED != 0 && payload.len() >= TraceContext::WIRE_LEN)
+                .then(|| TraceContext::from_bytes(payload.split_to(TraceContext::WIRE_LEN)[..].try_into().ok()?))
+                .flatten();
+            let mut malformed = protocol.is_none() || flags & TRACED != 0 && trace.is_none();
+            let left = match (flags & DEADLINE != 0 && !malformed).then(|| payload.try_get_u64()) {
+                Some(Ok(us)) => Some(Duration::from_micros(us)),
+                Some(Err(_)) => {
+                    malformed = true;
+                    None
+                }
+                None => None,
+            };
+            let parts = flags & PARTS != 0;
+            let mut bad_window = false;
+            let window = match (parts && !malformed).then(|| payload.try_get_u32()) {
+                Some(Ok(window)) => window,
+                Some(Err(_)) => {
+                    bad_window = true;
+                    0
+                }
+                None => 0,
+            };
+            // What the caller had left when it sent the frame, less the way here: half the session's recent round trip.
+            let mut expired = false;
+            let deadline = match left.map(|left| left.checked_sub(link.sender.min_rtt() / 2)) {
+                Some(Some(left)) if !left.is_zero() => Instant::now().checked_add(left),
+                Some(_) => {
+                    expired = true;
+                    None
+                }
+                None => None,
+            };
+            (trace, malformed, bad_window, expired, deadline, window)
         };
-        let parts = frame.kind & PARTS != 0;
-        let window = match (parts && !malformed).then(|| payload.try_get_u32()) {
-            Some(Ok(window)) => window,
-            Some(Err(_)) => return link.sender.close(),
-            None => 0,
-        };
-        // What the caller had left when it sent the frame, less the way here: half the session's recent round trip.
-        let deadline = match left.map(|left| left.checked_sub(link.sender.min_rtt() / 2)) {
-            Some(Some(left)) if !left.is_zero() => Instant::now().checked_add(left),
-            Some(_) => {
-                self.counters.inbound_expired.fetch_add(1, Relaxed);
-                return;
-            }
-            None => None,
-        };
+        let (meter_protocol, target) =
+            self.resolve_inbound(peer, (endpoint, protocol, schema), malformed, bad_window || expired, cache);
+        link.meters.received_bytes(meter_protocol, rx_bytes);
+        if bad_window {
+            return link.sender.close();
+        }
+        if expired {
+            self.counters.inbound_expired.fetch_add(1, Relaxed);
+            return;
+        }
         let core = match kind {
             REQUEST => {
-                let refuse = || {
+                if !self.replies.try_acquire() {
                     self.counters.refuse(Rejection::Full);
-                    drop(meter.try_submit(&link.sender, end(id, Rejection::Full as u8)));
+                    drop(link.meters.try_submit(meter_protocol, &link.sender, end(id, Rejection::Full as u8)));
+                    return;
+                }
+                let extra = if flags & (PARTS | BODY) != 0 {
+                    match self.inbound_streaming_extra(
+                        link,
+                        meter_protocol,
+                        id,
+                        (flags & PARTS != 0, flags & BODY != 0, window),
+                    ) {
+                        Ok(extra) => Some(extra),
+                        Err(full) => {
+                            self.replies.release();
+                            if full {
+                                self.counters.refuse(Rejection::Full);
+                                drop(link.meters.try_submit(
+                                    meter_protocol,
+                                    &link.sender,
+                                    end(id, Rejection::Full as u8),
+                                ));
+                            } else {
+                                link.sender.close();
+                            }
+                            return;
+                        }
+                    }
+                } else {
+                    None
                 };
-                let Ok(permit) = self.replies.clone().try_acquire_owned() else { return refuse() };
-                let flow = parts.then(|| Flow::new(window));
-                let body = (frame.kind & BODY != 0).then(|| Flow::new(parts::WINDOW));
-                {
-                    let (mut producing, mut bodies) = (link.producing.lock(), link.bodies.lock());
-                    let full = |list: &BTreeMap<u64, _>, flow: &Option<_>| flow.is_some() && list.len() >= parts::MOST;
-                    let taken = |list: &BTreeMap<u64, _>, flow: &Option<_>| flow.is_some() && list.contains_key(&id);
-                    if full(&producing, &flow) || full(&bodies, &body) {
-                        drop((producing, bodies));
-                        return refuse();
-                    }
-                    if taken(&producing, &flow) || taken(&bodies, &body) {
-                        // The peer reused the id of a reply or a body in parts still under way.
-                        drop((producing, bodies));
-                        return link.sender.close();
-                    }
-                    producing.extend(flow.iter().map(|flow| (id, (flow.clone(), meter.clone()))));
-                    bodies.extend(body.iter().map(|body| (id, (body.clone(), meter.clone()))));
-                }
-                let wait = self.cfg.transport.write_timeout;
-                let tokio = self.tokio.clone();
-                let sink = Sink::Remote { link: link.clone(), meter: meter.clone(), id, tokio, wait, parts: flow };
-                let core = ReplyCore::new(sink, deadline, peer.max_frame, Some(permit));
-                if let Some(body) = body {
-                    let (link, meter, tokio) = (link.clone(), meter.clone(), self.tokio.clone());
-                    let grants = Grants { link, meter, id, tokio, wait, body: true };
-                    *core.body.lock() = Some(Upload::new(body, Some(grants), self.cfg.request_timeout));
-                }
-                Some(core)
+                let sink = Sink::Remote {
+                    link: link.clone(),
+                    protocol: meter_protocol,
+                    id,
+                    has_permit: AtomicBool::new(true),
+                };
+                Some(ReplyCore::new(sink, deadline, peer.max_frame, extra))
             }
             _ => None,
         };
-        let admitted = if malformed {
-            Err(Rejection::InvalidMessage)
-        } else {
-            let to = (frame.protocol, protocol.unwrap_or_default(), frame.schema);
-            enter(trace, || self.dispatch(kind, peer, to, payload, core.as_ref()))
+        let admitted = match target {
+            InboundTarget::Admit(admit) => enter_if_traced(trace, || {
+                let reply = core
+                    .as_ref()
+                    .map(|core| Reply { answer: Answer { core: core.clone(), answered: false }, encode: Ok });
+                match catch_unwind(AssertUnwindSafe(|| admit(peer, payload, reply)))
+                    .unwrap_or(Err(Rejection::InvalidMessage))
+                {
+                    // A tell does not wait: its sender hears nothing either way.
+                    Ok(Some(_)) if kind == TELL => Err(Rejection::Stopped),
+                    admitted => admitted,
+                }
+            }),
+            InboundTarget::Directory => match core.as_ref() {
+                Some(reply) => {
+                    reply.state.reply();
+                    reply.finish(Outcome::Reply(self.lookup(&payload)));
+                    Ok(None)
+                }
+                None => Err(Rejection::InvalidMessage),
+            },
+            InboundTarget::Reject(rejection) => Err(rejection),
         };
         let admitted = match admitted {
-            Ok(Some(wait)) => return self.wait(link, meter, id, core, deadline, Scoped::new(trace, wait)),
+            Ok(Some(wait)) => return self.wait(link, meter_protocol, id, core, deadline, Scoped::new(trace, wait)),
             admitted => admitted.map(drop),
         };
         match kind {
@@ -1163,58 +2336,26 @@ impl Engine {
                 // A refused tell is lost. The sender hears only that an endpoint is gone, so its next call there fails
                 // and a keyed reference asks for the key again.
                 if let Err(rejection) = admitted {
-                    if rejection == Rejection::UnknownActor && frame.protocol >= FIRST_DYNAMIC {
-                        let verdict = Frame { protocol: frame.protocol, ..end(id, rejection as u8) };
-                        drop(meter.try_submit(&link.sender, verdict));
-                    }
-                    self.counters.refuse(rejection);
-                    let target = self.registry.read().by_id.get(&frame.protocol).map(|e| e.name.clone());
-                    let letter = DeadLetter {
-                        seq: 0,
-                        at_us: unix_micros(),
-                        reason: REJECTION_NAMES[rejection as usize - 2],
-                        label: "tell",
-                        actor: None,
-                        target: target.or_else(|| Some(format!("endpoint {:x}", frame.protocol).into())),
-                        peer: Some(peer.identity.node_id.as_str().into()),
-                        trace: None,
-                        count: 1,
-                    };
-                    self.cfg.dead.record(letter, trace);
+                    self.record_refused_tell(link, peer, (meter_protocol, endpoint, id), rejection, trace);
                 }
             }
-            _ => self.answer(&link.sender, &meter, id, core.as_deref(), admitted),
-        }
-    }
-
-    /// The meter a call to `endpoint` counts under, whichever lane it came on: a withdrawn endpoint's protocol while
-    /// `Registry::retired` holds it, else 0 for an endpoint that is not here.
-    fn protocol_of(&self, endpoint: u64) -> u64 {
-        if endpoint < FIRST_DYNAMIC {
-            return CONTROL_PROTOCOL;
-        }
-        let registry = self.registry.read();
-        match registry.by_id.get(&endpoint) {
-            Some(entry) => entry.protocol,
-            None => registry.retired.get(&(endpoint % RETIRED)).filter(|(id, _)| *id == endpoint).map_or(0, |r| r.1),
+            _ => self.answer(link, meter_protocol, id, core.as_deref(), admitted),
         }
     }
 
     /// The verdict on a send or a request. If the outbox is full a send's is dropped and the caller times out.
-    fn answer(
-        &self,
-        sender: &Sender,
-        meter: &Meter,
-        id: u64,
-        core: Option<&ReplyCore>,
-        admitted: Result<(), Rejection>,
-    ) {
+    #[inline]
+    fn answer(&self, link: &Link, protocol: u64, id: u64, core: Option<&ReplyCore>, admitted: Result<(), Rejection>) {
         if let Err(rejection) = admitted {
             self.counters.refuse(rejection);
         }
         match core {
             Some(core) => core.settle(admitted),
-            None => drop(meter.try_submit(sender, end(id, admitted.map_or_else(|r| r as u8, |()| ADMITTED)))),
+            None => drop(link.meters.try_submit(
+                protocol,
+                &link.sender,
+                end(id, admitted.map_or_else(|r| r as u8, |()| ADMITTED)),
+            )),
         }
     }
 
@@ -1224,7 +2365,7 @@ impl Engine {
     fn wait(
         self: &Arc<Self>,
         link: &Arc<Link>,
-        meter: Arc<Meter>,
+        protocol: u64,
         id: u64,
         core: Option<Arc<ReplyCore>>,
         deadline: Option<Instant>,
@@ -1232,9 +2373,9 @@ impl Engine {
     ) {
         let permit = match core {
             Some(_) => None,
-            None => match self.replies.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => return self.answer(&link.sender, &meter, id, None, Err(Rejection::Full)),
+            None => match self.replies.try_acquire_owned() {
+                Some(permit) => Some(permit),
+                None => return self.answer(link, protocol, id, None, Err(Rejection::Full)),
             },
         };
         // The link, not only its sender: its meters take the answer before they close.
@@ -1254,12 +2395,12 @@ impl Engine {
             };
             // A send's slot is free before its answer can reach the caller; a request's frees in `finish`.
             drop(permit);
-            engine.answer(&link.sender, &meter, id, core.as_deref(), admitted);
+            engine.answer(&link, protocol, id, core.as_deref(), admitted);
         });
     }
 
     /// A link on `sender`'s session, metered under the peer's `region` label.
-    fn new_link(&self, sender: &Sender, outgoing: bool, near: bool) -> Arc<Link> {
+    fn new_link(&self, sender: &Sender, outgoing: bool, near: bool, boot_flag: Option<Arc<AtomicBool>>) -> Arc<Link> {
         let peer = sender.peer();
         // A lane's name is this node's config, the same for each of its sessions.
         if let Some(name) = &peer.congestion_refused
@@ -1268,10 +2409,19 @@ impl Engine {
             let detail = format!("{:?}: the socket refused it and runs the host's default", peer.lane);
             self.cfg.events.record("tcp_congestion_refused", name.as_str(), detail);
         }
-        Link::new(sender.clone(), outgoing, near, self.meters.open(sender, &self.membership))
+        Link::new(
+            sender.clone(),
+            (outgoing, near),
+            boot_flag,
+            self.meters.open(sender, &self.membership),
+            self.replies.clone(),
+            self.tokio.clone(),
+            self.cfg.transport.write_timeout,
+        )
     }
 
     async fn serve(self: &Arc<Self>, link: &Arc<Link>, mut receiver: Receiver) -> Error {
+        let mut cache: Option<Box<InboundCache>> = None;
         let error = loop {
             let frame = match receiver.recv().await {
                 Ok(frame) => frame.into_frame(),
@@ -1279,8 +2429,8 @@ impl Engine {
             };
             let flags = frame.kind & (TRACED | DEADLINE | PARTS | BODY);
             match frame.kind & !flags {
-                REQUEST => self.inbound(link, frame),
-                TELL | SEND if flags & (PARTS | BODY) == 0 => self.inbound(link, frame),
+                REQUEST => self.inbound(link, frame, &mut cache),
+                TELL | SEND if flags & (PARTS | BODY) == 0 => self.inbound(link, frame, &mut cache),
                 PART if flags == BODY => link.part(frame),
                 END if flags == BODY => link.body_end(frame),
                 CREDIT if flags == BODY => link.credit(frame),
@@ -1291,27 +2441,26 @@ impl Engine {
                 _ => link.sender.close(),
             }
         };
-        // Callers hear in call order, not in hash order, which differs per process.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the hash order never shows: sorted by call id before any is dropped"
-        )]
-        let mut pending: Vec<_> = link.pending.lock().drain().collect();
-        pending.sort_unstable_by_key(|(id, _)| *id);
-        for (_, (waiter, _)) in pending {
-            // A dropped sender tells its caller the same.
-            if let Waiter::Parts(flow) = waiter {
+        // Callers hear in deterministic call order.
+        if let Some(pending) = link.pending.get() {
+            pending.fail_all();
+        }
+        if let Some(streaming) = link.streaming_if_init() {
+            let parts = std::mem::take(&mut *streaming.parts.lock());
+            for (_, (waiter, _)) in parts {
+                if let Waiter::Parts(flow) = waiter {
+                    flow.end(Err(CallError::OutcomeUnknown));
+                }
+            }
+            let bodies = std::mem::take(&mut *streaming.bodies.lock());
+            for (flow, _) in bodies.values() {
                 flow.end(Err(CallError::OutcomeUnknown));
             }
-        }
-        let bodies = std::mem::take(&mut *link.bodies.lock());
-        for (flow, _) in bodies.values() {
-            flow.end(Err(CallError::OutcomeUnknown));
-        }
-        let producing = std::mem::take(&mut *link.producing.lock());
-        let uploading = std::mem::take(&mut *link.uploading.lock());
-        for (flow, _) in producing.values().chain(uploading.values()) {
-            flow.stop();
+            let producing = std::mem::take(&mut *streaming.producing.lock());
+            let uploading = std::mem::take(&mut *streaming.uploading.lock());
+            for (flow, _) in producing.values().chain(uploading.values()) {
+                flow.stop();
+            }
         }
         error
     }
@@ -1333,7 +2482,7 @@ impl Engine {
             if let Some((near, _)) = near {
                 session.set_timings(near.timings).expect("validated at start");
             }
-            let link = self.new_link(&session.sender, false, near.is_some());
+            let link = self.new_link(&session.sender, false, near.is_some(), None);
             let key = (identity.node_id.as_str().into(), lane);
             // A peer dials a lane again while the session it let go idle still carries replies to its calls: that one
             // stays, until its peer closes it or a third comes. Sessions of another boot are gone.
@@ -1384,39 +2533,51 @@ impl Engine {
 
     async fn maintain(self: Arc<Self>, node: Arc<str>, slot: Arc<PeerSlot>) {
         let mut closed = self.closed.subscribe();
-        let mut dial: Option<(NodeRecord, Redial)> = None;
+        let mut dial: Option<Box<(NodeRecord, Redial)>> = None;
         // The last session ended because the peer went quiet: a redial that hangs is not waited on for its handshake.
         let mut silent = None;
         while !*closed.borrow() {
             let Some(record) = self.membership.view().get(&node).map(|m| m.record.clone()) else { break };
-            if dial.as_ref().is_none_or(|(r, _)| r.boot() != record.boot()) {
+            if dial.as_ref().is_none_or(|d| d.0.boot() != record.boot()) {
                 let cfg = self.dialled(self.is_near(&record));
-                dial = Some((
+                dial = Some(Box::new((
                     record.clone(),
                     Redial::new(record.address, Lane::Control, None, cfg, self.cfg.backoff.clone()),
-                ));
+                )));
             }
             // Each attempt presents the certificates of the moment: `set_tls` may have swapped them.
             let tls = (self.tls.as_ref()).map(|(_, client)| ClientTls {
                 name: dial_name(&record.id, record.address),
                 config: client.lock().clone(),
             });
-            dial.as_mut().expect("dial set").1.tls = tls;
+            let redial = dial.as_mut().expect("dial set");
+            redial.1.tls = tls;
             let quiet = silent.take();
-            let connect = dial.as_ref().expect("dial set").1.cfg.connect_timeout;
-            let give_up = async {
-                if let Some(error) = quiet {
-                    tokio::time::sleep(connect).await;
-                    self.membership.set_reachable(&node, record.incarnation, false);
-                    slot.state.send_replace(LinkState::Down(error, Some(record.boot())));
+            let connect = redial.1.cfg.connect_timeout;
+            // Boxed so handshake buffers and connect state are not kept inside this task's steady-state frame.
+            let attempt = {
+                let mut connect_fut = Box::pin(redial.1.connect());
+                let mut give_up = quiet.map(|error| {
+                    let (membership, node, inc, boot, slot) =
+                        (&self.membership, &node, record.incarnation, record.boot(), &slot);
+                    Box::pin(async move {
+                        tokio::time::sleep(connect).await;
+                        membership.set_reachable(node, inc, false);
+                        slot.state.send_replace(LinkState::Down(error, Some(boot)));
+                        std::future::pending::<std::convert::Infallible>().await
+                    })
+                });
+                tokio::select! {
+                    attempt = &mut connect_fut => attempt,
+                    never = async {
+                        match give_up.as_mut() {
+                            Some(f) => f.await,
+                            None => std::future::pending::<std::convert::Infallible>().await,
+                        }
+                    } => match never {},
+                    _ = slot.redial.notified() => continue,
+                    _ = closed.wait_for(|c| *c) => break,
                 }
-                std::future::pending::<std::convert::Infallible>().await
-            };
-            let attempt = tokio::select! {
-                attempt = dial.as_mut().expect("dial set").1.connect() => attempt,
-                never = give_up => match never {},
-                _ = slot.redial.notified() => continue,
-                _ = closed.wait_for(|c| *c) => break,
             };
             // The dial can end in the same poll as reset_peer's wake, for a record the view has since replaced: it is
             // judged by the record now, so its outcome neither turns away the node the view names nor fails the calls
@@ -1429,18 +2590,25 @@ impl Engine {
             let pause = match attempt {
                 Ok(session) if named(&session.peer().identity) => {
                     self.counters.connects.fetch_add(1, Relaxed);
-                    let near = dial.as_ref().is_some_and(|(dialled, _)| self.is_near(dialled));
-                    let link = self.new_link(&session.sender, true, near);
+                    let near = dial.as_ref().is_some_and(|d| self.is_near(&d.0));
+                    // `Redial::connect` resets backoff on success; drop its config and record while the link is up.
+                    dial = None;
+                    let incarnation = record.incarnation;
+                    drop(record);
+                    let boot_flag = Some(Arc::new(AtomicBool::new(true)));
+                    let link = self.new_link(&session.sender, true, near, boot_flag);
                     // The boot the handshake answered for, at the address dialled.
-                    slot.state.send_replace(LinkState::Up(link.clone(), (dialled.0, record.incarnation)));
-                    self.membership.set_reachable(&node, record.incarnation, true);
+                    slot.state.send_replace(LinkState::Up(link.clone(), (dialled.0, incarnation)));
+                    self.membership.set_reachable(&node, incarnation, true);
                     if *closed.borrow() {
+                        link.mark_stale();
                         link.sender.close();
                     }
                     let serve = std::pin::pin!(self.serve(&link, session.receiver));
                     let served =
                         self.served_until_idle(&node, Lane::Control, &slot, &link, serve, std::future::pending());
                     let Some(error) = served.await else { return };
+                    link.mark_stale();
                     silent = Some(error).filter(|e| matches!(e, Error::Timeout(Timeout::Idle | Timeout::Write)));
                     slot.state.send_replace(LinkState::Connecting);
                     Duration::ZERO
@@ -1472,10 +2640,17 @@ impl Engine {
                     Duration::ZERO
                 }
             };
-            tokio::select! {
-                _ = tokio::time::sleep(pause) => {}
-                _ = slot.redial.notified() => {}
-                _ = closed.wait_for(|c| *c) => break,
+            // Boxed so backoff `Sleep` does not sit inside steady-state outgoing link task frames.
+            let stop = Box::pin(async {
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => false,
+                    _ = slot.redial.notified() => false,
+                    _ = closed.wait_for(|c| *c) => true,
+                }
+            })
+            .await;
+            if stop {
+                break;
             }
         }
         self.forget(&node, Lane::Control, &slot);
@@ -1486,13 +2661,15 @@ impl Engine {
     /// goes down. Its dial failing fails only its calls; the node stays reachable.
     async fn maintain_lane(self: Arc<Self>, node: Arc<str>, lane: Lane, slot: Arc<PeerSlot>, control: Arc<PeerSlot>) {
         let (mut closed, mut on) = (self.closed.subscribe(), control.state.subscribe());
-        let mut dial: Option<(Boot, Redial)> = None;
+        let mut dial: Option<Box<(Boot, Redial)>> = None;
         // When the last session ended, and whether the slot only says what `Control` does.
         let (mut lost, mut mirrored) = (None, false);
         while !*closed.borrow() {
             let control_state = on.borrow_and_update().clone();
             let up = match control_state {
-                LinkState::Up(link, boot) => Some((boot, link.sender.peer().identity.incarnation, link.near)),
+                LinkState::Up(link, boot) => {
+                    Some((boot, link.sender.peer().identity.incarnation, link.near, link.boot_flag.clone()))
+                }
                 LinkState::Down(_, None) => break,
                 down @ LinkState::Down(..) => {
                     slot.state.send_replace(down);
@@ -1502,7 +2679,7 @@ impl Engine {
                 }
                 LinkState::Connecting => None,
             };
-            let Some((boot, incarnation, near)) = up else {
+            let Some((boot, incarnation, near, boot_flag)) = up else {
                 tokio::select! {
                     _ = on.changed() => continue,
                     _ = closed.wait_for(|c| *c) => break,
@@ -1511,18 +2688,22 @@ impl Engine {
             if std::mem::take(&mut mirrored) {
                 slot.state.send_replace(LinkState::Connecting);
             }
-            if dial.as_ref().is_none_or(|(b, _)| *b != boot) {
+            if dial.as_ref().is_none_or(|d| d.0 != boot) {
                 let (cfg, backoff) = (self.dialled(near), self.cfg.backoff.clone());
-                dial = Some((boot, Redial::new(boot.0, lane, None, cfg, backoff)));
+                dial = Some(Box::new((boot, Redial::new(boot.0, lane, None, cfg, backoff))));
             }
             let redial = &mut dial.as_mut().expect("dial set").1;
             redial.tls = (self.tls.as_ref())
                 .map(|(_, client)| ClientTls { name: dial_name(&node, boot.0), config: client.lock().clone() });
-            let attempt = tokio::select! {
-                attempt = redial.connect() => attempt,
-                _ = on.changed() => continue,
-                _ = slot.redial.notified() => continue,
-                _ = closed.wait_for(|c| *c) => break,
+            // Boxed so handshake buffers and connect state are not kept inside this task's steady-state frame.
+            let attempt = {
+                let mut connect_fut = Box::pin(redial.connect());
+                tokio::select! {
+                    attempt = &mut connect_fut => attempt,
+                    _ = on.changed() => continue,
+                    _ = slot.redial.notified() => continue,
+                    _ = closed.wait_for(|c| *c) => break,
+                }
             };
             let pause = match attempt {
                 Ok(session)
@@ -1530,12 +2711,15 @@ impl Engine {
                         && session.peer().identity.incarnation == incarnation =>
                 {
                     self.counters.connects.fetch_add(1, Relaxed);
-                    let link = self.new_link(&session.sender, true, near);
+                    // `Redial::connect` resets backoff on success; drop its config while the link is up.
+                    dial = None;
+                    let link = self.new_link(&session.sender, true, near, boot_flag);
                     if slot.down_since.lock().take().is_some() {
                         self.cfg.events.record("lane_up", &*node, format!("{lane:?}"));
                     }
                     slot.state.send_replace(LinkState::Up(link.clone(), boot));
                     if *closed.borrow() {
+                        link.mark_stale();
                         link.sender.close();
                     }
                     let serve = std::pin::pin!(self.serve(&link, session.receiver));
@@ -1548,6 +2732,7 @@ impl Engine {
                     if served.await.is_none() {
                         return;
                     }
+                    link.mark_stale();
                     lost = Some(Instant::now());
                     slot.state.send_replace(LinkState::Connecting);
                     Duration::ZERO
@@ -1579,11 +2764,18 @@ impl Engine {
                     pause
                 }
             };
-            tokio::select! {
-                _ = tokio::time::sleep(pause) => {}
-                _ = slot.redial.notified() => {}
-                _ = on.changed() => {}
-                _ = closed.wait_for(|c| *c) => break,
+            // Boxed so backoff `Sleep` does not sit inside steady-state outgoing link task frames.
+            let stop = Box::pin(async {
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => false,
+                    _ = slot.redial.notified() => false,
+                    _ = on.changed() => false,
+                    _ = closed.wait_for(|c| *c) => true,
+                }
+            })
+            .await;
+            if stop {
+                break;
             }
         }
         self.forget(&node, lane, &slot);
@@ -1604,7 +2796,7 @@ impl Engine {
     }
 
     fn forget(&self, node: &Arc<str>, lane: Lane, slot: &Arc<PeerSlot>) {
-        let mut peers = self.peers.lock();
+        let mut peers = self.peers.write();
         let Some(lanes) = peers.get_mut(node) else { return };
         if lanes[lane as usize].as_ref().is_some_and(|held| Arc::ptr_eq(held, slot)) {
             lanes[lane as usize] = None;
@@ -1616,11 +2808,11 @@ impl Engine {
 
     /// Returns once `link` has carried no call, and waited for no reply, for `span`, and `busy` says no.
     async fn quiet(link: &Link, span: Duration, busy: impl Fn() -> bool) {
-        let mut seen = link.calls.load(Relaxed);
+        let mut seen = link.calls();
         loop {
             tokio::time::sleep(span).await;
-            let now = link.calls.load(Relaxed);
-            if now == seen && link.pending.lock().is_empty() && !busy() {
+            let now = link.calls();
+            if now == seen && link.pending_is_empty() && !busy() {
                 return;
             }
             seen = now;
@@ -1635,25 +2827,44 @@ impl Engine {
         node: &Arc<str>,
         lane: Lane,
         slot: &Arc<PeerSlot>,
-        link: &Link,
+        link: &Arc<Link>,
         mut serve: std::pin::Pin<&mut impl Future<Output = Error>>,
         gone: impl Future<Output = ()>,
     ) -> Option<Error> {
         let others =
-            || lane == Lane::Control && self.peers.lock().get(node).is_some_and(|l| l[1..].iter().any(Option::is_some));
+            || lane == Lane::Control && self.peers.read().get(node).is_some_and(|l| l[1..].iter().any(Option::is_some));
         tokio::select! {
             error = &mut serve => return Some(error),
             () = gone => {
+                link.mark_stale();
                 link.sender.close();
                 return Some(serve.await);
             }
             _ = Self::quiet(link, self.cfg.idle_link_timeout, others) => {}
         }
-        self.forget(node, lane, slot);
-        tokio::select! {
-            _ = &mut serve => {}
-            _ = Self::quiet(link, Duration::from_secs(1), || false) => {}
+        link.mark_stale();
+        // Keep draining links visible to `sweep_expired` until idle drain ends so calls racing with `forget` still
+        // time out on schedule.
+        struct DrainGuard<'a> {
+            draining: &'a Mutex<Vec<Arc<Link>>>,
+            link: &'a Arc<Link>,
         }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                self.draining.lock().retain(|l| !Arc::ptr_eq(l, self.link));
+            }
+        }
+        self.draining.lock().push(link.clone());
+        let _drain_guard = DrainGuard { draining: &self.draining, link };
+        self.forget(node, lane, slot);
+        // Boxed so the post-idle 1s drain `Sleep` does not sit inside steady-state outgoing link task frames.
+        Box::pin(async {
+            tokio::select! {
+                _ = &mut serve => {}
+                _ = Self::quiet(link, Duration::from_secs(1), || false) => {}
+            }
+        })
+        .await;
         link.sender.close();
         slot.state.send_replace(LinkState::Down(Error::Closed, None));
         None
@@ -1674,13 +2885,14 @@ impl Engine {
     /// old one's error. What is already about the boot the view names, which a call may have dialled first, is kept.
     pub fn reset_peer(&self, node: &str) {
         // Held until the state is set, so a task that ends by forgetting the slot then setting it `Down` comes after.
-        let peers = self.peers.lock();
+        let peers = self.peers.write();
         let Some(lanes) = peers.get(node) else { return };
         let named = self.membership.view().get(node).map(|m| m.record.boot());
         for slot in lanes.iter().flatten() {
             let redial = slot.state.send_if_modified(|state| match state {
                 LinkState::Up(link, boot) => {
                     if named != Some(*boot) {
+                        link.mark_stale();
                         link.sender.close();
                     }
                     false
@@ -1701,7 +2913,7 @@ impl Engine {
     /// had with `Control` up its calls fail `NotSent(Closed)`, `Retry::Later`.
     async fn link(self: &Arc<Self>, node: &Arc<str>, lane: Lane, deadline: Instant) -> Result<Arc<Link>, CallError> {
         if lane != Lane::Control {
-            let peers = self.peers.lock();
+            let peers = self.peers.read();
             if let Some(lanes @ [Some(control), ..]) = peers.get(node)
                 && let Some(slot) = &lanes[lane as usize]
             {
@@ -1723,7 +2935,7 @@ impl Engine {
                 return Ok(link);
             }
             let slot = {
-                let mut peers = self.peers.lock();
+                let mut peers = self.peers.write();
                 let slot = &mut peers.entry(node.clone()).or_default()[lane as usize];
                 match slot {
                     Some(slot) if slot.control.as_ref().is_some_and(|c| Arc::ptr_eq(c, &control)) => slot.clone(),
@@ -1771,16 +2983,24 @@ impl Engine {
         deadline: Instant,
     ) -> Result<(Arc<PeerSlot>, Arc<Link>, Boot), CallError> {
         let slot = {
-            let mut peers = self.peers.lock();
-            match peers.get(node).and_then(|lanes| lanes[Lane::Control as usize].clone()) {
+            let existing = self.peers.read().get(node).and_then(|lanes| lanes[Lane::Control as usize].clone());
+            match existing {
                 Some(slot) => slot,
-                None if self.membership.view().get(node).is_none() => return Err(CallError::NoRoute),
-                None if !peers.contains_key(node) && peers.len() >= self.cfg.max_peers => return Err(CallError::Busy),
                 None => {
-                    let slot = PeerSlot::new(None);
-                    peers.entry(node.clone()).or_default()[Lane::Control as usize] = Some(slot.clone());
-                    self.tokio.spawn(self.clone().maintain(node.clone(), slot.clone()));
-                    slot
+                    let mut peers = self.peers.write();
+                    match peers.get(node).and_then(|lanes| lanes[Lane::Control as usize].clone()) {
+                        Some(slot) => slot,
+                        None if self.membership.view().get(node).is_none() => return Err(CallError::NoRoute),
+                        None if !peers.contains_key(node) && peers.len() >= self.cfg.max_peers => {
+                            return Err(CallError::Busy);
+                        }
+                        None => {
+                            let slot = PeerSlot::new(None);
+                            peers.entry(node.clone()).or_default()[Lane::Control as usize] = Some(slot.clone());
+                            self.tokio.spawn(self.clone().maintain(node.clone(), slot.clone()));
+                            slot
+                        }
+                    }
                 }
             }
         };
@@ -1850,7 +3070,7 @@ impl Engine {
             let admitted = self.admit_local(target, kind, body, deadline, trace, None).await?;
             return Ok(Outcome::End(admitted.map_or_else(|r| r as u8, |()| ADMITTED)));
         }
-        self.start_local(target, body, deadline, told, trace).await?.wait(&self.counters, deadline).await
+        self.start_local(target, body, deadline, told, trace).await?.wait(self, deadline).await
     }
 
     /// A request admitted on this node by `deadline`.
@@ -1865,37 +3085,66 @@ impl Engine {
         let (tx, rx) = oneshot::channel();
         let core = ReplyCore::new(Sink::Local(Mutex::new(Some(tx))), told, usize::MAX, None);
         core.settle(self.admit_local(target, REQUEST, body, deadline, trace, Some(&core)).await?);
-        Ok(Admitted { rx, entry: None })
+        Ok(Admitted { wait: AdmittedWait::Local(rx) })
     }
 
-    /// The session to `target`, the meter of its protocol there and the call's frame. `DEADLINE` in `kind` sends the
-    /// time left before `deadline`, and `PARTS` the window.
-    async fn prepare(
+    #[cold]
+    fn resolve_link_slow<'a>(
+        self: &'a Arc<Self>,
+        target: &'a Target,
+        cached: Option<&'a LinkCache>,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<Arc<Link>, CallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let link = self.link(&target.node, target.lane, deadline).await?;
+            if let Some(cache) = cached
+                && link.is_usable()
+                && link.sender.peer().identity.incarnation == target.incarnation
+            {
+                cache.set(&link);
+            }
+            Ok(link)
+        })
+    }
+
+    /// Resolves the active session for `target`, hitting `cached` when its link is still live and current.
+    /// Returns `(link, fast_hit)` where `fast_hit` means no await occurred.
+    #[inline]
+    async fn resolve_link(
         self: &Arc<Self>,
         target: &Target,
-        kind: u16,
-        payload: Bytes,
-        compress: bool,
+        cached: Option<&LinkCache>,
         deadline: Instant,
+    ) -> Result<(Arc<Link>, bool), CallError> {
+        if let Some(cache) = cached
+            && let Some(link) = cache.get()
+            && link.is_usable()
+        {
+            return Ok((link, true));
+        }
+        Ok((self.resolve_link_slow(target, cached, deadline).await?, false))
+    }
+
+    /// Builds a call frame on `link` with explicit wire `id` (callers validate `incarnation` and `is_gone` first).
+    #[inline]
+    fn encode_frame(
+        link: &Link,
+        target: &Target,
+        (kind, compress): (u16, bool),
+        id: u64,
+        payload: Bytes,
+        left: Option<Duration>,
         trace: Option<TraceContext>,
-    ) -> Result<(Arc<Link>, Arc<Meter>, Frame), CallError> {
-        let link = self.link(&target.node, target.lane, deadline).await?;
-        if link.sender.peer().identity.incarnation != target.incarnation {
-            return Err(CallError::StaleNode);
-        }
-        if link.is_gone(target.endpoint) {
-            return Err(CallError::Rejected(Rejection::UnknownActor));
-        }
+    ) -> Frame {
         // A body that only fits the frame without its trace context goes untraced rather than not at all. A deadline
         // and a window are never left out, so they take 8 and 4 bytes of the body's room.
-        let left = (kind & DEADLINE != 0).then(|| deadline.saturating_duration_since(Instant::now()));
         let window = (kind & PARTS != 0).then_some(parts::WINDOW);
-        let room = payload.len() + TraceContext::WIRE_LEN + left.map_or(0, |_| 8) + window.map_or(0, |_| 4);
-        let trace = trace.filter(|_| CONTRACT_LEN + room <= link.sender.peer().max_frame);
+        let trace = trace.filter(|_| {
+            let room = payload.len() + TraceContext::WIRE_LEN + left.map_or(0, |_| 8) + window.map_or(0, |_| 4);
+            CONTRACT_LEN + room <= link.sender.peer().max_frame
+        });
         let (kind, prefix) = stamp(kind, target.protocol, trace, left, window);
-        link.calls.fetch_add(1, Relaxed);
-        let id = link.next_id.fetch_add(1, Relaxed);
-        let frame = Frame {
+        Frame {
             kind,
             schema: target.schema,
             protocol: target.endpoint,
@@ -1904,9 +3153,36 @@ impl Engine {
             compress,
             prefix,
             ..Frame::default()
-        };
-        let meter = link.meters.meter(target.protocol);
-        Ok((link, meter, frame))
+        }
+    }
+
+    #[inline]
+    fn check_link(link: &Link, target: &Target) -> Result<(), CallError> {
+        if link.sender.peer().identity.incarnation != target.incarnation {
+            return Err(CallError::StaleNode);
+        }
+        if link.is_gone(target.endpoint) {
+            return Err(CallError::Rejected(Rejection::UnknownActor));
+        }
+        Ok(())
+    }
+
+    /// The session to `target` and an even-id call frame (used for streaming `Parts`/`Upload` calls).
+    async fn prepare(
+        self: &Arc<Self>,
+        target: &Target,
+        kind: u16,
+        payload: Bytes,
+        compress: bool,
+        deadline: Instant,
+        trace: Option<TraceContext>,
+    ) -> Result<(Arc<Link>, Frame), CallError> {
+        let link = self.link(&target.node, target.lane, deadline).await?;
+        Self::check_link(&link, target)?;
+        let left = (kind & DEADLINE != 0).then(|| deadline.saturating_duration_since(Instant::now()));
+        let id = link.next_seq() << 1;
+        let frame = Self::encode_frame(&link, target, (kind, compress), id, payload, left, trace);
+        Ok((link, frame))
     }
 
     /// A frame the session to `target` refused. One closed under a call because its node left the view is `NoRoute`,
@@ -1926,20 +3202,35 @@ impl Engine {
     async fn call_remote(
         self: &Arc<Self>,
         target: &Target,
-        kind: u16,
+        cached: Option<&LinkCache>,
+        (kind, compress): (u16, bool),
         payload: Bytes,
-        compress: bool,
-        deadline: Instant,
+        timing: (Instant, Option<Duration>),
         trace: Option<TraceContext>,
     ) -> Result<Outcome, CallError> {
-        let _permit = self.pending.try_acquire().map_err(|_| CallError::Busy)?;
+        let (deadline, within) = timing;
+        let _permit = self.pending.acquire_guard().ok_or(CallError::Busy)?;
         if kind & !DEADLINE == TELL {
-            let (link, meter, frame) = self.prepare(target, kind, payload, compress, deadline, trace).await?;
-            meter.submit(&link.sender, frame, Some(deadline)).await.map_err(|e| self.not_sent(target, e.reason))?;
+            let (link, fast_hit) = self.resolve_link(target, cached, deadline).await?;
+            Self::check_link(&link, target)?;
+            let left = (kind & DEADLINE != 0).then(|| {
+                if fast_hit && let Some(w) = within {
+                    w.min(LONGEST)
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                }
+            });
+            let id = link.next_seq() << 1;
+            let frame = Self::encode_frame(&link, target, (kind, compress), id, payload, left, trace);
+            link.meters
+                .submit(target.protocol, &link.sender, frame, Some(deadline))
+                .await
+                .map_err(|e| self.not_sent(target, e.reason))?;
             return Ok(Outcome::End(ADMITTED));
         }
-        let admitted = self.send_request(target, kind, payload, compress, deadline, trace).await?;
-        admitted.wait(&self.counters, deadline).await
+        let admitted =
+            self.send_request_cached(target, cached, (kind, compress), payload, timing, (trace, true)).await?;
+        admitted.wait(self, deadline).await
     }
 
     /// A request's frame queued on the session to `target` by `deadline`.
@@ -1952,16 +3243,56 @@ impl Engine {
         deadline: Instant,
         trace: Option<TraceContext>,
     ) -> Result<Admitted, CallError> {
-        let (link, meter, frame) = self.prepare(target, kind, payload, compress, deadline, trace).await?;
-        let ((tx, rx), id) = (oneshot::channel(), frame.id);
-        link.pending.lock().insert(id, (Waiter::One(tx), meter.clone()));
+        self.send_request_cached(target, None, (kind, compress), payload, (deadline, None), (trace, false)).await
+    }
+
+    async fn send_request_cached(
+        self: &Arc<Self>,
+        target: &Target,
+        cached: Option<&LinkCache>,
+        (kind, compress): (u16, bool),
+        payload: Bytes,
+        timing: (Instant, Option<Duration>),
+        (trace, arm_now): (Option<TraceContext>, bool),
+    ) -> Result<Admitted, CallError> {
+        let (deadline, within) = timing;
+        let (link, fast_hit) = self.resolve_link(target, cached, deadline).await?;
+        Self::check_link(&link, target)?;
+        let left = (kind & DEADLINE != 0).then(|| {
+            if fast_hit && let Some(w) = within {
+                w.min(LONGEST)
+            } else {
+                deadline.saturating_duration_since(Instant::now())
+            }
+        });
+        let seq = link.next_seq();
+        let deadline_ns = if arm_now { self.deadline_ns(deadline) } else { u64::MAX };
+        let (slot_idx, id) = link.pending_table().arm(seq, target.protocol, deadline_ns).ok_or(CallError::Busy)?;
+        let frame = Self::encode_frame(&link, target, (kind, compress), id, payload, left, trace);
         let every = self.cfg.transport.timing_sample_every as u64;
         // A watch is held open by design: its wait is not a round trip.
-        let timed = every != 0 && id.is_multiple_of(every) && target.endpoint != WATCH;
-        let admitted = Admitted { rx, entry: Some((link, id, timed.then(Instant::now))) };
-        // Sent through the entry, which a refusal or a drop here takes back.
-        if let Some((link, ..)) = &admitted.entry {
-            meter.submit(&link.sender, frame, Some(deadline)).await.map_err(|e| self.not_sent(target, e.reason))?;
+        let timed = every != 0 && seq.is_multiple_of(every) && target.endpoint != WATCH;
+        let admitted = Admitted {
+            wait: AdmittedWait::Remote(RemoteSlotGuard {
+                link,
+                slot_idx,
+                id,
+                started: timed.then(Instant::now),
+                done: false,
+                waker_fresh: false,
+            }),
+        };
+        // Sent through the slot guard, which a refusal or a drop here releases cleanly.
+        if let AdmittedWait::Remote(guard) = &admitted.wait {
+            guard
+                .link
+                .meters
+                .submit(target.protocol, &guard.link.sender, frame, Some(deadline))
+                .await
+                .map_err(|e| self.not_sent(target, e.reason))?;
+        }
+        if arm_now {
+            self.arm_deadline(deadline_ns);
         }
         Ok(admitted)
     }
@@ -1975,7 +3306,7 @@ impl Engine {
     ) -> Result<impl Future<Output = Result<Option<Bytes>, CallError>> + Send + 'static, CallError> {
         let (counted, deadline, here) = Counted::begin(self.clone(), target, "request", None)?;
         let admitted = async {
-            let permit = self.pending.clone().try_acquire_owned().map_err(|_| CallError::Busy)?;
+            let permit = self.pending.try_acquire_owned().ok_or(CallError::Busy)?;
             let admitted = if *target.node == *self.local.identity.node_id {
                 self.start_local(target, body, deadline, None, here).await?
             } else {
@@ -1984,10 +3315,11 @@ impl Engine {
             Ok((permit, admitted))
         };
         match admitted.await {
-            Ok((permit, admitted)) => {
+            Ok((permit, mut admitted)) => {
                 let due = Instant::now() + self.cfg.request_timeout;
+                admitted.set_deadline(self, due);
                 Ok(async move {
-                    let outcome = admitted.wait(&counted.engine.counters, due).await;
+                    let outcome = admitted.wait(&counted.engine, due).await;
                     drop(permit);
                     counted.end(outcome.and_then(Outcome::body))
                 })
@@ -2009,17 +3341,222 @@ impl Engine {
         compress: bool,
         within: Option<Duration>,
     ) -> Result<Option<Bytes>, CallError> {
+        self.call_cached(target, None, kind, body, compress, within).await
+    }
+
+    pub(crate) async fn call_cached(
+        self: &Arc<Self>,
+        target: &Target,
+        cached: Option<&LinkCache>,
+        kind: u16,
+        body: Bytes,
+        compress: bool,
+        within: Option<Duration>,
+    ) -> Result<Option<Bytes>, CallError> {
         let name = ["tell", "send", "request"][(kind - TELL) as usize];
         self.counted(target, name, within, |deadline, here| async move {
             let outcome = if *target.node == *self.local.identity.node_id {
                 self.call_local(target, kind, body, deadline, within.map(|_| deadline), here).await
             } else {
                 let kind = if within.is_some() { kind | DEADLINE } else { kind };
-                self.call_remote(target, kind, body, compress, deadline, here).await
+                self.call_remote(target, cached, (kind, compress), body, (deadline, within), here).await
             };
             outcome.and_then(Outcome::body)
         })
         .await
+    }
+
+    #[inline]
+    fn record_call_result<T>(&self, res: &Result<T, CallError>) {
+        match res {
+            Ok(_) => self.counters.succeeded.fetch_add(1, Relaxed),
+            Err(CallError::Rejected(rejection)) => {
+                if *rejection == Rejection::UnknownActor {
+                    self.stale_routes.fetch_add(1, Relaxed);
+                }
+                self.counters.rejected.fetch_add(1, Relaxed)
+            }
+            Err(CallError::Timeout) => self.counters.timed_out.fetch_add(1, Relaxed),
+            Err(CallError::OutcomeUnknown) => self.counters.unknown.fetch_add(1, Relaxed),
+            Err(_) => self.counters.failed.fetch_add(1, Relaxed),
+        };
+    }
+
+    #[cold]
+    fn call_cached_boxed<'a>(
+        self: &'a Arc<Self>,
+        target: &'a Target,
+        cached: &'a LinkCache,
+        kind: u16,
+        body: Bytes,
+        within: Option<Duration>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Bytes>, CallError>> + Send + 'a>> {
+        Box::pin(self.call_cached(target, Some(cached), kind, body, false, within))
+    }
+
+    /// Flat fast path for `RemoteRef::request`, `RemoteRef::request_within`, and `RemoteRef::send`:
+    /// avoids nested async state machines, `Counted` span storage, and local/traced variants on warm remote calls.
+    pub(crate) async fn call_fast(
+        self: &Arc<Self>,
+        target: &Target,
+        cached: &LinkCache,
+        local: bool,
+        kind: u16,
+        body: Bytes,
+        within: Option<Duration>,
+    ) -> Result<Option<Bytes>, CallError> {
+        if local || TraceContext::current().is_some() {
+            return self.call_cached_boxed(target, cached, kind, body, within).await;
+        }
+        if self.is_closed() {
+            return Err(CallError::Closed);
+        }
+        let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+        self.counters.calls.fetch_add(1, Relaxed);
+        struct CallGuard<'a> {
+            engine: &'a Engine,
+            ended: bool,
+        }
+        impl Drop for CallGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                if !self.ended {
+                    self.engine.counters.abandoned.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        let mut call_guard = CallGuard { engine: self, ended: false };
+        let res = async {
+            let _permit = self.pending.acquire_guard().ok_or(CallError::Busy)?;
+            let now = Instant::now();
+            let left = within.map(|d| d.min(LONGEST));
+            let deadline = now + left.unwrap_or(self.cfg.request_timeout);
+            let (link, fast_hit) = if let Some(link) = cached.get()
+                && link.is_usable()
+            {
+                (link, true)
+            } else {
+                (self.resolve_link_slow(target, Some(cached), deadline).await?, false)
+            };
+            Self::check_link(&link, target)?;
+            let seq = link.next_seq();
+            let deadline_ns = self.deadline_ns(deadline);
+            let (slot_idx, id) =
+                link.pending_table().arm_with_waker(seq, target.protocol, deadline_ns, waker).ok_or(CallError::Busy)?;
+            let mut prefix = axon_net::Prefix::default();
+            prefix.put(&target.protocol.to_be_bytes());
+            let wire_kind = if let Some(w) = left {
+                let rem = if fast_hit { w } else { deadline.saturating_duration_since(Instant::now()) };
+                prefix.put(&(rem.as_micros() as u64).to_be_bytes());
+                kind | DEADLINE
+            } else {
+                kind
+            };
+            let frame = Frame {
+                kind: wire_kind,
+                schema: target.schema,
+                protocol: target.endpoint,
+                id,
+                payload: body,
+                compress: false,
+                prefix,
+                ..Frame::default()
+            };
+            let every = self.cfg.transport.timing_sample_every as u64;
+            let timed = every != 0 && seq.is_multiple_of(every) && target.endpoint != WATCH;
+            let started = timed.then(|| if fast_hit { now } else { Instant::now() });
+            let mut slot_guard = RemoteSlotGuard { link, slot_idx, id, started, done: false, waker_fresh: false };
+            let mut yielded = false;
+            {
+                let mut submit_fut = std::pin::pin!(slot_guard.link.meters.submit(
+                    target.protocol,
+                    &slot_guard.link.sender,
+                    frame,
+                    Some(deadline),
+                ));
+                std::future::poll_fn(|cx| {
+                    let r = submit_fut.as_mut().poll(cx);
+                    if r.is_pending() {
+                        yielded = true;
+                    }
+                    r
+                })
+                .await
+                .map_err(|e| self.not_sent(target, e.reason))?;
+            }
+            self.arm_deadline(deadline_ns);
+            slot_guard.waker_fresh = fast_hit && !yielded;
+            let outcome = std::future::poll_fn(|cx| slot_guard.poll(self, cx)).await?;
+            outcome.body()
+        }
+        .await;
+        call_guard.ended = true;
+        self.record_call_result(&res);
+        res
+    }
+
+    /// Fast path for `RemoteRef::tell`: avoids `Counted` span bookkeeping, `stamp()` flag branches, and `peers` lock
+    /// lookup on warm untraced remote calls.
+    pub(crate) async fn tell_cached(
+        self: &Arc<Self>,
+        target: &Target,
+        cached: &LinkCache,
+        local: bool,
+        body: Bytes,
+    ) -> Result<(), CallError> {
+        if local || TraceContext::current().is_some() {
+            return self.call_cached_boxed(target, cached, TELL, body, None).await.map(drop);
+        }
+        if self.is_closed() {
+            return Err(CallError::Closed);
+        }
+        self.counters.calls.fetch_add(1, Relaxed);
+        struct Guard<'a> {
+            engine: &'a Engine,
+            ended: bool,
+        }
+        impl Drop for Guard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                if !self.ended {
+                    self.engine.counters.abandoned.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        let mut guard = Guard { engine: self, ended: false };
+        let res = async {
+            let _permit = self.pending.acquire_guard().ok_or(CallError::Busy)?;
+            let deadline = Instant::now() + self.cfg.request_timeout;
+            let link = if let Some(link) = cached.get()
+                && link.is_usable()
+            {
+                link
+            } else {
+                self.resolve_link_slow(target, Some(cached), deadline).await?
+            };
+            Self::check_link(&link, target)?;
+            let mut prefix = axon_net::Prefix::default();
+            prefix.put(&target.protocol.to_be_bytes());
+            let id = link.next_seq() << 1;
+            let frame = Frame {
+                kind: TELL,
+                schema: target.schema,
+                protocol: target.endpoint,
+                id,
+                payload: body,
+                compress: false,
+                prefix,
+                ..Frame::default()
+            };
+            link.meters
+                .submit(target.protocol, &link.sender, frame, Some(deadline))
+                .await
+                .map_err(|e| self.not_sent(target, e.reason))
+        }
+        .await;
+        guard.ended = true;
+        self.record_call_result(&res);
+        res
     }
 
     /// A request answered in parts, counted and traced as one call by its first answer, at which it returns. It holds
@@ -2031,7 +3568,7 @@ impl Engine {
         within: Option<Duration>,
     ) -> Result<Parts<P>, CallError> {
         self.counted(target, "request_parts", within, |deadline, here| async move {
-            let permit = self.pending.clone().try_acquire_owned().map_err(|_| CallError::Busy)?;
+            let permit = self.pending.try_acquire_owned().ok_or(CallError::Busy)?;
             let flow = Flow::new(parts::WINDOW);
             let idle = within.is_none().then_some(self.cfg.request_timeout);
             let mut parts = if *target.node == *self.local.identity.node_id {
@@ -2042,13 +3579,13 @@ impl Engine {
                 parts
             } else {
                 let kind = REQUEST | PARTS | if within.is_some() { DEADLINE } else { 0 };
-                let (link, meter, frame) = self.prepare(target, kind, body, false, deadline, here).await?;
-                let (id, sender) = (frame.id, link.sender.clone());
-                link.pending.lock().insert(id, (Waiter::Parts(flow.clone()), meter.clone()));
+                let (link, frame) = self.prepare(target, kind, body, false, deadline, here).await?;
+                let id = frame.id;
+                link.streaming().parts.lock().insert(id, (Waiter::Parts(flow.clone()), target.protocol));
                 let (tokio, wait) = (self.tokio.clone(), self.cfg.transport.write_timeout);
-                let grants = Grants { link, meter: meter.clone(), id, tokio, wait, body: false };
+                let grants = Grants { link: link.clone(), protocol: target.protocol, id, tokio, wait, body: false };
                 let mut parts = Parts::new(flow, Some(grants), permit, idle, deadline);
-                if let Err(e) = meter.submit(&sender, frame, Some(deadline)).await {
+                if let Err(e) = link.meters.submit(target.protocol, &link.sender, frame, Some(deadline)).await {
                     parts.finish();
                     return Err(self.not_sent(target, e.reason));
                 }
@@ -2073,7 +3610,7 @@ impl Engine {
         S: Stream<Item = Result<Bytes, CallError>>,
     {
         self.counted(target, "upload", None, |deadline, here| async move {
-            let _permit = self.pending.try_acquire().map_err(|_| CallError::Busy)?;
+            let _permit = self.pending.acquire_guard().ok_or(CallError::Busy)?;
             let (tx, rx) = oneshot::channel();
             let mut body = self.open_upload::<()>(target, head, Waiter::One(tx), None, deadline, here).await?;
             let mut rx = std::pin::pin!(rx);
@@ -2100,7 +3637,7 @@ impl Engine {
         S: Stream<Item = Result<Bytes, CallError>> + Send + 'static,
     {
         self.counted(target, "upload_parts", None, |deadline, here| async move {
-            let permit = self.pending.clone().try_acquire_owned().map_err(|_| CallError::Busy)?;
+            let permit = self.pending.try_acquire_owned().ok_or(CallError::Busy)?;
             let (flow, idle) = (Flow::new(parts::WINDOW), self.cfg.request_timeout);
             // Made first, so that a call that never gets to it stops the reply.
             let mut reply = Parts::new(flow.clone(), None, permit, Some(idle), deadline);
@@ -2129,26 +3666,31 @@ impl Engine {
                 Waiter::One(tx) => Sink::Local(Mutex::new(Some(tx))),
                 Waiter::Parts(reply) => Sink::Flow(reply),
             };
-            let core = ReplyCore::new(sink, None, usize::MAX, None);
-            *core.body.lock() = Some(Upload::new(flow.clone(), None, self.cfg.request_timeout));
+            let upload = Upload::new(flow.clone(), None, self.cfg.request_timeout);
+            let extra = Some(Box::new(ReplyExtra { parts: None, body: Mutex::new(Some(upload)) }));
+            let core = ReplyCore::new(sink, None, usize::MAX, extra);
             // Made first, so that a call that never gets to it cuts the body.
             let body = Body::new(flow, None, false);
             core.settle(self.admit_local(target, REQUEST, head, deadline, here, Some(&core)).await?);
             return Ok(body);
         }
         let kind = REQUEST | BODY | if reply.is_some() { PARTS } else { 0 };
-        let (link, meter, frame) = self.prepare(target, kind, head, false, deadline, here).await?;
-        let (id, sender, tokio, wait) =
-            (frame.id, link.sender.clone(), self.tokio.clone(), self.cfg.transport.write_timeout);
+        let (link, frame) = self.prepare(target, kind, head, false, deadline, here).await?;
+        let (id, tokio, wait) = (frame.id, self.tokio.clone(), self.cfg.transport.write_timeout);
         let one = matches!(waiter, Waiter::One(_));
-        link.pending.lock().insert(id, (waiter, meter.clone()));
-        link.uploading.lock().insert(id, (flow.clone(), meter.clone()));
+        let streaming = link.streaming();
+        streaming.parts.lock().insert(id, (waiter, target.protocol));
+        streaming.uploading.lock().insert(id, (flow.clone(), target.protocol));
         if let Some(reply) = reply {
-            let (link, meter, tokio) = (link.clone(), meter.clone(), tokio.clone());
-            reply.grants(Grants { link, meter, id, tokio, wait, body: false });
+            let (link, tokio) = (link.clone(), tokio.clone());
+            reply.grants(Grants { link, protocol: target.protocol, id, tokio, wait, body: false });
         }
-        let mut body = Body::new(flow, Some(Grants { link, meter: meter.clone(), id, tokio, wait, body: true }), one);
-        if let Err(e) = meter.submit(&sender, frame, Some(deadline)).await {
+        let mut body = Body::new(
+            flow,
+            Some(Grants { link: link.clone(), protocol: target.protocol, id, tokio, wait, body: true }),
+            one,
+        );
+        if let Err(e) = link.meters.submit(target.protocol, &link.sender, frame, Some(deadline)).await {
             // The head never went: there is no body to end.
             body.end(false);
             return Err(self.not_sent(target, e.reason));
@@ -2179,7 +3721,7 @@ impl Engine {
 
     /// The shortest of the last four keepalive round trips on the `Control` session this node calls `node` on.
     pub fn round_trip(&self, node: &str) -> Option<Duration> {
-        let peers = self.peers.lock();
+        let peers = self.peers.read();
         let slot = peers.get(node)?[Lane::Control as usize].as_ref()?;
         let LinkState::Up(link, _) = &*slot.state.borrow() else { return None };
         Some(link.sender.min_rtt()).filter(|rtt| !rtt.is_zero())
@@ -2209,9 +3751,9 @@ impl Engine {
                 node: identity.node_id.clone(),
                 incarnation: identity.incarnation,
                 outgoing: link.outgoing,
-                pending: link.pending.lock().len(),
-                calls: link.calls.load(Relaxed),
-                request_rtt: link.rtt.snapshot(),
+                pending: link.pending_len(),
+                calls: link.calls(),
+                request_rtt: link.rtt.get().map_or_else(HistogramSnapshot::default, |rtt| rtt.snapshot()),
                 session: link.sender.stats(),
                 version: link.sender.peer().version,
                 lane: link.sender.peer().lane,
@@ -2258,7 +3800,7 @@ impl Engine {
             request_rtt: c.rtt.snapshot(),
             connects: c.connects.load(Relaxed),
             dial_failures: c.dial_failures.load(Relaxed),
-            pending: self.cfg.max_pending - self.pending.available_permits(),
+            pending: self.pending.in_use(),
             endpoints: self.registry.read().by_id.len(),
             listener: self.listener.get(),
             peers: peers.chain(down).collect(),
@@ -2371,5 +3913,79 @@ pub(crate) mod tests {
             a_system.shutdown().await.unwrap();
             b_system.shutdown().await.unwrap();
         }
+    }
+
+    #[test]
+    fn pending_table_rejects_stale_reply_after_slot_reuse_and_preserves_order() {
+        let table = PendingTable::new();
+        let waker = std::task::Waker::noop().clone();
+
+        // Arm slot 0 with seq 1, expire it, and release it.
+        let (slot_idx, id1) = table.arm_with_waker(1, 7, 100, waker.clone()).unwrap();
+        assert_eq!(slot_idx, 0);
+        assert_eq!(id1 & 1, 1);
+        assert_eq!(table.active_count(), 1);
+        let mut wakes = Vec::new();
+        assert_eq!(table.sweep_expired(100, &mut wakes), u64::MAX);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].0, 1);
+        assert!(table.is_empty());
+        table.release_slot(slot_idx);
+
+        // Reuse slot 0 for seq 2; a stale reply carrying id1 must not touch slot 0.
+        let (slot_idx2, id2) = table.arm_with_waker(2, 9, 500, waker.clone()).unwrap();
+        assert_eq!(slot_idx2, 0);
+        assert_ne!(id1, id2);
+        {
+            let slot = table.slot(0).unwrap();
+            let s = slot.state.lock();
+            assert_ne!(s.id, id1);
+            assert_eq!(s.id, id2);
+            assert_eq!(s.protocol, 9);
+            assert!(s.outcome.is_none());
+        }
+
+        // Spill across multiple overflow chunks and verify deterministic call-order wakeups on expiry and fail_all.
+        let mut armed = vec![(slot_idx2, id2)];
+        for seq in 3u64..=40 {
+            let due = if seq % 2 == 0 { 200 } else { 600 };
+            let (idx, id) = table.arm_with_waker(seq, 11, due, waker.clone()).unwrap();
+            assert_eq!(id & 1, 1);
+            armed.push((idx, id));
+        }
+        assert_eq!(table.active_count(), 39);
+
+        wakes.clear();
+        let next_min = table.sweep_expired(200, &mut wakes);
+        assert_eq!(next_min, 500);
+        wakes.sort_unstable_by_key(|(seq, _)| *seq);
+        let expired_seqs: Vec<u64> = wakes.iter().map(|(seq, _)| *seq).collect();
+        let expected_expired: Vec<u64> = (4u64..=40).step_by(2).collect();
+        assert_eq!(expired_seqs, expected_expired);
+
+        table.fail_all();
+        assert!(table.is_empty());
+        assert_eq!(table.active_count(), 0);
+        for (idx, _) in armed {
+            table.release_slot(idx);
+        }
+    }
+
+    #[test]
+    fn budget_enforces_exact_limit_and_releases_on_drop() {
+        let budget = Arc::new(Budget::new(2));
+        let p1 = budget.try_acquire_owned().unwrap();
+        let g2 = budget.acquire_guard().unwrap();
+        assert_eq!(budget.in_use(), 2);
+        assert!(budget.try_acquire_owned().is_none());
+        assert!(budget.acquire_guard().is_none());
+        assert_eq!(budget.in_use(), 2);
+        drop(g2);
+        assert_eq!(budget.in_use(), 1);
+        let p3 = budget.try_acquire_owned().unwrap();
+        assert_eq!(budget.in_use(), 2);
+        drop(p1);
+        drop(p3);
+        assert_eq!(budget.in_use(), 0);
     }
 }
