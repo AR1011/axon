@@ -234,7 +234,8 @@ fn dead_bulk(seed: u64) {
     w.reset_lane("origin", "leaf", Lane::Bulk);
     run(&mut w, 1000..2000);
 
-    let cut = Duration::from_millis(w.pick(3000..4000));
+    // Past request_timeout (1 s) + downstream_expiry (2 s) + publish/tick cadence (75 ms).
+    let cut = Duration::from_millis(w.pick(3100..4000));
     w.log(format_args!("cut Bulk both ways {cut:?}"));
     w.cut_lane(&["origin"], &["leaf"], Lane::Bulk);
     w.cut_lane(&["leaf"], &["origin"], Lane::Bulk);

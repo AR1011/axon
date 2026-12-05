@@ -10,6 +10,9 @@ use bytes::{Buf, Bytes, BytesMut};
 use crate::FrameError;
 
 pub const HEADER_LEN: usize = 32;
+/// Bounded rolling output slab for decompressed payloads: amortizes allocation and zero-fill while keeping any
+/// retained slice pinned to at most 32 KiB.
+const DECOMP_SLAB: usize = 32 << 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frame {
@@ -146,35 +149,86 @@ pub struct Header {
 }
 
 impl Header {
-    fn put(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.encoded_len.to_be_bytes());
-        out.extend_from_slice(&self.sequence.to_be_bytes());
-        out.extend_from_slice(&self.kind.to_be_bytes());
-        out.extend_from_slice(&self.schema.to_be_bytes());
-        out.extend_from_slice(&[self.codec as u8, self.control as u8, 0, 0]);
-        out.extend_from_slice(&self.protocol.to_be_bytes());
-        out.extend_from_slice(&self.id.to_be_bytes());
+    #[inline]
+    fn to_bytes(self) -> [u8; HEADER_LEN] {
+        let mut h = [0u8; HEADER_LEN];
+        h[0..4].copy_from_slice(&self.encoded_len.to_be_bytes());
+        h[4..8].copy_from_slice(&self.sequence.to_be_bytes());
+        h[8..10].copy_from_slice(&self.kind.to_be_bytes());
+        h[10..12].copy_from_slice(&self.schema.to_be_bytes());
+        h[12] = self.codec as u8;
+        h[13] = self.control as u8;
+        h[16..24].copy_from_slice(&self.protocol.to_be_bytes());
+        h[24..32].copy_from_slice(&self.id.to_be_bytes());
+        h
     }
 
-    fn parse(mut b: &[u8]) -> Result<Self, FrameError> {
-        let (encoded_len, sequence, kind, schema) = (b.get_u32(), b.get_u32(), b.get_u16(), b.get_u16());
-        let codec = match b.get_u8() {
+    #[inline]
+    fn put(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_bytes());
+    }
+
+    #[inline]
+    fn parse(b: &[u8; HEADER_LEN]) -> Result<Self, FrameError> {
+        let encoded_len = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+        let sequence = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+        let kind = u16::from_be_bytes([b[8], b[9]]);
+        let schema = u16::from_be_bytes([b[10], b[11]]);
+        let codec = match b[12] {
             0 => Compression::None,
             1 => Compression::Lz4,
             2 => Compression::Zstd,
             _ => return Err(FrameError::Codec),
         };
-        let control = match b.get_u8() {
+        let control = match b[13] {
             0 => Control::Data,
             1 => Control::Ping,
             2 => Control::Pong,
             _ => return Err(FrameError::Reserved),
         };
-        if b.get_u16() != 0 {
+        if b[14] != 0 || b[15] != 0 {
             return Err(FrameError::Reserved);
         }
-        Ok(Self { encoded_len, sequence, kind, schema, codec, control, protocol: b.get_u64(), id: b.get_u64() })
+        let protocol = u64::from_be_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+        let id = u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+        Ok(Self { encoded_len, sequence, kind, schema, codec, control, protocol, id })
     }
+}
+
+fn new_zstd_compressor(level: i32) -> std::io::Result<zstd::bulk::Compressor<'static>> {
+    zstd::bulk::Compressor::new(level)
+}
+
+/// Fast high-entropy pre-check: samples 64 bytes from the start and end of `src` and counts distinct byte values.
+/// Uniformly random, encrypted, or already-compressed payloads exhibit ~57 distinct bytes per 64-byte sample, whereas
+/// structured, text, or repetitive payloads use far fewer. Skips wasted compression work on incompressible frames.
+#[inline]
+fn likely_incompressible(src: &[u8]) -> bool {
+    let len = src.len();
+    if len < 192 {
+        return false;
+    }
+    let mid = len >> 1;
+    if src[..4] == src[mid..mid + 4] {
+        return false;
+    }
+    let mut seen = [0u64; 4];
+    for &b in &src[..32] {
+        seen[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+    for &b in &src[len - 32..] {
+        seen[(b >> 6) as usize] |= 1u64 << (b & 63);
+    }
+    let distinct = seen[0].count_ones() + seen[1].count_ones() + seen[2].count_ones() + seen[3].count_ones();
+    distinct >= 51
+}
+
+#[derive(Default)]
+struct EncodeScratch {
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+    scratch: Vec<u8>,
+    /// A prefix and its payload made one, for a compressor that takes one slice.
+    joined: Vec<u8>,
 }
 
 pub struct Encoder {
@@ -182,14 +236,11 @@ pub struct Encoder {
     on_request: Compression,
     accepted: Codecs,
     zstd_level: i32,
-    threshold: usize,
-    min_savings: usize,
-    max_frame: usize,
+    threshold: u32,
+    min_savings: u32,
+    max_frame: u32,
     sequence: u32,
-    zstd: Option<zstd::bulk::Compressor<'static>>,
-    scratch: Vec<u8>,
-    /// A prefix and its payload made one, for a compressor that takes one slice.
-    joined: Vec<u8>,
+    bufs: Option<Box<EncodeScratch>>,
 }
 
 impl Encoder {
@@ -200,20 +251,26 @@ impl Encoder {
         min_savings: usize,
         max_frame: usize,
     ) -> std::io::Result<Self> {
-        let zstd = (codec == Compression::Zstd).then(|| zstd::bulk::Compressor::new(zstd_level)).transpose()?;
+        let bufs = if codec == Compression::Zstd {
+            Some(Box::new(EncodeScratch {
+                zstd: Some(new_zstd_compressor(zstd_level)?),
+                scratch: Vec::new(),
+                joined: Vec::new(),
+            }))
+        } else {
+            None
+        };
         let on_request = codec;
         Ok(Self {
             codec,
             on_request,
             accepted: Codecs::ALL,
             zstd_level,
-            threshold,
-            min_savings,
-            max_frame,
+            threshold: threshold.min(u32::MAX as usize) as u32,
+            min_savings: min_savings.min(u32::MAX as usize) as u32,
+            max_frame: max_frame.min(u32::MAX as usize) as u32,
             sequence: 0,
-            zstd,
-            scratch: Vec::new(),
-            joined: Vec::new(),
+            bufs,
         })
     }
 
@@ -227,94 +284,160 @@ impl Encoder {
         self
     }
 
+    #[inline]
     fn next_sequence(&mut self) -> u32 {
         let s = self.sequence;
         self.sequence = s.wrapping_add(1);
         s
     }
 
-    /// Whether a payload of `len` bytes is worth trying to compress.
-    fn tries(&self, len: usize, requested: bool) -> bool {
-        let codec = if requested { self.on_request } else { self.codec };
-        codec != Compression::None && len >= self.threshold
-    }
-
-    /// Compresses into `scratch`; `None` when compression is off, fails, or does not pay.
-    fn compress(&mut self, payload: &[u8], requested: bool) -> Option<(Compression, usize)> {
-        if !self.tries(payload.len(), requested) {
-            return None;
-        }
-        let codec = if requested { self.on_request } else { self.codec };
-        if codec == Compression::Zstd && self.zstd.is_none() {
-            self.zstd = Some(zstd::bulk::Compressor::new(self.zstd_level).ok()?);
-        }
-        let bound = match codec {
-            Compression::Zstd => zstd::zstd_safe::compress_bound(payload.len()),
-            _ => lz4_flex::block::get_maximum_output_size(payload.len()),
-        };
-        if self.scratch.len() < bound {
-            self.scratch.resize(bound, 0);
-        }
-        let n = match (&mut self.zstd, codec) {
-            (Some(z), Compression::Zstd) => z.compress_to_buffer(payload, &mut self.scratch[..bound]).ok()?,
-            _ => lz4_flex::block::compress_into(payload, &mut self.scratch[..bound]).ok()?,
-        };
-        (n + 4 + self.min_savings <= payload.len()).then_some((codec, n))
-    }
-
     /// Appends one frame; `out` is untouched on error. Returns whether it was compressed.
     pub fn encode(&mut self, frame: &Frame, out: &mut Vec<u8>) -> Result<bool, FrameError> {
         let (prefix, payload) = (frame.prefix.as_slice(), &frame.payload[..]);
-        if !frame.fits(self.max_frame) {
+        if !frame.fits(self.max_frame as usize) {
             return Err(FrameError::Oversized);
         }
         let packed = frame.packed != Compression::None;
         if packed && !self.accepted.contains(frame.packed) {
             return Err(FrameError::Codec);
         }
-        let compressed = match (packed, prefix.is_empty()) {
-            (true, _) => None,
-            (false, true) => self.compress(payload, frame.compress),
-            (false, false) if !self.tries(frame.wire_len(), frame.compress) => None,
-            (false, false) => {
-                let mut joined = std::mem::take(&mut self.joined);
-                joined.clear();
-                joined.extend_from_slice(prefix);
-                joined.extend_from_slice(payload);
-                let compressed = self.compress(&joined, frame.compress);
-                self.joined = joined;
-                compressed
-            }
+        let wire_len = frame.wire_len();
+        let max_compressed = wire_len.saturating_sub(4 + self.min_savings as usize);
+        let try_codec = if packed || wire_len < self.threshold as usize || max_compressed == 0 {
+            Compression::None
+        } else if frame.compress {
+            self.on_request
+        } else if prefix.is_empty()
+            && ((self.codec == Compression::Zstd && wire_len >= 192)
+                || (self.codec == Compression::Lz4 && wire_len >= 256))
+            && likely_incompressible(payload)
+        {
+            Compression::None
+        } else {
+            self.codec
         };
-        let (codec, encoded_len) = compressed.map_or((frame.packed, frame.wire_len()), |(codec, n)| (codec, n + 4));
+
+        if try_codec == Compression::None {
+            out.reserve(HEADER_LEN + wire_len);
+            Header {
+                encoded_len: wire_len as u32,
+                sequence: self.next_sequence(),
+                kind: frame.kind,
+                schema: frame.schema,
+                codec: frame.packed,
+                control: Control::Data,
+                protocol: frame.protocol,
+                id: frame.id,
+            }
+            .put(out);
+            if !prefix.is_empty() {
+                out.extend_from_slice(prefix);
+            }
+            out.extend_from_slice(payload);
+            return Ok(packed);
+        }
+
+        let zstd_level = self.zstd_level;
+        let bufs = self.bufs.get_or_insert_with(|| Box::new(EncodeScratch::default()));
+        let src: &[u8] = if prefix.is_empty() {
+            payload
+        } else {
+            bufs.joined.clear();
+            bufs.joined.reserve(wire_len);
+            bufs.joined.extend_from_slice(prefix);
+            bufs.joined.extend_from_slice(payload);
+            &bufs.joined
+        };
+
+        match try_codec {
+            Compression::Zstd => {
+                if bufs.zstd.is_none() {
+                    bufs.zstd = new_zstd_compressor(zstd_level).ok();
+                }
+                if let Some(z) = &mut bufs.zstd {
+                    if bufs.scratch.len() < max_compressed {
+                        bufs.scratch.resize(max_compressed, 0);
+                    }
+                    if let Ok(n) = z.compress_to_buffer(src, &mut bufs.scratch[..max_compressed]) {
+                        let sequence = self.sequence;
+                        self.sequence = sequence.wrapping_add(1);
+                        out.reserve(HEADER_LEN + 4 + n);
+                        Header {
+                            encoded_len: (n + 4) as u32,
+                            sequence,
+                            kind: frame.kind,
+                            schema: frame.schema,
+                            codec: Compression::Zstd,
+                            control: Control::Data,
+                            protocol: frame.protocol,
+                            id: frame.id,
+                        }
+                        .put(out);
+                        out.extend_from_slice(&(wire_len as u32).to_be_bytes());
+                        out.extend_from_slice(&bufs.scratch[..n]);
+                        return Ok(true);
+                    }
+                }
+            }
+            Compression::Lz4 => {
+                let bound = lz4_flex::block::get_maximum_output_size(wire_len);
+                if bufs.scratch.len() < bound {
+                    bufs.scratch.resize(bound, 0);
+                }
+                if let Ok(n) = lz4_flex::block::compress_into(src, &mut bufs.scratch[..bound])
+                    && n <= max_compressed
+                {
+                    let sequence = self.sequence;
+                    self.sequence = sequence.wrapping_add(1);
+                    out.reserve(HEADER_LEN + 4 + n);
+                    Header {
+                        encoded_len: (n + 4) as u32,
+                        sequence,
+                        kind: frame.kind,
+                        schema: frame.schema,
+                        codec: Compression::Lz4,
+                        control: Control::Data,
+                        protocol: frame.protocol,
+                        id: frame.id,
+                    }
+                    .put(out);
+                    out.extend_from_slice(&(wire_len as u32).to_be_bytes());
+                    out.extend_from_slice(&bufs.scratch[..n]);
+                    return Ok(true);
+                }
+            }
+            Compression::None => {}
+        }
+
+        out.reserve(HEADER_LEN + wire_len);
         Header {
-            encoded_len: encoded_len as u32,
+            encoded_len: wire_len as u32,
             sequence: self.next_sequence(),
             kind: frame.kind,
             schema: frame.schema,
-            codec,
+            codec: Compression::None,
             control: Control::Data,
             protocol: frame.protocol,
             id: frame.id,
         }
         .put(out);
-        match compressed {
-            Some((_, n)) => {
-                out.extend_from_slice(&(frame.wire_len() as u32).to_be_bytes());
-                out.extend_from_slice(&self.scratch[..n]);
-            }
-            None => {
-                out.extend_from_slice(prefix);
-                out.extend_from_slice(payload);
-            }
+        if !prefix.is_empty() {
+            out.extend_from_slice(prefix);
         }
-        Ok(packed || compressed.is_some())
+        out.extend_from_slice(payload);
+        Ok(false)
+    }
+
+    #[inline]
+    pub(crate) fn control_bytes(&mut self, control: Control, id: u64) -> [u8; HEADER_LEN] {
+        let sequence = self.next_sequence();
+        Header { encoded_len: 0, sequence, kind: 0, schema: 0, codec: Compression::None, control, protocol: 0, id }
+            .to_bytes()
     }
 
     pub fn control(&mut self, control: Control, id: u64, out: &mut Vec<u8>) {
-        let sequence = self.next_sequence();
-        Header { encoded_len: 0, sequence, kind: 0, schema: 0, codec: Compression::None, control, protocol: 0, id }
-            .put(out);
+        let hdr = self.control_bytes(control, id);
+        out.extend_from_slice(&hdr);
     }
 }
 
@@ -323,20 +446,32 @@ pub struct Decoder {
     max_frame: usize,
     sequence: u32,
     zstd: Option<zstd::bulk::Decompressor<'static>>,
+    slab: BytesMut,
 }
 
 impl Decoder {
     pub fn new(accept: Codecs, max_frame: usize) -> Self {
-        Self { accept, max_frame, sequence: 0, zstd: None }
+        Self { accept, max_frame, sequence: 0, zstd: None, slab: BytesMut::new() }
     }
 
     /// Takes one whole frame off the front of `buf`, or `None` if more bytes are needed.
     /// Everything is validated against local limits before any allocation or decompression.
     pub fn decode(&mut self, buf: &mut BytesMut) -> Result<Option<(Header, Bytes)>, FrameError> {
-        if buf.len() < HEADER_LEN {
+        self.decode_with_sparse(buf, false)
+    }
+
+    /// Like [`decode`](Self::decode), but when `sparse` is true copies uncompressed payloads out of `buf` via
+    /// `buf.advance` instead of `buf.split_to().freeze()`, keeping `buf` uniquely owned for in-place reuse and
+    /// preventing retained small payloads from pinning a large read buffer.
+    pub(crate) fn decode_with_sparse(
+        &mut self,
+        buf: &mut BytesMut,
+        sparse: bool,
+    ) -> Result<Option<(Header, Bytes)>, FrameError> {
+        let Some(head) = buf.first_chunk::<HEADER_LEN>() else {
             return Ok(None);
-        }
-        let header = Header::parse(&buf[..HEADER_LEN])?;
+        };
+        let header = Header::parse(head)?;
         let len = header.encoded_len as usize;
         let compressed = header.codec != Compression::None;
         if header.sequence != self.sequence {
@@ -355,35 +490,161 @@ impl Decoder {
             buf.reserve(HEADER_LEN + len - buf.len());
             return Ok(None);
         }
-        buf.advance(HEADER_LEN);
-        let body = buf.split_to(len).freeze();
-        self.sequence = self.sequence.wrapping_add(1);
-        let payload = if compressed { self.decompress(header.codec, &body)? } else { body };
-        Ok(Some((header, payload)))
+        if compressed {
+            let res = self.decompress(header.codec, &buf[HEADER_LEN..HEADER_LEN + len]);
+            buf.advance(HEADER_LEN + len);
+            self.sequence = self.sequence.wrapping_add(1);
+            Ok(Some((header, res?)))
+        } else if len == 0 {
+            buf.advance(HEADER_LEN);
+            self.sequence = self.sequence.wrapping_add(1);
+            Ok(Some((header, Bytes::new())))
+        } else if sparse {
+            let src = &buf[HEADER_LEN..HEADER_LEN + len];
+            let payload = if len <= 512 && self.slab.is_empty() && self.slab.capacity() <= 4096 {
+                if self.slab.capacity() < len {
+                    self.slab.reserve(4096);
+                }
+                self.slab.extend_from_slice(src);
+                self.slab.split_to(len).freeze()
+            } else {
+                Bytes::copy_from_slice(src)
+            };
+            buf.advance(HEADER_LEN + len);
+            self.sequence = self.sequence.wrapping_add(1);
+            Ok(Some((header, payload)))
+        } else {
+            buf.advance(HEADER_LEN);
+            let payload = buf.split_to(len).freeze();
+            self.sequence = self.sequence.wrapping_add(1);
+            Ok(Some((header, payload)))
+        }
     }
 
-    fn decompress(&mut self, codec: Compression, mut body: &[u8]) -> Result<Bytes, FrameError> {
-        if body.len() < 4 {
+    fn decompress(&mut self, codec: Compression, body: &[u8]) -> Result<Bytes, FrameError> {
+        let Some((len_bytes, block)) = body.split_first_chunk::<4>() else {
             return Err(FrameError::Corrupt);
-        }
-        let decoded_len = body.get_u32() as usize;
+        };
+        let decoded_len = u32::from_be_bytes(*len_bytes) as usize;
         if decoded_len > self.max_frame {
             return Err(FrameError::Oversized);
         }
-        let mut out = vec![0; decoded_len];
-        let n = match codec {
+        if decoded_len == 0 {
+            let n = match codec {
+                Compression::Zstd => {
+                    let zstd = match &mut self.zstd {
+                        Some(zstd) => zstd,
+                        slot => slot.insert(zstd::bulk::Decompressor::new().map_err(|_| FrameError::Corrupt)?),
+                    };
+                    zstd.decompress_to_buffer(block, &mut [][..]).ok()
+                }
+                _ => lz4_flex::block::decompress_into(block, &mut []).ok(),
+            };
+            return if n == Some(0) { Ok(Bytes::new()) } else { Err(FrameError::Corrupt) };
+        }
+        if decoded_len <= DECOMP_SLAB / 2 {
+            if self.slab.len() < decoded_len {
+                self.slab.clear();
+                self.slab.reserve(DECOMP_SLAB);
+                self.slab.resize(DECOMP_SLAB, 0);
+            }
+            let n = match codec {
+                Compression::Zstd => {
+                    let zstd = match &mut self.zstd {
+                        Some(zstd) => zstd,
+                        slot => slot.insert(zstd::bulk::Decompressor::new().map_err(|_| FrameError::Corrupt)?),
+                    };
+                    zstd.decompress_to_buffer(block, &mut self.slab[..decoded_len]).ok()
+                }
+                _ => lz4_flex::block::decompress_into(block, &mut self.slab[..decoded_len]).ok(),
+            };
+            if n != Some(decoded_len) {
+                return Err(FrameError::Corrupt);
+            }
+            return Ok(self.slab.split_to(decoded_len).freeze());
+        }
+        match codec {
             Compression::Zstd => {
                 let zstd = match &mut self.zstd {
                     Some(zstd) => zstd,
                     slot => slot.insert(zstd::bulk::Decompressor::new().map_err(|_| FrameError::Corrupt)?),
                 };
-                zstd.decompress_to_buffer(body, &mut out[..]).ok()
+                let mut out = Vec::with_capacity(decoded_len);
+                let n = zstd.decompress_to_buffer(block, &mut out).ok();
+                if n != Some(decoded_len) {
+                    return Err(FrameError::Corrupt);
+                }
+                Ok(out.into())
             }
-            _ => lz4_flex::block::decompress_into(body, &mut out).ok(),
-        };
-        if n != Some(decoded_len) {
-            return Err(FrameError::Corrupt);
+            _ => {
+                let mut out = vec![0; decoded_len];
+                let n = lz4_flex::block::decompress_into(block, &mut out).ok();
+                if n != Some(decoded_len) {
+                    return Err(FrameError::Corrupt);
+                }
+                Ok(out.into())
+            }
         }
-        Ok(out.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_decode_handles_mixed_compressed_and_uncompressed_without_pinning_large_buf() {
+        let mut enc = Encoder::new(Compression::Lz4, 1, 64, 8, 1 << 16).expect("encoder");
+        let mut wire = Vec::new();
+
+        let small_a = Bytes::from(vec![0xaa; 128]);
+        let comp = Bytes::from(b"repetitive-compressible-block-".repeat(40));
+        let large_plain: Bytes = {
+            let mut state = 0x1234_5678_9abc_def0_u64;
+            let mut v = vec![0u8; 3000];
+            for b in &mut v {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = state as u8;
+            }
+            v.into()
+        };
+        let small_b = Bytes::from(vec![0xbb; 256]);
+
+        let expected = [small_a, comp, large_plain, small_b];
+        for (id, payload) in expected.iter().enumerate() {
+            let frame = Frame { id: id as u64, payload: payload.clone(), ..Frame::default() };
+            enc.encode(&frame, &mut wire).expect("encode");
+        }
+
+        let mut buf = BytesMut::with_capacity(64 << 10);
+        buf.extend_from_slice(&wire);
+        let mut dec = Decoder::new(Codecs::ALL, 1 << 16);
+        for (id, want) in expected.iter().enumerate() {
+            let (hdr, got) = dec.decode_with_sparse(&mut buf, true).expect("decode").expect("frame");
+            assert_eq!(hdr.id, id as u64);
+            assert_eq!(&got[..], &want[..]);
+            if hdr.codec == Compression::None {
+                assert!(BytesMut::from(got).capacity() < 6000, "sparse frame pinned large buffer");
+            }
+        }
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn entropy_precheck_distinguishes_structured_and_random_payloads() {
+        let structured = b"{\"kind\":\"event\",\"node\":\"alpha-1\",\"seq\":12345}".repeat(8);
+        assert!(!likely_incompressible(&structured));
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = vec![0u8; 256];
+        for b in &mut random {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = state as u8;
+        }
+        assert!(likely_incompressible(&random));
     }
 }

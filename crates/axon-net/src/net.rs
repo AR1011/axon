@@ -76,9 +76,12 @@ async fn initiate<S: Io>(
     plain: fn(S) -> Halves,
 ) -> Result<Session, Error> {
     let Some(tls) = tls else { return establish_with(stream, link, None, cfg, plain).await };
-    let stream = TlsConnector::from(tls.config.clone()).connect(tls.name.clone(), stream).await?;
-    link.certificates = stream.get_ref().1.peer_certificates().unwrap_or_default().to_vec();
-    establish_with(stream, link, None, cfg, shared_halves).await
+    Box::pin(async move {
+        let stream = TlsConnector::from(tls.config.clone()).connect(tls.name.clone(), stream).await?;
+        link.certificates = stream.get_ref().1.peer_certificates().unwrap_or_default().to_vec();
+        establish_with(stream, link, None, cfg, shared_halves).await
+    })
+    .await
 }
 
 #[derive(Clone, Debug)]
@@ -322,7 +325,7 @@ async fn accept_loop(
                         let link = Link { fd: fd(&stream), ..link };
                         respond(link, stream, tls, connection, &cfg, tcp_halves).await
                     }
-                    Accepted::Io(stream) => respond(link, stream, tls, connection, &cfg, shared_halves).await,
+                    Accepted::Io(stream) => Box::pin(respond(link, stream, tls, connection, &cfg, shared_halves)).await,
                 }
             };
             let established = within(deadline, Timeout::Handshake, established).await;
@@ -357,9 +360,12 @@ async fn respond<S: Io>(
     plain: fn(S) -> Halves,
 ) -> Result<Session, Error> {
     let Some(tls) = tls else { return establish_with(stream, link, Some(connection), cfg, plain).await };
-    let stream = tls.accept(stream).await?;
-    link.certificates = stream.get_ref().1.peer_certificates().unwrap_or_default().to_vec();
-    establish_with(stream, link, Some(connection), cfg, shared_halves).await
+    Box::pin(async move {
+        let stream = tls.accept(stream).await?;
+        link.certificates = stream.get_ref().1.peer_certificates().unwrap_or_default().to_vec();
+        establish_with(stream, link, Some(connection), cfg, shared_halves).await
+    })
+    .await
 }
 
 #[derive(Debug)]

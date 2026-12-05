@@ -53,13 +53,14 @@ pub(crate) struct Hello {
     pub lane: Option<Lane>,
 }
 
-fn encode(cfg: &Config, lane: Lane) -> Vec<u8> {
+fn encode_into(cfg: &Config, lane: Lane, out: &mut Vec<u8>) {
     let (node, ns) = (cfg.identity.node_id.as_bytes(), cfg.namespace.as_bytes());
-    let mut out = Vec::with_capacity(HEAD + MAX_BODY);
+    let body_len = FIXED + 5 + node.len() + ns.len();
+    out.reserve(HEAD + body_len);
     out.put_slice(MAGIC);
     out.put_u16(*cfg.versions.start());
     out.put_u16(*cfg.versions.end());
-    out.put_u16((FIXED + 5 + node.len() + ns.len()) as u16);
+    out.put_u16(body_len as u16);
     out.put_slice(&random::<32>());
     out.put_u128(cfg.identity.incarnation);
     out.put_u32(cfg.lanes.get(lane).limits.max_frame as u32);
@@ -69,6 +70,12 @@ fn encode(cfg: &Config, lane: Lane) -> Vec<u8> {
         out.put_slice(s);
     }
     out.put_u8(lane.byte());
+}
+
+#[cfg(test)]
+fn encode(cfg: &Config, lane: Lane) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(cfg, lane, &mut out);
     out
 }
 
@@ -133,9 +140,12 @@ async fn send<S: AsyncWrite + Unpin>(io: &mut S, bytes: &[u8]) -> Result<(), Err
     Ok(io.flush().await?)
 }
 
-fn challenge(initiator: bool, transcript: &[u8]) -> Vec<u8> {
+fn challenge_tag(key: &hmac::Key, initiator: bool, transcript: &[u8]) -> hmac::Tag {
     let label: &[u8] = if initiator { b"axon/1 initiator" } else { b"axon/1 responder" };
-    [label, transcript].concat()
+    let mut ctx = hmac::Context::with_key(key);
+    ctx.update(label);
+    ctx.update(transcript);
+    ctx.sign()
 }
 
 /// The peer's hello, the version the session runs and its lane. The caller bounds it.
@@ -148,21 +158,20 @@ where
     let secret = catch_unwind(AssertUnwindSafe(|| cfg.auth.secret())).map_err(|_| Error::Auth)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
     let ours = (*cfg.versions.start(), *cfg.versions.end());
-    let mut transcript = Vec::with_capacity(2 * (HEAD + MAX_BODY));
+    let mut transcript = Vec::with_capacity(256);
     let (peer, lane) = match link.role {
         Role::Initiator(lane) => {
-            let mine = encode(cfg, lane);
-            send(io, &mine).await?;
-            transcript.extend_from_slice(&mine);
+            encode_into(cfg, lane, &mut transcript);
+            send(io, &transcript).await?;
             (read_hello(io, ours, &mut transcript).await?, lane)
         }
         Role::Responder => {
             let peer = read_hello(io, ours, &mut transcript).await?;
             // A hello that names no lane is still answered, so an older peer learns both version ranges.
             let lane = peer.lane.unwrap_or(Lane::Control);
-            let mine = encode(cfg, lane);
-            transcript.extend_from_slice(&mine);
-            send(io, &mine).await?;
+            let start = transcript.len();
+            encode_into(cfg, lane, &mut transcript);
+            send(io, &transcript[start..]).await?;
             (peer, lane)
         }
     };
@@ -178,13 +187,18 @@ where
         certificates: &link.certificates,
     };
     let first = matches!(link.role, Role::Initiator(_));
-    let mine = hmac::sign(&key, &challenge(first, &transcript));
+    let mine = challenge_tag(&key, first, &transcript);
     if first {
         send(io, mine.as_ref()).await?;
     }
     let mut tag = [0; 32];
     io.read_exact(&mut tag).await.map_err(|_| Error::Auth)?;
-    let proven = hmac::verify(&key, &challenge(!first, &transcript), &tag).is_ok();
+    let expected = challenge_tag(&key, !first, &transcript);
+    let mut diff = 0u8;
+    for (&a, &b) in expected.as_ref().iter().zip(&tag) {
+        diff |= a ^ b;
+    }
+    let proven = std::hint::black_box(diff) == 0;
     let authorized = || catch_unwind(AssertUnwindSafe(|| cfg.auth.authorize(&ctx))).unwrap_or(false);
     if !(proven && peer.namespace == cfg.namespace && authorized()) {
         return Err(Error::Auth);

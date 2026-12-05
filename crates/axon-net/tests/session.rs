@@ -1055,3 +1055,29 @@ fn a_congestion_control_name_the_kernel_could_not_hold_is_refused_by_validate() 
         assert_eq!(cfg.validate(false).is_ok(), ok, "{name:?}");
     }
 }
+
+/// An encode error mid-batch must return outbound credit for every frame still sitting in the batch.
+#[tokio::test]
+async fn an_encode_error_mid_batch_releases_credit_for_remaining_queued_frames() {
+    let mut b = config("b");
+    b.accept = Codecs::NONE;
+    let (a, _b) = connected(&config("a"), &b).await;
+    // Queue enough frames back-to-back that the unaccepted packed frame and subsequent valid frames land in one batch.
+    let bad =
+        Frame { payload: axon_net::frame::pack(&vec![7; 1024], 1).unwrap(), packed: Compression::Zstd, ..frame(1, "") };
+    let _ = a.sender.try_submit(frame(0, vec![1; 4096]));
+    let _ = a.sender.try_submit(bad);
+    for id in 2..16 {
+        let _ = a.sender.try_submit(frame(id, vec![2; 4096]));
+    }
+    assert!(matches!(a.sender.closed().await, Error::Frame(FrameError::Codec)));
+    for _ in 0..200 {
+        let s = a.sender.stats();
+        if s.outbound_reserved_bytes == 0 && s.outbound_queued_frames == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let s = a.sender.stats();
+    assert_eq!((s.outbound_queued_frames, s.outbound_reserved_bytes), (0, 0));
+}
