@@ -8,7 +8,7 @@
 //! duplicate or a gap, only an explicit reset when nobody holds the history it needs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::Bound::{Excluded, Included, Unbounded};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -342,12 +342,20 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
+    #[inline]
     fn timings(&self, key: &StreamKey) -> RelayTimings {
+        if self.timings_by_namespace.is_empty() {
+            return self.timings;
+        }
         self.timings_by_namespace.get(key.namespace()).copied().unwrap_or(self.timings)
     }
 
     /// The lane of `key`'s pushes.
+    #[inline]
     pub fn lane(&self, key: &StreamKey) -> Lane {
+        if self.lanes.is_empty() {
+            return Lane::Live;
+        }
         self.lanes.get(key.namespace()).copied().unwrap_or(Lane::Live)
     }
 }
@@ -471,6 +479,13 @@ struct Link {
     epoch: u32,
 }
 
+impl Link {
+    #[inline]
+    fn matches(&self, peer: &PeerId, epoch: u32) -> bool {
+        self.epoch == epoch && self.peer == *peer
+    }
+}
+
 struct Refusal {
     until: Instant,
     status: Status,
@@ -485,7 +500,7 @@ struct Feed {
     current: Option<Link>,
     /// A better parent catching up while `current` still feeds the stream.
     joining: Option<Link>,
-    refused: BTreeMap<PeerId, Refusal>,
+    refused: Vec<(PeerId, Refusal)>,
     idle_since: Option<Instant>,
     orphaned_since: Option<Instant>,
     orphan_told: bool,
@@ -508,31 +523,201 @@ struct Feed {
     gave_up: bool,
     /// The newest generation this node took up. A parent that shows an older one is behind the origin.
     generation: u64,
-    /// The path each live link's parent last gave, by the link's epoch.
-    paths: BTreeMap<u32, Vec<Arc<str>>>,
+    /// The path each live link's parent last gave, by the link's epoch (at most two live links).
+    paths: Vec<(u32, Arc<[Arc<str>]>)>,
     /// The last path a parent gave from the stream's source, origin first. A path from a node on it past the source,
     /// as a relay that lost its own parent gives, does not replace it.
-    source: Vec<Arc<str>>,
+    source: Arc<[Arc<str>]>,
     /// The upstream path the children were last told.
-    told: Vec<Arc<str>>,
+    told: Arc<[Arc<str>]>,
     /// Something on this node waits for the state: each new branch asks for it until one arrives.
     wants_snapshot: bool,
 }
 
 impl Feed {
     /// The path the current parent last gave, origin first.
+    #[inline]
     fn upstream(&self) -> &[Arc<str>] {
-        self.current.as_ref().and_then(|l| self.paths.get(&l.epoch)).map_or(&[], |path| path)
+        let Some(current) = &self.current else { return &[] };
+        self.paths.iter().find(|(e, _)| *e == current.epoch).map_or(&[], |(_, path)| path)
     }
 
+    #[inline]
+    fn upstream_arc(&self) -> Option<&Arc<[Arc<str>]>> {
+        let current = self.current.as_ref()?;
+        self.paths.iter().find(|(e, _)| *e == current.epoch).map(|(_, path)| path)
+    }
+
+    #[inline]
     fn links(&self) -> impl Iterator<Item = &Link> {
         self.current.iter().chain(&self.joining)
+    }
+
+    #[inline]
+    fn refused_get(&self, peer: &PeerId) -> Option<&Refusal> {
+        self.refused.iter().find(|(p, _)| p == peer).map(|(_, r)| r)
+    }
+
+    fn refused_insert(&mut self, peer: PeerId, refusal: Refusal) -> Option<Refusal> {
+        if let Some((_, existing)) = self.refused.iter_mut().find(|(p, _)| *p == peer) {
+            return Some(std::mem::replace(existing, refusal));
+        }
+        self.refused.push((peer, refusal));
+        None
+    }
+
+    fn refused_remove(&mut self, peer: &PeerId) {
+        if let Some(pos) = self.refused.iter().position(|(p, _)| p == peer) {
+            self.refused.swap_remove(pos);
+        }
+    }
+
+    fn set_path(&mut self, epoch: u32, path: Arc<[Arc<str>]>) {
+        if let Some((_, existing)) = self.paths.iter_mut().find(|(e, _)| *e == epoch) {
+            *existing = path;
+        } else {
+            self.paths.push((epoch, path));
+        }
+    }
+
+    fn take_path(&mut self, epoch: u32) -> Option<Arc<[Arc<str>]>> {
+        let pos = self.paths.iter().position(|(e, _)| *e == epoch)?;
+        Some(self.paths.swap_remove(pos).1)
     }
 }
 
 /// The path a child of this node is told: the one this node pulls over, then this node.
 fn path_through(feed: Option<&Feed>, me: &Arc<str>) -> Vec<Arc<str>> {
-    feed.map_or(&[][..], Feed::upstream).iter().chain([me]).cloned().collect()
+    let up = feed.map_or(&[][..], Feed::upstream);
+    let mut out = Vec::with_capacity(up.len() + 1);
+    out.extend(up.iter().cloned());
+    out.push(me.clone());
+    out
+}
+
+/// O(1) deduplicating set of dirty keys, sorted once when drained in `reconcile`.
+#[derive(Default)]
+struct DirtySet {
+    set: HashSet<StreamKey, IdHash>,
+    list: Vec<StreamKey>,
+}
+
+impl DirtySet {
+    #[inline]
+    fn insert(&mut self, key: StreamKey) -> bool {
+        if self.set.insert(key.clone()) {
+            self.list.push(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = StreamKey>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    fn take_sorted(&mut self) -> Vec<StreamKey> {
+        if self.list.is_empty() {
+            return Vec::new();
+        }
+        self.set.clear();
+        let mut out = std::mem::take(&mut self.list);
+        if out.len() > 1 {
+            out.sort_unstable();
+        }
+        out
+    }
+}
+
+/// Coalesced level-triggered wake notifications, emitted in deterministic first-seen order.
+#[derive(Default)]
+struct Wakes {
+    reconcile: bool,
+    local_base: u64,
+    local_bits: Vec<u64>,
+    local_overflow: HashSet<u64, IdHash>,
+    local_order: Vec<u64>,
+    peers: Vec<(Arc<str>, Lane)>,
+    demand: BTreeSet<String>,
+}
+
+impl Wakes {
+    const LOCAL_BITS_MAX: u64 = 65_536;
+
+    #[inline]
+    fn reconcile(&mut self) {
+        self.reconcile = true;
+    }
+
+    #[inline]
+    fn local(&mut self, id: u64) {
+        if self.local_order.is_empty() && (id < self.local_base || id - self.local_base >= Self::LOCAL_BITS_MAX) {
+            self.local_base =
+                if id < Self::LOCAL_BITS_MAX { 0 } else { (id & !63).saturating_sub(Self::LOCAL_BITS_MAX / 2) };
+            self.local_bits.clear();
+        }
+        if id >= self.local_base {
+            let off = id - self.local_base;
+            if off < Self::LOCAL_BITS_MAX {
+                let word = (off >> 6) as usize;
+                let mask = 1u64 << (off & 63);
+                if word >= self.local_bits.len() {
+                    self.local_bits.resize(word + 1, 0);
+                }
+                if (self.local_bits[word] & mask) == 0 {
+                    self.local_bits[word] |= mask;
+                    self.local_order.push(id);
+                }
+                return;
+            }
+        }
+        if self.local_overflow.insert(id) {
+            self.local_order.push(id);
+        }
+    }
+
+    #[inline]
+    fn peer(&mut self, node: &Arc<str>, lane: Lane) {
+        if !self.peers.iter().any(|(n, l)| *l == lane && (Arc::ptr_eq(n, node) || n == node)) {
+            self.peers.push((node.clone(), lane));
+        }
+    }
+
+    fn demand(&mut self, namespace: &str) {
+        if !self.demand.contains(namespace) {
+            self.demand.insert(namespace.to_owned());
+        }
+    }
+
+    fn take(&mut self) -> Vec<Wake> {
+        let cap = usize::from(self.reconcile) + self.local_order.len() + self.peers.len() + self.demand.len();
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(cap);
+        for id in self.local_order.drain(..) {
+            out.push(Wake::Local(id));
+        }
+        if !self.local_bits.is_empty() {
+            self.local_bits.fill(0);
+        }
+        if !self.local_overflow.is_empty() {
+            self.local_overflow.clear();
+        }
+        for (node, lane) in self.peers.drain(..) {
+            out.push(Wake::Peer(node, lane));
+        }
+        if std::mem::take(&mut self.reconcile) {
+            out.push(Wake::Reconcile);
+        }
+        for ns in std::mem::take(&mut self.demand) {
+            out.push(Wake::Demand(ns));
+        }
+        out
+    }
 }
 
 struct Sent {
@@ -542,13 +727,56 @@ struct Sent {
     whole: Option<(Option<StreamKey>, Option<StreamKey>)>,
 }
 
+/// O(1)-insert pending key set sorted lazily on demand for deterministic interest batching.
+#[derive(Default)]
+struct PendingKeys {
+    set: HashSet<StreamKey, IdHash>,
+    sorted: VecDeque<StreamKey>,
+    unsorted: Vec<StreamKey>,
+}
+
+impl PendingKeys {
+    #[inline]
+    fn insert(&mut self, key: StreamKey) {
+        if self.set.insert(key.clone()) {
+            self.unsorted.push(key);
+        }
+    }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = StreamKey>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    fn prepare(&mut self) {
+        if !self.unsorted.is_empty() {
+            if !self.sorted.is_empty() {
+                self.unsorted.extend(self.sorted.drain(..));
+            }
+            self.unsorted.retain(|k| self.set.contains(k));
+            self.unsorted.sort_unstable();
+            self.unsorted.dedup();
+            self.sorted = std::mem::take(&mut self.unsorted).into();
+        }
+        while self.sorted.front().is_some_and(|k| !self.set.contains(k)) {
+            self.sorted.pop_front();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Parent {
     /// The branches this parent is known to hold, by epoch.
-    acked: BTreeMap<StreamKey, u32>,
+    acked: HashMap<StreamKey, u32, IdHash>,
     base: u64,
     /// Keys whose link to this parent may differ from `acked`.
-    pending: BTreeSet<StreamKey>,
+    pending: PendingKeys,
     /// While the whole set is going out again: the last key sent so far.
     sync: Option<Option<StreamKey>>,
     inflight: Option<Sent>,
@@ -560,7 +788,7 @@ struct Parent {
 struct Downstream {
     peer: PeerId,
     revision: u64,
-    branches: BTreeMap<StreamKey, (u32, u64)>,
+    branches: HashMap<StreamKey, (u32, u64), IdHash>,
     /// When its last interest arrived.
     heard: Instant,
     /// By lane, a channel for each lane it has had a branch on, kept while the child is.
@@ -577,18 +805,163 @@ impl Downstream {
     }
 
     /// Its pumps, one per lane.
-    fn wakes(&self) -> impl Iterator<Item = Wake> {
-        self.each().map(|(lane, _)| Wake::Peer(self.peer.node.clone(), lane))
+    fn wake_lanes(&self, wakes: &mut Wakes) {
+        for (lane, _) in self.each() {
+            wakes.peer(&self.peer.node, lane);
+        }
+    }
+}
+
+/// Bitset-backed ordered set of ready branch subscription ids, with `BTreeSet` overflow for sparse ids.
+#[derive(Default)]
+struct ReadySet {
+    base: u64,
+    words: Vec<u64>,
+    len: usize,
+    overflow: BTreeSet<u64>,
+}
+
+impl ReadySet {
+    const MAX_BITS: u64 = 65_536;
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    fn contains(&self, id: &u64) -> bool {
+        let id = *id;
+        if id >= self.base {
+            let off = id - self.base;
+            let word = (off >> 6) as usize;
+            if word < self.words.len() {
+                return (self.words[word] & (1u64 << (off & 63))) != 0;
+            }
+        }
+        self.overflow.contains(&id)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u64) {
+        if self.len == 0 && (id < self.base || id - self.base >= Self::MAX_BITS) {
+            self.words.clear();
+            self.base = if id < Self::MAX_BITS { 0 } else { (id & !63).saturating_sub(Self::MAX_BITS / 2) };
+        }
+        if id >= self.base {
+            let off = id - self.base;
+            if off < Self::MAX_BITS {
+                let word = (off >> 6) as usize;
+                let mask = 1u64 << (off & 63);
+                if word >= self.words.len() {
+                    self.words.resize(word + 1, 0);
+                }
+                if (self.words[word] & mask) == 0 {
+                    self.words[word] |= mask;
+                    self.len += 1;
+                }
+                return;
+            }
+        }
+        if self.overflow.insert(id) {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: u64) {
+        if id >= self.base {
+            let off = id - self.base;
+            let word = (off >> 6) as usize;
+            if word < self.words.len() {
+                let mask = 1u64 << (off & 63);
+                if (self.words[word] & mask) != 0 {
+                    self.words[word] &= !mask;
+                    self.len -= 1;
+                }
+                return;
+            }
+        }
+        if self.overflow.remove(&id) {
+            self.len -= 1;
+        }
+    }
+
+    /// Appends up to `limit` ready ids in ascending wrap-around order starting at `resume`.
+    fn collect_from(&self, resume: u64, limit: usize, out: &mut Vec<u64>) {
+        if limit == 0 || self.len == 0 {
+            return;
+        }
+        if self.overflow.is_empty() {
+            self.collect_words_range(resume, u64::MAX, limit, out);
+            if out.len() < limit && resume > self.base {
+                self.collect_words_range(0, resume - 1, limit, out);
+            }
+            return;
+        }
+        let mut all = Vec::with_capacity(self.len);
+        self.collect_words_range(0, u64::MAX, self.len, &mut all);
+        let bit_len = all.len();
+        all.extend(self.overflow.iter().copied());
+        if bit_len > 0 && !self.overflow.is_empty() {
+            all.sort_unstable();
+        }
+        let split = all.partition_point(|&id| id < resume);
+        out.extend(all[split..].iter().chain(&all[..split]).take(limit).copied());
+    }
+
+    #[inline]
+    fn collect_words_range(&self, lo: u64, hi: u64, limit: usize, out: &mut Vec<u64>) {
+        if self.words.is_empty() || lo > hi || out.len() >= limit {
+            return;
+        }
+        let max_id = self.base.saturating_add((self.words.len() as u64) * 64).saturating_sub(1);
+        if hi < self.base || lo > max_id {
+            return;
+        }
+        let start = lo.max(self.base) - self.base;
+        let end = hi.min(max_id) - self.base;
+        let first_word = (start >> 6) as usize;
+        let last_word = (end >> 6) as usize;
+        for w in first_word..=last_word {
+            let mut bits = self.words[w];
+            if bits == 0 {
+                continue;
+            }
+            if w == first_word {
+                bits &= !0u64 << (start & 63);
+            }
+            if w == last_word {
+                let end_bit = (end & 63) as u32;
+                if end_bit < 63 {
+                    bits &= (1u64 << (end_bit + 1)) - 1;
+                }
+            }
+            let word_base = self.base + (w as u64) * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as u64;
+                out.push(word_base + tz);
+                if out.len() == limit {
+                    return;
+                }
+                bits &= bits - 1;
+            }
+        }
     }
 }
 
 /// The pushes to one child on one lane.
 #[derive(Default)]
 struct Channel {
-    /// Of the child's branches, those of this lane's namespaces, by subscription id.
-    branches: BTreeSet<u64>,
+    /// Of the child's branches, those of this lane's namespaces: subscription id -> epoch.
+    branches: HashMap<u64, u32, IdHash>,
     /// Of `branches`, those that may have something to push.
-    ready: BTreeSet<u64>,
+    ready: ReadySet,
     /// Where the next push starts, so a push that fills up does not starve the branches after it.
     resume: u64,
     /// Streams whose path changed since this child was told.
@@ -734,6 +1107,164 @@ impl RecoverySource for History {
     }
 }
 
+/// Downstream peers stored in sorted node-id order, using pointer identity on small sets for fast hot-path lookups.
+#[derive(Default)]
+struct Downstreams(Vec<(Arc<str>, Downstream)>);
+
+impl Downstreams {
+    #[inline]
+    fn get(&self, node: &str) -> Option<&Downstream> {
+        if self.0.len() <= 8 {
+            return self.0.iter().find(|(k, _)| &**k == node).map(|(_, v)| v);
+        }
+        let idx = self.0.binary_search_by(|(k, _)| k.as_ref().cmp(node)).ok()?;
+        Some(&self.0[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, node: &str) -> Option<&mut Downstream> {
+        if self.0.len() <= 8 {
+            return self.0.iter_mut().find(|(k, _)| &**k == node).map(|(_, v)| v);
+        }
+        let idx = self.0.binary_search_by(|(k, _)| k.as_ref().cmp(node)).ok()?;
+        Some(&mut self.0[idx].1)
+    }
+
+    #[inline]
+    fn get_mut_arc(&mut self, node: &Arc<str>) -> Option<&mut Downstream> {
+        if self.0.len() <= 8 {
+            return self.0.iter_mut().find(|(k, _)| Arc::ptr_eq(k, node) || **k == **node).map(|(_, v)| v);
+        }
+        let idx = self.0.binary_search_by(|(k, _)| k.as_ref().cmp(node.as_ref())).ok()?;
+        Some(&mut self.0[idx].1)
+    }
+
+    fn get_or_insert_with(&mut self, node: Arc<str>, init: impl FnOnce() -> Downstream) -> &mut Downstream {
+        match self.0.binary_search_by(|(k, _)| k.as_ref().cmp(node.as_ref())) {
+            Ok(idx) => &mut self.0[idx].1,
+            Err(idx) => {
+                self.0.insert(idx, (node, init()));
+                &mut self.0[idx].1
+            }
+        }
+    }
+
+    fn remove(&mut self, node: &str) -> Option<Downstream> {
+        let idx = self.0.binary_search_by(|(k, _)| k.as_ref().cmp(node)).ok()?;
+        Some(self.0.remove(idx).1)
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &Downstream> {
+        self.0.iter().map(|(_, v)| v)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&str> for Downstreams {
+    type Output = Downstream;
+    fn index(&self, node: &str) -> &Self::Output {
+        self.get(node).expect("downstream peer present")
+    }
+}
+
+/// Inline storage for up to two downstream branches per stream (avoids heap allocations in common relay trees).
+struct FedBranches {
+    lane: Lane,
+    first: (Arc<str>, u64),
+    second: Option<(Arc<str>, u64)>,
+    rest: Vec<(Arc<str>, u64)>,
+}
+
+impl FedBranches {
+    #[inline]
+    fn new(lane: Lane, item: (Arc<str>, u64)) -> Self {
+        Self { lane, first: item, second: None, rest: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (Arc<str>, u64)) {
+        if self.second.is_none() && self.rest.is_empty() {
+            self.second = Some(item);
+        } else {
+            self.rest.push(item);
+        }
+    }
+
+    /// Removes entries matching `id`; returns `true` when no branches remain.
+    fn remove_id(&mut self, id: u64) -> bool {
+        if !self.rest.is_empty() {
+            self.rest.retain(|(_, i)| *i != id);
+        }
+        if self.second.as_ref().is_some_and(|(_, i)| *i == id) {
+            self.second = if self.rest.is_empty() { None } else { Some(self.rest.remove(0)) };
+        }
+        if self.first.1 == id {
+            if let Some(next) = self.second.take() {
+                self.first = next;
+                if !self.rest.is_empty() {
+                    self.second = Some(self.rest.remove(0));
+                }
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        1 + usize::from(self.second.is_some()) + self.rest.len()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &(Arc<str>, u64)> {
+        std::iter::once(&self.first).chain(self.second.iter()).chain(self.rest.iter())
+    }
+}
+
+/// Inline storage for the common single local watcher per stream (avoids a `Vec` allocation per stream).
+struct Watchers {
+    first: u64,
+    rest: Vec<u64>,
+}
+
+impl Watchers {
+    #[inline]
+    fn new(id: u64) -> Self {
+        Self { first: id, rest: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, id: u64) {
+        self.rest.push(id);
+    }
+
+    /// Removes entries matching `id`; returns `true` when no watchers remain.
+    fn remove_id(&mut self, id: u64) -> bool {
+        if !self.rest.is_empty() {
+            self.rest.retain(|i| *i != id);
+        }
+        if self.first == id {
+            if self.rest.is_empty() {
+                return true;
+            }
+            self.first = self.rest.remove(0);
+        }
+        false
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.first).chain(self.rest.iter().copied())
+    }
+}
+
 pub struct RelayCore<A: Authorizer = AllowAll> {
     cfg: CoreConfig,
     me: Arc<str>,
@@ -757,28 +1288,31 @@ pub struct RelayCore<A: Authorizer = AllowAll> {
     lingers: BTreeSet<(Instant, StreamKey)>,
     /// The demand changes not taken yet, `true` for `Wanted`: one undoes its opposite.
     told: BTreeMap<StreamKey, bool>,
-    // Ordered maps keep a run reproducible from its inputs.
-    feeds: BTreeMap<StreamKey, Feed>,
+    // Hash-indexed for O(1) lookup by precomputed StreamKey hash; `feed_keys` keeps deterministic key order.
+    feeds: HashMap<StreamKey, Feed, IdHash>,
+    feed_keys: BTreeSet<StreamKey>,
     parents: BTreeMap<PeerId, Parent>,
-    downstream: BTreeMap<Arc<str>, Downstream>,
+    downstream: Downstreams,
     /// The next downstream's channel: from 1 for each boot of this node, never the same twice.
     next_channel: u64,
     /// Downstream channels that waited for the node-wide cap, woken when it frees.
     capped: BTreeSet<(Arc<str>, Lane)>,
     /// The channels this node follows of each parent's pushes, until the parent leaves the view.
     channels: BTreeMap<Arc<str>, Followed>,
-    /// The downstream nodes holding a branch of each stream, with the branch's subscription id.
-    fed: HashMap<StreamKey, Vec<(Arc<str>, u64)>, IdHash>,
-    watchers: HashMap<StreamKey, Vec<u64>, IdHash>,
+    /// The downstream nodes holding a branch of each stream, with the key's lane and each branch's subscription id.
+    fed: HashMap<StreamKey, FedBranches, IdHash>,
+    watchers: HashMap<StreamKey, Watchers, IdHash>,
     available_since: BTreeMap<PeerId, Instant>,
     candidates: Vec<PeerId>,
     by_namespace: BTreeMap<String, Vec<PeerId>>,
     /// Pulled streams to look at in the next `reconcile`, and when to look at one again.
-    dirty: BTreeSet<StreamKey>,
-    timers: BTreeSet<(Instant, StreamKey)>,
+    dirty: DirtySet,
+    timers: BTreeMap<Instant, Vec<StreamKey>>,
     next_epoch: u32,
     revision: u64,
-    wakes: Vec<Wake>,
+    wakes: Wakes,
+    scratch_pass: Vec<u64>,
+    scratch_store: Vec<(StreamKey, Option<Cursor>, SequencedBatch)>,
     stats: RelayStats,
     events: VecDeque<(Instant, &'static str, String, String)>,
     /// What a cluster's timeline keeps, until [`take_timeline`](Self::take_timeline): per kind, the first stream, its
@@ -835,9 +1369,10 @@ impl<A: Authorizer> RelayCore<A> {
             crossed: BTreeSet::new(),
             lingers: BTreeSet::new(),
             told: BTreeMap::new(),
-            feeds: BTreeMap::new(),
+            feeds: HashMap::default(),
+            feed_keys: BTreeSet::new(),
             parents: BTreeMap::new(),
-            downstream: BTreeMap::new(),
+            downstream: Downstreams::default(),
             next_channel: 1,
             capped: BTreeSet::new(),
             channels: BTreeMap::new(),
@@ -846,11 +1381,13 @@ impl<A: Authorizer> RelayCore<A> {
             available_since: BTreeMap::new(),
             candidates: Vec::new(),
             by_namespace: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            timers: BTreeSet::new(),
+            dirty: DirtySet::default(),
+            timers: BTreeMap::new(),
             next_epoch: 1,
             revision: 0,
-            wakes: Vec::new(),
+            wakes: Wakes::default(),
+            scratch_pass: Vec::new(),
+            scratch_store: Vec::new(),
             stats: RelayStats::default(),
             events: VecDeque::new(),
             timeline: BTreeMap::new(),
@@ -861,43 +1398,55 @@ impl<A: Authorizer> RelayCore<A> {
         let crossed = self.hub.take_crossed();
         if !crossed.is_empty() {
             self.crossed.extend(crossed);
-            self.wakes.push(Wake::Reconcile);
+            self.wakes.reconcile();
         }
-        std::mem::take(&mut self.wakes)
+        self.wakes.take()
     }
 
     fn wake_key(&mut self, key: &StreamKey) {
-        self.wakes.extend(self.watchers.get(key).into_iter().flatten().map(|id| Wake::Local(*id)));
+        if !self.watchers.is_empty()
+            && let Some(ids) = self.watchers.get(key)
+        {
+            for id in ids.iter() {
+                self.wakes.local(id);
+            }
+        }
+        if self.fed.is_empty() {
+            return;
+        }
         let Some(fed) = self.fed.get(key) else { return };
-        let lane = self.cfg.lane(key);
-        for (node, id) in fed {
-            if let Some(channel) = self.downstream.get_mut(node).and_then(|d| d.lane(lane)) {
+        let lane = fed.lane;
+        for (node, id) in fed.iter() {
+            if let Some(channel) = self.downstream.get_mut_arc(node).and_then(|d| d.lane(lane)) {
                 channel.ready.insert(*id);
             }
-            self.wakes.push(Wake::Peer(node.clone(), lane));
+            self.wakes.peer(node, lane);
         }
     }
 
     /// Has `reconcile` look at a pulled stream whose demand or links changed.
     fn touch(&mut self, key: &StreamKey) {
         if self.feeds.contains_key(key) && self.dirty.insert(key.clone()) {
-            self.wakes.push(Wake::Reconcile);
+            self.wakes.reconcile();
         }
     }
 
     /// Each node this one feeds the key asks again from its own position.
     fn rebranch_children(&mut self, key: &StreamKey) {
-        for (_, id) in self.fed.get(key).into_iter().flatten() {
-            self.hub.reset(*id, ResetReason::Gap);
+        if let Some(nodes) = self.fed.get(key) {
+            for (_, id) in nodes.iter() {
+                self.hub.reset(*id, ResetReason::Gap);
+            }
         }
     }
 
     fn unfeed(&mut self, key: &StreamKey) {
         self.feeds.remove(key);
+        self.feed_keys.remove(key);
         for parent in self.parents.values_mut().filter(|p| p.acked.contains_key(key)) {
             parent.pending.insert(key.clone());
         }
-        self.wakes.push(Wake::Reconcile);
+        self.wakes.reconcile();
     }
 
     fn drop_branch(&mut self, node: &str, key: &StreamKey) {
@@ -907,14 +1456,13 @@ impl<A: Authorizer> RelayCore<A> {
 
     fn forget_branch(&mut self, node: &str, key: &StreamKey, id: u64) {
         if let Some(channel) = self.downstream.get_mut(node).and_then(|d| d.lane(self.cfg.lane(key))) {
-            channel.ready.remove(&id);
+            channel.ready.remove(id);
             channel.branches.remove(&id);
         }
-        if let Some(nodes) = self.fed.get_mut(key) {
-            nodes.retain(|(_, i)| *i != id);
-            if nodes.is_empty() {
-                self.fed.remove(key);
-            }
+        if let Some(nodes) = self.fed.get_mut(key)
+            && nodes.remove_id(id)
+        {
+            self.fed.remove(key);
         }
         self.hub.forget(id);
         self.want_from(key, None);
@@ -924,18 +1472,23 @@ impl<A: Authorizer> RelayCore<A> {
     /// Its pumps are woken: parked, they find no channel and end.
     fn drop_downstream(&mut self, node: &str) {
         let Some(entry) = self.downstream.remove(node) else { return };
-        for (key, (_, id)) in &entry.branches {
+        #[expect(clippy::disallowed_methods, reason = "sorted by key immediately below so drops stay deterministic")]
+        let mut dropped: Vec<(StreamKey, u64)> = entry.branches.iter().map(|(k, (_, id))| (k.clone(), *id)).collect();
+        dropped.sort_by(|a, b| a.0.cmp(&b.0));
+        for (key, id) in &dropped {
             self.forget_branch(node, key, *id);
         }
         if entry.each().any(|(_, c)| !c.unacked.is_empty()) {
             self.wake_capped();
         }
-        self.wakes.extend(entry.wakes());
+        entry.wake_lanes(&mut self.wakes);
     }
 
     /// The channels that waited for the node-wide cap try again.
     fn wake_capped(&mut self) {
-        self.wakes.extend(std::mem::take(&mut self.capped).into_iter().map(|(node, lane)| Wake::Peer(node, lane)));
+        for (node, lane) in std::mem::take(&mut self.capped) {
+            self.wakes.peer(&node, lane);
+        }
     }
 
     fn note(&mut self, now: Instant, kind: &'static str, key: Option<&StreamKey>, detail: String) {
@@ -1226,7 +1779,7 @@ impl<A: Authorizer> RelayCore<A> {
             self.unwant(key);
             self.told.remove(key);
             self.crossed.insert(key.clone());
-            self.wakes.push(Wake::Reconcile);
+            self.wakes.reconcile();
         }
         if let Some(disk) = &mut self.disk {
             disk.close(key);
@@ -1259,6 +1812,9 @@ impl<A: Authorizer> RelayCore<A> {
             return;
         }
         let _ = self.hub.open_relay_stream(&self.local, key, DeliveryPolicy::ReplayRequired);
+        if !self.feeds.contains_key(key) {
+            self.feed_keys.insert(key.clone());
+        }
         let feed = self.feeds.entry(key.clone()).or_default();
         (feed.current, feed.wanted_from, feed.gave_up, feed.generation) = (None, StartPosition::Live, false, 0);
         feed.lacked = None;
@@ -1413,13 +1969,22 @@ impl<A: Authorizer> RelayCore<A> {
         if self.feeds.get(key).is_some_and(|f| f.lost_told) {
             self.hub.origin_lost(id);
         }
-        self.watchers.entry(key.clone()).or_default().push(id);
-        self.wakes.push(Wake::Reconcile);
+        match self.watchers.get_mut(key) {
+            Some(ids) => ids.push(id),
+            None => {
+                self.watchers.insert(key.clone(), Watchers::new(id));
+            }
+        }
+        self.wakes.reconcile();
         Ok(id)
     }
 
     /// `None` means nothing yet; check [`is_subscribed`](Self::is_subscribed) to tell that from the end.
+    #[inline]
     pub fn poll(&mut self, id: u64) -> Option<StreamEvent> {
+        if let Ok(event) = self.hub.poll_if_live(id) {
+            return event;
+        }
         if self.hub.reads_history(id) && !self.hub.pollable(id) {
             let _ = self.hub.drive_recovery(id, ReadBounds { max_records: usize::MAX, max_bytes: usize::MAX });
         }
@@ -1444,11 +2009,10 @@ impl<A: Authorizer> RelayCore<A> {
     }
 
     fn unwatch(&mut self, key: &StreamKey, id: u64) {
-        if let Some(ids) = self.watchers.get_mut(key) {
-            ids.retain(|i| *i != id);
-            if ids.is_empty() {
-                self.watchers.remove(key);
-            }
+        if let Some(ids) = self.watchers.get_mut(key)
+            && ids.remove_id(id)
+        {
+            self.watchers.remove(key);
         }
         self.want_from(key, None);
         self.touch(key);
@@ -1501,7 +2065,7 @@ impl<A: Authorizer> RelayCore<A> {
             self.parked.insert(key.clone());
             // Let go at the next reconcile should no want hold it.
             self.crossed.insert(key.clone());
-            self.wakes.push(Wake::Reconcile);
+            self.wakes.reconcile();
             return Ok(());
         }
         if !self.cfg.relay {
@@ -1509,6 +2073,7 @@ impl<A: Authorizer> RelayCore<A> {
         }
         self.hub.open_relay_stream(&self.local, key, DeliveryPolicy::ReplayRequired)?;
         self.feeds.insert(key.clone(), Feed::default());
+        self.feed_keys.insert(key.clone());
         self.touch(key);
         Ok(())
     }
@@ -1595,7 +2160,7 @@ impl<A: Authorizer> RelayCore<A> {
     pub fn reclaim(&mut self) {
         let claims = &self.claims;
         let asked = |key: &&StreamKey| claims.contains_key(key.namespace());
-        let pulled: Vec<StreamKey> = self.feeds.keys().filter(asked).cloned().collect();
+        let pulled: Vec<StreamKey> = self.feed_keys.iter().filter(asked).cloned().collect();
         let waiting: BTreeSet<StreamKey> =
             self.parked.iter().chain(self.wanted.keys()).filter(asked).cloned().collect();
         let unheld: Vec<StreamKey> =
@@ -1603,7 +2168,7 @@ impl<A: Authorizer> RelayCore<A> {
         for key in unheld {
             if self.claimed(&key) {
                 self.crossed.insert(key);
-                self.wakes.push(Wake::Reconcile);
+                self.wakes.reconcile();
             }
         }
         for key in pulled {
@@ -1623,7 +2188,7 @@ impl<A: Authorizer> RelayCore<A> {
     fn tell(&mut self, key: &StreamKey, wanted: bool) {
         let ns = key.namespace();
         if self.told.range(StreamKey::new(ns, "")..).next().is_none_or(|(k, _)| k.namespace() != ns) {
-            self.wakes.push(Wake::Demand(ns.into()));
+            self.wakes.demand(ns);
         }
         if self.told.remove(key).is_none() {
             self.told.insert(key.clone(), wanted);
@@ -1687,27 +2252,37 @@ impl<A: Authorizer> RelayCore<A> {
             return Err(StreamError::InvalidOptions);
         }
         self.hub.open_session(peer)?;
-        let entry = self.downstream.entry(peer.node.clone()).or_insert_with(|| Downstream {
+        let entry = self.downstream.get_or_insert_with(peer.node.clone(), || Downstream {
             peer: peer.clone(),
             heard: now,
             revision: 0,
-            branches: BTreeMap::new(),
+            branches: HashMap::default(),
             lanes: Default::default(),
         });
         entry.revision = revision;
         if let Some((from, to)) = &whole {
             let wanted: HashSet<&StreamKey, IdHash> = wants.iter().map(|w| &w.key).collect();
-            let bounds = (from.as_ref().map_or(Unbounded, Excluded), to.as_ref().map_or(Unbounded, Included));
-            drops.extend(
-                entry.branches.range::<StreamKey, _>(bounds).map(|(k, _)| k).filter(|k| !wanted.contains(k)).cloned(),
-            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sorted by key immediately below so drops stay deterministic"
+            )]
+            let mut extra: Vec<StreamKey> = entry
+                .branches
+                .keys()
+                .filter(|k| {
+                    from.as_ref().is_none_or(|f| *k > f) && to.as_ref().is_none_or(|t| *k <= t) && !wanted.contains(k)
+                })
+                .cloned()
+                .collect();
+            extra.sort();
+            drops.extend(extra);
         }
         for key in &drops {
             self.drop_branch(&peer.node, key);
         }
         let mut statuses = Vec::with_capacity(wants.len());
         for want in &wants {
-            let existing = self.downstream[&peer.node].branches.get(&want.key).copied();
+            let existing = self.downstream.get(&peer.node).expect("inserted above").branches.get(&want.key).copied();
             if let Some((epoch, id)) = existing {
                 if epoch == want.epoch && self.hub.contains(id) {
                     statuses.push(self.answer(&want.key));
@@ -1717,30 +2292,36 @@ impl<A: Authorizer> RelayCore<A> {
             }
             match self.open_branch(peer, want, now) {
                 Ok(id) => {
-                    let entry = self.downstream.get_mut(&peer.node).expect("inserted above");
+                    let lane = self.cfg.lane(&want.key);
+                    let entry = self.downstream.get_mut_arc(&peer.node).expect("inserted above");
                     entry.branches.insert(want.key.clone(), (want.epoch, id));
                     // A channel's number is new to the child on every lane: from 1 for each boot of this node.
-                    let channel = entry.lanes[self.cfg.lane(&want.key) as usize].get_or_insert_with(|| {
+                    let channel = entry.lanes[lane as usize].get_or_insert_with(|| {
                         self.next_channel += 1;
                         Channel { channel: self.next_channel - 1, ..Default::default() }
                     });
                     channel.ready.insert(id);
-                    channel.branches.insert(id);
-                    self.fed.entry(want.key.clone()).or_default().push((peer.node.clone(), id));
+                    channel.branches.insert(id, want.epoch);
+                    match self.fed.get_mut(&want.key) {
+                        Some(fed) => fed.push((peer.node.clone(), id)),
+                        None => {
+                            self.fed.insert(want.key.clone(), FedBranches::new(lane, (peer.node.clone(), id)));
+                        }
+                    }
                     statuses.push(self.answer(&want.key));
                 }
                 Err(status) => statuses.push(status.into()),
             }
         }
-        let entry = &self.downstream[&peer.node];
+        let entry = self.downstream.get(&peer.node).expect("inserted above");
         if entry.branches.is_empty() {
             // A child that wants nothing holds nothing here: no entry, no session.
             self.drop_downstream(&peer.node);
             let _ = self.hub.expire_session(peer);
         } else {
-            self.wakes.extend(entry.wakes());
+            entry.wake_lanes(&mut self.wakes);
         }
-        self.wakes.push(Wake::Reconcile);
+        self.wakes.reconcile();
         Ok(statuses)
     }
 
@@ -1750,16 +2331,20 @@ impl<A: Authorizer> RelayCore<A> {
 
     /// Tells the children of a stream whose upstream path is no longer the one they were told.
     fn announce(&mut self, key: &StreamKey) {
-        let path = self.upstream(key);
-        if self.feeds.get(key).is_none_or(|f| f.told == path) {
-            return;
-        }
-        self.feeds.get_mut(key).expect("checked above").told = path.to_vec();
-        let lane = self.cfg.lane(key);
-        for (node, _) in self.fed.get(key).into_iter().flatten() {
-            let channel = self.downstream.get_mut(node).and_then(|d| d.lane(lane));
+        let Some(feed) = self.feeds.get_mut(key) else { return };
+        let path: Arc<[Arc<str>]> = match feed.upstream_arc() {
+            Some(p) if **p == *feed.told => return,
+            Some(p) => p.clone(),
+            None if feed.told.is_empty() => return,
+            None => Arc::from([]),
+        };
+        feed.told = path;
+        let Some(fed) = self.fed.get(key) else { return };
+        let lane = fed.lane;
+        for (node, _) in fed.iter() {
+            let channel = self.downstream.get_mut_arc(node).and_then(|d| d.lane(lane));
             if channel.is_some_and(|channel| channel.paths.insert(key.clone())) {
-                self.wakes.push(Wake::Peer(node.clone(), lane));
+                self.wakes.peer(node, lane);
             }
         }
     }
@@ -1770,15 +2355,18 @@ impl<A: Authorizer> RelayCore<A> {
             return self.refuse(key, parent, epoch, Status::Loop, now);
         }
         let Some(feed) = self.feeds.get_mut(key) else { return };
-        feed.refused.remove(parent);
-        let live = |e: &u32| feed.current.iter().chain(&feed.joining).any(|l| l.epoch == *e);
-        if live(&epoch) {
-            if !feed.source.iter().skip(1).any(|n| path.first() == Some(n)) {
-                feed.source.clone_from(&path);
+        feed.refused_remove(parent);
+        let cur_epoch = feed.current.as_ref().map(|l| l.epoch);
+        let join_epoch = feed.joining.as_ref().map(|l| l.epoch);
+        let live = |e: u32| cur_epoch == Some(e) || join_epoch == Some(e);
+        if live(epoch) {
+            let shared: Arc<[Arc<str>]> = Arc::from(path);
+            if !feed.source.iter().skip(1).any(|n| shared.first() == Some(n)) {
+                feed.source = shared.clone();
             }
-            feed.paths.insert(epoch, path);
+            feed.set_path(epoch, shared);
         }
-        feed.paths.retain(|e, _| live(e));
+        feed.paths.retain(|(e, _)| live(*e));
         self.announce(key);
     }
 
@@ -1890,24 +2478,26 @@ impl<A: Authorizer> RelayCore<A> {
             let (room, slots) = self.cap_room(node, lane);
             if slots == 0 || room < least {
                 // Once a wait: a channel asked again before the cap frees room still waits the same wait.
-                if self.capped.insert((self.downstream[node].peer.node.clone(), lane)) {
+                let peer_node = self.downstream.get(node).expect("looked up above").peer.node.clone();
+                if self.capped.insert((peer_node, lane)) {
                     self.stats.push_capped += 1;
                 }
                 return None;
             }
             budget = budget.min(room);
         }
-        let Self { hub, downstream, cfg, stats, .. } = self;
+        let Self { hub, downstream, cfg, stats, feeds, me, scratch_pass, .. } = self;
         let Downstream { branches, lanes, .. } = downstream.get_mut(node).expect("looked up above");
         let entry = lanes[lane as usize].as_mut().expect("looked up above");
         let half = |f: QueueUsage| {
             let b = cfg.branch;
             f.bytes >= b.max_bytes / 2 || f.records >= b.max_records / 2 || f.events >= b.max_events / 2
         };
-        let (mut push, mut encoded, mut bytes) = (Push::default(), wire::PUSH_HEADER, 0);
+        let init_cap = (entry.ready.len() + entry.paths.len()).min(cfg.max_push_items);
+        let (mut push, mut encoded, mut bytes) = (Push { items: Vec::with_capacity(init_cap) }, wire::PUSH_HEADER, 0);
         while let Some(key) = entry.paths.pop_first() {
             let Some((epoch, _)) = branches.get(&key) else { continue };
-            let path = path_through(self.feeds.get(&key), &self.me);
+            let path = path_through(feeds.get(&key), me);
             let len = wire::item_len(&key, wire::path_len(&path), 0);
             if push.items.len() >= cfg.max_push_items || encoded + len > budget {
                 entry.paths.insert(key);
@@ -1921,23 +2511,28 @@ impl<A: Authorizer> RelayCore<A> {
         // something may lie anywhere past the ones without.
         let (mut records_out, mut done, mut stopped, mut idle) = (0, Vec::new(), None, 0);
         // What each stream's events take of its branch, one charge each: its records are what the push holds of it.
-        let mut charges = BTreeMap::<u64, QueueUsage>::new();
+        let mut charges: Vec<(u64, QueueUsage)> = Vec::with_capacity(init_cap);
+        let mut charge_idx: Option<HashMap<u64, usize, IdHash>> = None;
+        let mut pass_num = 0usize;
         while push.items.len() < cfg.max_push_items && idle < entry.ready.len() {
             let room = cfg.max_push_items - push.items.len();
-            let pass: Vec<u64> = entry
-                .ready
-                .range(entry.resume..)
-                .chain(entry.ready.range(..entry.resume))
-                .take(room)
-                .copied()
-                .collect();
-            for id in pass {
+            scratch_pass.clear();
+            entry.ready.collect_from(entry.resume, room, scratch_pass);
+            if pass_num > 0 && charge_idx.is_none() && charges.len() > 16 {
+                charge_idx = Some(charges.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect());
+            }
+            for &id in scratch_pass.iter() {
                 (entry.resume, idle) = (id + 1, idle + 1);
-                let Some((bare, ended)) = hub.subscription(id).map(|(key, ended)| (wire::item_len(key, 0, 0), ended))
-                else {
-                    entry.ready.remove(&id);
+                let Some(probe) = hub.probe_branch(id) else {
+                    entry.ready.remove(id);
                     continue;
                 };
+                let bare = wire::item_len(probe.key, 0, 0);
+                let ended = probe.ended;
+                let inflight = probe.inflight;
+                let reads_history = probe.reads_history;
+                let pollable = probe.pollable;
+                let mut next_size = probe.next_size;
                 // What a batch may still add: the push never outgrows its budget encoded.
                 let Some(room) = budget.checked_sub(encoded + bare) else {
                     stopped.get_or_insert(id);
@@ -1945,22 +2540,29 @@ impl<A: Authorizer> RelayCore<A> {
                 };
                 // Half its branch in flight: the rest waits in the branch, where a child that falls behind fills it. The
                 // answer that gives a charge back makes it ready again.
-                if !ended && !entry.unacked.is_empty() && hub.inflight(id).is_some_and(half) {
-                    entry.ready.remove(&id);
+                if !ended && !entry.unacked.is_empty() && half(inflight) {
+                    entry.ready.remove(id);
                     continue;
                 }
-                let took = charges.get(&id).map_or(0, |c| c.records);
-                if hub.reads_history(id) && !hub.pollable(id) {
+                let took = if pass_num == 0 {
+                    0
+                } else if let Some(map) = &charge_idx {
+                    map.get(&id).map_or(0, |&i| charges[i].1.records)
+                } else {
+                    charges.iter().find(|(cid, _)| *cid == id).map_or(0, |(_, c)| c.records)
+                };
+                if reads_history && !pollable {
                     let max_records = (cfg.hub.max_batch_records - took).min(room / 8);
                     if max_records == 0 {
                         stopped.get_or_insert(id);
                         continue;
                     }
                     let _ = hub.drive_recovery(id, ReadBounds { max_records, max_bytes: room - 4 * max_records });
+                    next_size = hub.next_size(id);
                 }
-                let Some((mut size, records)) = hub.next_size(id) else {
+                let Some((mut size, records)) = next_size else {
                     if !hub.reads_history(id) {
-                        entry.ready.remove(&id);
+                        entry.ready.remove(id);
                     }
                     continue;
                 };
@@ -1976,7 +2578,10 @@ impl<A: Authorizer> RelayCore<A> {
                     continue;
                 }
                 let key = hub.subscription(id).expect("sized above").0.clone();
-                let Some((event, charge)) = hub.poll_charged(id) else { continue };
+                let Some((event, charge, more)) = hub.poll_charged_more(id) else { continue };
+                if !more {
+                    entry.ready.remove(id);
+                }
                 let item = match event {
                     StreamEvent::Ready { start: Some(start) } => Item::Ready(start),
                     StreamEvent::Batch(batch) => Item::Batch(batch),
@@ -1985,15 +2590,29 @@ impl<A: Authorizer> RelayCore<A> {
                     StreamEvent::End(reason) => Item::End(reason),
                     StreamEvent::Snapshot(snapshot) => Item::Snapshot(snapshot),
                     _ => {
-                        if charge != QueueUsage::default() {
-                            hub.discharge(id, charge);
+                        if charge != QueueUsage::default() && hub.discharge(id, charge) {
+                            entry.ready.insert(id);
                         }
                         idle = 0;
                         continue;
                     }
                 };
                 if charge != QueueUsage::default() {
-                    charges.entry(id).or_default().add(charge);
+                    if pass_num == 0 {
+                        charges.push((id, charge));
+                    } else if let Some(map) = &mut charge_idx {
+                        if let Some(&idx) = map.get(&id) {
+                            charges[idx].1.add(charge);
+                        } else {
+                            let idx = charges.len();
+                            charges.push((id, charge));
+                            map.insert(id, idx);
+                        }
+                    } else if let Some((_, existing)) = charges.iter_mut().find(|(cid, _)| *cid == id) {
+                        existing.add(charge);
+                    } else {
+                        charges.push((id, charge));
+                    }
                 }
                 idle = 0;
                 encoded += bare + size + 4 * records;
@@ -2002,9 +2621,10 @@ impl<A: Authorizer> RelayCore<A> {
                 if matches!(item, Item::Reset(_) | Item::End(_)) {
                     done.push(key.clone());
                 }
-                let epoch = branches.get(&key).map_or(0, |b| b.0);
+                let epoch = entry.branches.get(&id).copied().unwrap_or(0);
                 push.items.push((key, epoch, item));
             }
+            pass_num += 1;
         }
         // A branch whose next batch did not fit goes first next time: an empty push holds any batch.
         if let Some(id) = stopped {
@@ -2025,7 +2645,6 @@ impl<A: Authorizer> RelayCore<A> {
         let body = wire::encode_push(entry.channel, seq, &push);
         let items = push.items.into_iter().map(|(key, epoch, _)| (key, epoch)).collect();
         let (sent_at, delivered) = (now, entry.delivered);
-        let charges = charges.into_iter().collect();
         entry.unacked.push_back(Unacked { bytes: body.clone(), items, charges, sent_at, delivered });
         (entry.inflight, entry.sent) = (entry.inflight + body.len(), entry.sent + 1);
         let id = PushId { channel: entry.channel, seq, round: entry.round };
@@ -2044,21 +2663,34 @@ impl<A: Authorizer> RelayCore<A> {
     /// channel may hold its share past its first push, the cap over the number of busy channels; more only while what is
     /// left keeps every other busy channel its share.
     fn cap_room(&self, node: &str, lane: Lane) -> (usize, usize) {
-        let (mut held, mut channels) = ((0, 0), 0);
-        // The asking channel has a push in flight, so it is among the busy.
-        for (_, _, c) in self.channels() {
-            let (bytes, pushes) = c.past_first();
-            (held, channels) = ((held.0 + bytes, held.1 + pushes), channels + c.busy() as usize);
-        }
-        let share = (self.cfg.max_push_inflight / channels.max(1), PUSH_SLOTS / channels.max(1));
-        let (mut owed, mut mine) = ((0, 0), (0, 0));
-        for (d, l, c) in self.channels().filter(|(_, _, c)| c.busy()) {
-            if (&*d.peer.node, l) == (node, lane) {
-                mine = c.past_first();
-            } else {
-                let (bytes, pushes) = c.past_first();
-                owed = (owed.0 + share.0.saturating_sub(bytes), owed.1 + share.1.saturating_sub(pushes));
+        let mut held = (0usize, 0usize);
+        let mut busy_count = 0usize;
+        let mut mine = (0usize, 0usize);
+        let mut inline_others = [(0usize, 0usize); 32];
+        let mut inline_len = 0usize;
+        let mut extra_others: Vec<(usize, usize)> = Vec::new();
+        // Single pass over all channels.
+        for (d, l, c) in self.channels() {
+            let pf = c.past_first();
+            held.0 += pf.0;
+            held.1 += pf.1;
+            if c.busy() {
+                busy_count += 1;
+                if (&*d.peer.node, l) == (node, lane) {
+                    mine = pf;
+                } else if inline_len < inline_others.len() {
+                    inline_others[inline_len] = pf;
+                    inline_len += 1;
+                } else {
+                    extra_others.push(pf);
+                }
             }
+        }
+        let share = (self.cfg.max_push_inflight / busy_count.max(1), PUSH_SLOTS / busy_count.max(1));
+        let mut owed = (0usize, 0usize);
+        for &(bytes, pushes) in inline_others[..inline_len].iter().chain(extra_others.iter()) {
+            owed.0 += share.0.saturating_sub(bytes);
+            owed.1 += share.1.saturating_sub(pushes);
         }
         let free = (self.cfg.max_push_inflight.saturating_sub(held.0), PUSH_SLOTS.saturating_sub(held.1));
         let room = |free: usize, share: usize, mine: usize, owed: usize| {
@@ -2103,12 +2735,13 @@ impl<A: Authorizer> RelayCore<A> {
         let answered = id.seq.checked_sub(entry.acked + 1).and_then(|i| entry.unacked.get(i as usize));
         let sample = answered.map(|push| (push.sent_at, push.delivered)).filter(|_| id.round == entry.round);
         let dropped: Vec<(StreamKey, u32)> = match (answered, &unwanted) {
-            (Some(push), Some(unwanted)) => {
+            (Some(push), Some(unwanted)) if !unwanted.is_empty() => {
                 unwanted.iter().filter_map(|i| push.items.get(*i as usize).cloned()).collect()
             }
             _ => Vec::new(),
         };
-        let (mut freed, popped) = (Vec::new(), entry.acked < applied);
+        let popped = entry.acked < applied;
+        let mut freed: Vec<(u64, QueueUsage)> = Vec::new();
         // Only progress counts as heard: a child that answers each push `Skipped` without taking it is failing. What
         // was published since may go now, one push for each answer.
         if popped {
@@ -2120,7 +2753,11 @@ impl<A: Authorizer> RelayCore<A> {
             (entry.acked, entry.sent) = (entry.acked + 1, entry.sent.saturating_sub(1));
             entry.inflight -= push.bytes.len();
             entry.delivered += push.bytes.len() as u64;
-            freed.extend(push.charges);
+            if freed.is_empty() {
+                freed = push.charges;
+            } else {
+                freed.extend(push.charges);
+            }
         }
         match (unwanted, sample) {
             (Some(_), Some((at, delivered))) => entry.sample(now, at, delivered),
@@ -2138,12 +2775,19 @@ impl<A: Authorizer> RelayCore<A> {
         // or a state held for room, can go now.
         if popped {
             self.wake_capped();
-            let ready: Vec<u64> =
-                freed.into_iter().filter(|(sub, charge)| self.hub.discharge(*sub, *charge)).map(|f| f.0).collect();
-            let entry = self.channel(peer, lane).expect("looked up above");
-            entry.ready.extend(ready);
+            let Self { hub, downstream, wakes, .. } = self;
+            let entry = downstream
+                .get_mut(&peer.node)
+                .filter(|d| d.peer == *peer)
+                .and_then(|d| d.lane(lane))
+                .expect("looked up above");
+            for (sub, charge) in freed {
+                if hub.discharge(sub, charge) {
+                    entry.ready.insert(sub);
+                }
+            }
             if !entry.ready.is_empty() || !entry.paths.is_empty() {
-                self.wakes.push(Wake::Peer(peer.node.clone(), lane));
+                wakes.peer(&peer.node, lane);
             }
         }
         for (key, epoch) in dropped {
@@ -2197,7 +2841,7 @@ impl<A: Authorizer> RelayCore<A> {
         let _ = self.hub.expire_session(peer);
         self.stats.downstream_expired += 1;
         self.note(now, "downstream_expired", None, format!("{} {why}", peer.node));
-        self.wakes.push(Wake::Reconcile);
+        self.wakes.reconcile();
     }
 
     // ---- upstream: this node as a child ----
@@ -2254,7 +2898,7 @@ impl<A: Authorizer> RelayCore<A> {
         }
         // A parent asked again past its longest backoff, as in a later lack of the key, starts its strikes afresh.
         let recent = |r: &&Refusal| now < r.until + self.cfg.retry_refused * (1 << 5);
-        let strikes = feed.refused.get(peer).filter(recent).map_or(0, |r| r.strikes).min(5);
+        let strikes = feed.refused_get(peer).filter(recent).map_or(0, |r| r.strikes).min(5);
         // The parent answers from its own view, which may not have the change this node saw yet: its first refusal
         // within a backoff of the change is asked again at once, as a refusal before the change was, without a strike.
         let mended = matches!(status, Status::Unavailable | Status::UnknownStream);
@@ -2264,7 +2908,7 @@ impl<A: Authorizer> RelayCore<A> {
         } else {
             Refusal { until: now + self.cfg.retry_refused * (1 << strikes), status, strikes: strikes + 1, at }
         };
-        let before = feed.refused.insert(peer.clone(), entry);
+        let before = feed.refused_insert(peer.clone(), entry);
         // Retries of a parent that keeps giving the same answer stay out of the feed.
         if before.is_none_or(|r| r.status != status) {
             let detail = format!("{} answered {}", peer.node, STATUSES[status as usize].replace('_', " "));
@@ -2290,11 +2934,15 @@ impl<A: Authorizer> RelayCore<A> {
         self.next_epoch = self.next_epoch.wrapping_add(1);
         let epoch = self.next_epoch;
         let Some(feed) = self.feeds.get_mut(key) else { return };
+        let mut moved = false;
         for slot in [&mut feed.current, &mut feed.joining] {
             if slot.as_ref() == Some(link) {
                 *slot = Some(Link { peer: link.peer.clone(), epoch });
-                feed.paths.remove(&link.epoch).map(|path| feed.paths.insert(epoch, path));
+                moved = true;
             }
+        }
+        if moved && let Some(path) = feed.take_path(link.epoch) {
+            feed.set_path(epoch, path);
         }
         self.touch(key);
     }
@@ -2353,27 +3001,106 @@ impl<A: Authorizer> RelayCore<A> {
         PushAnswer::Applied { applied: seq, unwanted: self.apply_push(from, push, now) }
     }
 
+    /// Flushes batched relay ring updates under a single store lock.
+    fn flush_store(&mut self) {
+        if self.scratch_store.is_empty() {
+            return;
+        }
+        let mut store = lock(&self.store);
+        for (key, adopt, batch) in self.scratch_store.drain(..) {
+            if let Some(start) = adopt {
+                store.remove(&key);
+                let _ = store.open_at(&key, start);
+            }
+            let _ = store.append(&key, &batch);
+        }
+    }
+
     /// Returns the indexes of items this node does not want from `from`.
     fn apply_push(&mut self, from: &PeerId, push: Push, now: Instant) -> Vec<u16> {
         self.stats.pushes_in += 1;
         let mut unwanted = Vec::new();
         for (index, (key, epoch, item)) in push.items.into_iter().enumerate() {
-            let link = Link { peer: from.clone(), epoch };
-            let feed = self.feeds.get(&key);
-            let (current, joining) =
-                feed.map_or((false, false), |f| (f.current.as_ref() == Some(&link), f.joining.as_ref() == Some(&link)));
+            let Some(feed) = self.feeds.get(&key) else {
+                unwanted.push(index as u16);
+                self.stats.unwanted_items += 1;
+                continue;
+            };
+            let current = feed.current.as_ref().is_some_and(|l| l.matches(from, epoch));
+            let joining = !current && feed.joining.as_ref().is_some_and(|l| l.matches(from, epoch));
             if !current && !joining {
                 unwanted.push(index as u16);
                 self.stats.unwanted_items += 1;
                 continue;
             }
+            let feed_gen = feed.generation;
+            let feed_lost_told = feed.lost_told;
+            if let Item::Batch(batch) = item {
+                let batch_gen = batch.generation();
+                if batch_gen < feed_gen {
+                    self.flush_store();
+                    self.refuse(&key, from, epoch, Status::GenerationMismatch, now);
+                    continue;
+                }
+                self.stats.push_bytes_in += batch.bytes() as u64;
+                let steady = batch_gen <= feed_gen && !feed_lost_told;
+                match self.hub.accept_relay_batch(&self.local, &key, batch) {
+                    Ok((Some(fresh), adopted)) => {
+                        let adopt =
+                            adopted.then(|| Cursor { generation: fresh.generation(), sequence: fresh.first() - 1 });
+                        self.wake_key(&key);
+                        if steady {
+                            self.scratch_store.push((key, adopt, fresh));
+                            continue;
+                        }
+                        self.scratch_store.push((key.clone(), adopt, fresh));
+                    }
+                    Ok((None, _)) => {
+                        if steady {
+                            continue;
+                        }
+                    }
+                    Err(PublishError { error: StreamError::Recovery(RecoveryError::GenerationMismatch), returned })
+                        if current =>
+                    {
+                        self.flush_store();
+                        self.local_reset(&key, ResetReason::GenerationChanged, now);
+                        let start = Cursor { generation: returned.generation(), sequence: returned.first() - 1 };
+                        self.adopt_ring(&key, start);
+                        if let Ok((Some(fresh), _)) = self.hub.accept_relay_batch(&self.local, &key, returned) {
+                            self.wake_key(&key);
+                            self.scratch_store.push((key.clone(), None, fresh));
+                        }
+                    }
+                    Err(PublishError {
+                        error: StreamError::Recovery(RecoveryError::Gap { .. } | RecoveryError::GenerationMismatch),
+                        ..
+                    }) => {
+                        self.flush_store();
+                        self.refuse(&key, from, epoch, Status::HistoryUnavailable, now);
+                    }
+                    Err(_) => {
+                        if steady {
+                            continue;
+                        }
+                    }
+                }
+                let Some(feed) = self.feeds.get_mut(&key) else { continue };
+                if let Some(taken) = self.hub.cursor(&key).ok().flatten().map(|c| c.generation) {
+                    feed.generation = feed.generation.max(taken);
+                }
+                if feed.lost_told && feed.links().any(|l| l.matches(from, epoch)) {
+                    feed.lost_told = false;
+                }
+                continue;
+            }
+            self.flush_store();
             let shown = match &item {
                 Item::Ready(start) => Some(start.generation),
-                Item::Batch(batch) => Some(batch.generation()),
                 Item::Snapshot(snapshot) => Some(snapshot.through().generation),
                 _ => None,
             };
-            if shown.is_some_and(|g| g < self.feeds[&key].generation) {
+            if shown.is_some_and(|g| g < feed_gen) {
                 self.refuse(&key, from, epoch, Status::GenerationMismatch, now);
                 continue;
             }
@@ -2383,12 +3110,14 @@ impl<A: Authorizer> RelayCore<A> {
                     let feed = self.feeds.get_mut(&key).expect("looked up above");
                     if current && at.is_some_and(|c| c.generation < start.generation) {
                         // The parent that fed the old generation moved on: take the new one from its record 1.
+                        let link = Link { peer: from.clone(), epoch };
                         self.local_reset(&key, ResetReason::GenerationChanged, now);
                         self.rebranch(&key, &link);
                     } else if current && feed.gave_up && start.generation > feed.generation && start.sequence > 0 {
                         // Given up, the position is not continued: a newer generation is, from its record 1.
                         (feed.first, feed.gave_up, feed.generation) =
                             (Some(StartPosition::First), false, start.generation);
+                        let link = Link { peer: from.clone(), epoch };
                         self.rebranch(&key, &link);
                     } else if self.hub.adopt_relay_stream(&self.local, &key, start) == Ok(true) {
                         self.adopt_ring(&key, start);
@@ -2398,30 +3127,34 @@ impl<A: Authorizer> RelayCore<A> {
                         self.refuse(&key, from, epoch, Status::HistoryUnavailable, now);
                     }
                 }
-                Item::Batch(batch) => {
-                    self.stats.push_bytes_in += batch.bytes() as u64;
-                    self.accept(&key, &link, current, batch, now);
-                }
+                Item::Batch(_) => unreachable!("handled above"),
                 Item::CaughtUp if joining => {
                     let feed = self.feeds.get_mut(&key).expect("looked up above");
                     feed.lacked = None;
                     let old = std::mem::replace(&mut feed.current, feed.joining.take());
                     self.stats.switches += 1;
-                    let old = old.map_or_else(String::new, |l| format!(" from {}", l.peer.node));
-                    self.note(now, "switched", Some(&key), format!("moved to {}{old}", from.node));
+                    let detail = match old {
+                        Some(l) => format!("moved to {} from {}", from.node, l.peer.node),
+                        None => format!("moved to {}", from.node),
+                    };
+                    self.note(now, "switched", Some(&key), detail);
                     self.announce(&key);
                     self.touch(&key);
                 }
                 // A parent that caught this node up holds its position: a later lack of one waits from then.
                 Item::CaughtUp => self.feeds.get_mut(&key).expect("looked up above").lacked = None,
                 Item::Reset(ResetReason::GenerationChanged) if current => {
+                    let link = Link { peer: from.clone(), epoch };
                     self.local_reset(&key, ResetReason::GenerationChanged, now);
                     self.rebranch(&key, &link);
                 }
                 Item::Reset(ResetReason::HistoryUnavailable | ResetReason::GenerationChanged) => {
                     self.refuse(&key, from, epoch, Status::HistoryUnavailable, now);
                 }
-                Item::Reset(_) => self.rebranch(&key, &link),
+                Item::Reset(_) => {
+                    let link = Link { peer: from.clone(), epoch };
+                    self.rebranch(&key, &link);
+                }
                 Item::End(EndReason::StreamClosed) if current => {
                     let _ = self.end_stream(&key, true);
                 }
@@ -2434,12 +3167,14 @@ impl<A: Authorizer> RelayCore<A> {
                         self.wake_key(&key);
                     } else if feed.wants_snapshot {
                         // One behind the records it covers, from a parent this node could not follow: ask again.
+                        let link = Link { peer: from.clone(), epoch };
                         self.rebranch(&key, &link);
                     }
                 }
                 Item::End(EndReason::Revoked) => self.refuse(&key, from, epoch, Status::Forbidden, now),
                 // A branch always resets a slow child: this one could not carry the state.
                 Item::End(EndReason::SlowConsumer) if self.feeds.get(&key).is_some_and(|f| f.wants_snapshot) => {
+                    let link = Link { peer: from.clone(), epoch };
                     self.give_up_state(&key, &link, EndReason::SlowConsumer);
                 }
                 Item::End(_) => self.refuse(&key, from, epoch, Status::Unavailable, now),
@@ -2449,10 +3184,11 @@ impl<A: Authorizer> RelayCore<A> {
                 feed.generation = feed.generation.max(taken);
             }
             // A position from a link still in use: the origin is reachable again.
-            if feed.lost_told && shown.is_some() && feed.links().any(|l| *l == link) {
+            if feed.lost_told && shown.is_some() && feed.links().any(|l| l.matches(from, epoch)) {
                 feed.lost_told = false;
             }
         }
+        self.flush_store();
         unwanted
     }
 
@@ -2461,34 +3197,6 @@ impl<A: Authorizer> RelayCore<A> {
         let mut store = lock(&self.store);
         store.remove(key);
         let _ = store.open_at(key, start);
-    }
-
-    fn accept(&mut self, key: &StreamKey, link: &Link, current: bool, batch: SequencedBatch, now: Instant) {
-        let before = |batch: &SequencedBatch| Cursor { generation: batch.generation(), sequence: batch.first() - 1 };
-        if self.hub.cursor(key) == Ok(None) {
-            self.adopt_ring(key, before(&batch));
-        }
-        let batch = match self.hub.accept_batch(&self.local, key, batch) {
-            Ok(fresh) => fresh,
-            Err(PublishError { error: StreamError::Recovery(RecoveryError::GenerationMismatch), returned })
-                if current =>
-            {
-                self.local_reset(key, ResetReason::GenerationChanged, now);
-                self.adopt_ring(key, before(&returned));
-                self.hub.accept_batch(&self.local, key, returned).ok().flatten()
-            }
-            Err(PublishError {
-                error: StreamError::Recovery(RecoveryError::Gap { .. } | RecoveryError::GenerationMismatch),
-                ..
-            }) => {
-                return self.refuse(key, &link.peer, link.epoch, Status::HistoryUnavailable, now);
-            }
-            Err(_) => return,
-        };
-        if let Some(batch) = batch {
-            let _ = lock(&self.store).append(key, &batch);
-            self.wake_key(key);
-        }
     }
 
     /// Decides which parent feeds each pulled stream and returns the interests to send. It looks
@@ -2504,12 +3212,14 @@ impl<A: Authorizer> RelayCore<A> {
             for peer in &self.candidates {
                 self.available_since.entry(peer.clone()).or_insert(now);
             }
-            self.dirty.extend(self.feeds.keys().cloned());
+            self.dirty.extend(self.feed_keys.iter().cloned());
         }
-        let mut keys = std::mem::take(&mut self.dirty);
-        while self.timers.first().is_some_and(|(at, _)| *at <= now) {
-            keys.extend(self.timers.pop_first().map(|(_, key)| key));
+        while self.timers.first_key_value().is_some_and(|(at, _)| *at <= now) {
+            if let Some((_, keys)) = self.timers.pop_first() {
+                self.dirty.extend(keys);
+            }
         }
+        let keys = self.dirty.take_sorted();
         let (mut expired, mut broken, mut orphans, mut unreached, mut notes) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut epoch = self.next_epoch;
@@ -2535,22 +3245,33 @@ impl<A: Authorizer> RelayCore<A> {
             if feed.joining.as_ref().is_some_and(|l| !candidates.contains(&l.peer)) {
                 feed.joining = None;
             }
-            feed.refused.retain(|peer, _| candidates.contains(peer));
-            // A parent that refused a position this node has since left may hold the one it is at: with no parent,
-            // it is asked again before the position is given up.
-            if feed.current.is_none() {
-                let position = self.hub.cursor(key).ok().flatten();
-                let stale = |r: &&mut Refusal| {
-                    r.at != position && matches!(r.status, Status::HistoryUnavailable | Status::GenerationMismatch)
-                };
-                feed.refused.values_mut().filter(stale).for_each(|r| r.until = now);
+            if !feed.refused.is_empty() {
+                feed.refused.retain(|(peer, _)| candidates.contains(peer));
+                // A parent that refused a position this node has since left may hold the one it is at: with no parent,
+                // it is asked again before the position is given up.
+                if feed.current.is_none() {
+                    let position = self.hub.cursor(key).ok().flatten();
+                    for (_, r) in &mut feed.refused {
+                        if r.at != position
+                            && matches!(r.status, Status::HistoryUnavailable | Status::GenerationMismatch)
+                        {
+                            r.until = now;
+                        }
+                    }
+                }
+                for (_, r) in &feed.refused {
+                    if r.until > now {
+                        at(r.until);
+                    }
+                }
             }
-            feed.refused.values().filter(|r| r.until > now).for_each(|r| at(r.until));
-            let refused = |peer: &PeerId| feed.refused.get(peer).is_some_and(|r| r.until > now);
+            let refused_map = &feed.refused;
+            let refused_get = |peer: &PeerId| refused_map.iter().find(|(p, _)| p == peer).map(|(_, r)| r);
+            let refused = |peer: &PeerId| refused_get(peer).is_some_and(|r| r.until > now);
             let rank = |peer: &PeerId| candidates.iter().position(|c| c == peer);
             // Every parent refused the key, for a reason `ok` accepts.
             let every = |ok: &dyn Fn(&Refusal) -> bool| {
-                !candidates.is_empty() && candidates.iter().all(|p| feed.refused.get(p).is_some_and(ok))
+                !candidates.is_empty() && candidates.iter().all(|p| refused_get(p).is_some_and(ok))
             };
             let desired = candidates.iter().find(|p| !refused(p));
             let mut link = |peer: &PeerId| {
@@ -2579,7 +3300,7 @@ impl<A: Authorizer> RelayCore<A> {
                     let position = |r: &Refusal| {
                         r.until > now && matches!(r.status, Status::HistoryUnavailable | Status::GenerationMismatch)
                     };
-                    let any_position = candidates.iter().any(|p| feed.refused.get(p).is_some_and(position));
+                    let any_position = candidates.iter().any(|p| refused_get(p).is_some_and(position));
                     if any_position && every(&|r| position(r) || (r.until > now && r.status == Status::UnknownStream)) {
                         // Candidates show up one by one: after a heal, a relay that restarted and took the key up live
                         // can answer before the origin, which holds the history, is back in view. A source that does not
@@ -2590,15 +3311,13 @@ impl<A: Authorizer> RelayCore<A> {
                         let source = feed.source.first();
                         let open = candidates.iter().any(|p| {
                             Some(&p.node) == source
-                                && feed
-                                    .refused
-                                    .get(p)
+                                && refused_get(p)
                                     .is_some_and(|r| r.until > now && r.status == Status::HistoryUnavailable)
                         });
                         let lacking = !open
                             && candidates
                                 .iter()
-                                .any(|p| feed.refused.get(p).is_some_and(|r| r.status == Status::UnknownStream));
+                                .any(|p| refused_get(p).is_some_and(|r| r.status == Status::UnknownStream));
                         let lacked = lacking.then(|| {
                             let at = self.hub.cursor(key).ok().flatten();
                             match feed.lacked {
@@ -2617,8 +3336,8 @@ impl<A: Authorizer> RelayCore<A> {
             }
             // A key every parent reports as unknown is closed, not unreachable: the followers are told the origin is
             // lost, as when every parent has lost its own upstream, and wait for it.
-            let closed = every(&|r| r.status == Status::UnknownStream);
-            if every(&|r| matches!(r.status, Status::UnknownStream | Status::Unavailable)) {
+            let closed = !refused_map.is_empty() && every(&|r| r.status == Status::UnknownStream);
+            if !refused_map.is_empty() && every(&|r| matches!(r.status, Status::UnknownStream | Status::Unavailable)) {
                 unreached.push(key.clone());
             }
             // Parents that refuse only the position are reachable: the key is not orphaned while they are waited for.
@@ -2634,7 +3353,7 @@ impl<A: Authorizer> RelayCore<A> {
                 }
             }
             if let Some(when) = again {
-                self.timers.insert((when, key.clone()));
+                self.timers.entry(when).or_default().push(key.clone());
             }
         }
         self.next_epoch = epoch;
@@ -2651,13 +3370,17 @@ impl<A: Authorizer> RelayCore<A> {
             self.local_reset(&key, ResetReason::HistoryUnavailable, now);
             let feed = self.feeds.get_mut(&key).expect("still pulled");
             // Retry now, but keep the strikes: a parent that stays behind is asked at the backoff, not every round trip.
-            feed.refused.values_mut().for_each(|r| r.until = now);
+            for (_, r) in &mut feed.refused {
+                r.until = now;
+            }
             self.touch(&key);
         }
         for key in orphans {
             self.note(now, "orphaned", Some(&key), "no parent is reachable; downstream branches ended".into());
-            for (_, id) in self.fed.get(&key).into_iter().flatten() {
-                self.hub.end(*id, EndReason::UpstreamLost);
+            if let Some(nodes) = self.fed.get(&key) {
+                for (_, id) in nodes.iter() {
+                    self.hub.end(*id, EndReason::UpstreamLost);
+                }
             }
             self.wake_key(&key);
             unreached.push(key);
@@ -2667,23 +3390,33 @@ impl<A: Authorizer> RelayCore<A> {
             // Only a position can be lost: a key never fed here has nothing to tell.
             if !feed.lost_told && self.hub.cursor(&key).ok().flatten().is_some() {
                 feed.lost_told = true;
-                for id in self.watchers.get(&key).into_iter().flatten() {
-                    self.hub.origin_lost(*id);
+                if let Some(ids) = self.watchers.get(&key) {
+                    for id in ids.iter() {
+                        self.hub.origin_lost(id);
+                    }
                 }
                 self.wake_key(&key);
             }
         }
         // Whatever was looked at may now differ from what its parents hold.
         for key in keys {
-            for link in self.feeds.get(&key).into_iter().flat_map(Feed::links) {
-                self.parents.entry(link.peer.clone()).or_default().pending.insert(key.clone());
+            if let Some(feed) = self.feeds.get(&key) {
+                for link in feed.links() {
+                    if let Some(parent) = self.parents.get_mut(&link.peer) {
+                        parent.pending.insert(key.clone());
+                    } else {
+                        let mut parent = Parent::default();
+                        parent.pending.insert(key.clone());
+                        self.parents.insert(link.peer.clone(), parent);
+                    }
+                }
             }
             for parent in self.parents.values_mut().filter(|p| p.acked.contains_key(&key)) {
                 parent.pending.insert(key.clone());
             }
         }
 
-        let Self { parents, feeds, hub, cfg, stats, revision, candidates, .. } = self;
+        let Self { parents, feeds, feed_keys, hub, cfg, stats, revision, candidates, .. } = self;
         let mut out = Vec::new();
         parents.retain(|peer, parent| {
             if parent.inflight.is_some() {
@@ -2717,7 +3450,8 @@ impl<A: Authorizer> RelayCore<A> {
             if let Some(from) = parent.sync.clone() {
                 let mut to = None;
                 let bounds = (from.as_ref().map_or(Unbounded, Excluded), Unbounded);
-                for (key, feed) in feeds.range::<StreamKey, _>(bounds) {
+                for key in feed_keys.range::<StreamKey, _>(bounds) {
+                    let Some(feed) = feeds.get(key) else { continue };
                     let Some(epoch) = linked(feed) else { continue };
                     if !fits(&interest, key) {
                         to = interest.wants.last().map(|w| w.key.clone());
@@ -2727,25 +3461,38 @@ impl<A: Authorizer> RelayCore<A> {
                 }
                 interest.whole = Some((from, to));
             } else {
-                let mut sent = Vec::new();
-                while let Some(key) = parent.pending.pop_first() {
-                    let feed = feeds.get(&key);
-                    let epoch = feed.and_then(linked);
-                    if epoch == parent.acked.get(&key).copied() {
+                // Scan `pending` in sorted order and pop already-converged prefix entries in O(1).
+                parent.pending.prepare();
+                let mut drop_front = 0usize;
+                let mut prefix = true;
+                for key in &parent.pending.sorted {
+                    if !parent.pending.set.contains(key) {
+                        if prefix {
+                            drop_front += 1;
+                        }
                         continue;
                     }
-                    if !fits(&interest, &key) {
-                        parent.pending.insert(key);
+                    let feed = feeds.get(key);
+                    let epoch = feed.and_then(linked);
+                    if epoch == parent.acked.get(key).copied() {
+                        parent.pending.set.remove(key);
+                        if prefix {
+                            drop_front += 1;
+                        }
+                        continue;
+                    }
+                    prefix = false;
+                    if !fits(&interest, key) {
                         break;
                     }
                     match (feed, epoch) {
-                        (Some(feed), Some(epoch)) => interest.wants.push(want(&key, feed, epoch)),
+                        (Some(feed), Some(epoch)) => interest.wants.push(want(key, feed, epoch)),
                         _ => interest.drops.push(key.clone()),
                     }
-                    sent.push(key);
                 }
-                // Checked again once the answer is in: what was wanted may have changed meanwhile.
-                parent.pending.extend(sent);
+                for _ in 0..drop_front {
+                    parent.pending.sorted.pop_front();
+                }
                 let due = !parent.acked.is_empty() && parent.refresh_at.is_none_or(|at| now >= at);
                 if interest.wants.is_empty() && interest.drops.is_empty() && !due {
                     return !(parent.acked.is_empty() && parent.pending.is_empty());
@@ -2773,12 +3520,16 @@ impl<A: Authorizer> RelayCore<A> {
     /// claims are asked again.
     #[cfg(feature = "cluster")]
     pub(crate) fn membership_changed(&mut self, now: Instant) {
-        for (key, feed) in &mut self.feeds {
+        for key in &self.feed_keys {
+            let Some(feed) = self.feeds.get_mut(key) else { continue };
             feed.view_changed = Some(now);
-            let before = feed.refused.len();
-            feed.refused.retain(|_, r| !matches!(r.status, Status::Unavailable | Status::UnknownStream | Status::Loop));
-            if feed.refused.len() != before {
-                self.dirty.insert(key.clone());
+            if !feed.refused.is_empty() {
+                let before = feed.refused.len();
+                feed.refused
+                    .retain(|(_, r)| !matches!(r.status, Status::Unavailable | Status::UnknownStream | Status::Loop));
+                if feed.refused.len() != before {
+                    self.dirty.insert(key.clone());
+                }
             }
         }
         self.reclaim();
@@ -2792,11 +3543,14 @@ impl<A: Authorizer> RelayCore<A> {
             self.channels.remove(node);
             let on = |peer: &PeerId| *peer.node == *node;
             self.available_since.iter_mut().filter(|(p, _)| on(p)).for_each(|(_, since)| *since = now);
-            for (key, feed) in &mut self.feeds {
-                let before = feed.refused.len();
-                feed.refused.retain(|p, _| !on(p));
-                if feed.refused.len() != before {
-                    self.dirty.insert(key.clone());
+            for key in &self.feed_keys {
+                let Some(feed) = self.feeds.get_mut(key) else { continue };
+                if !feed.refused.is_empty() {
+                    let before = feed.refused.len();
+                    feed.refused.retain(|(p, _)| !on(p));
+                    if feed.refused.len() != before {
+                        self.dirty.insert(key.clone());
+                    }
                 }
             }
         }
@@ -2806,7 +3560,7 @@ impl<A: Authorizer> RelayCore<A> {
     pub fn interest_result(&mut self, parent: &PeerId, revision: u64, reply: impl Into<Reply>, now: Instant) {
         let Some(entry) = self.parents.get_mut(parent) else { return };
         let Some(sent) = entry.inflight.take_if(|sent| sent.revision == revision) else { return };
-        self.wakes.push(Wake::Reconcile);
+        self.wakes.reconcile();
         let answers = match reply.into() {
             Reply::Answers(answers) if answers.len() == sent.wants.len() => answers,
             Reply::OutOfSync => {
@@ -2831,8 +3585,13 @@ impl<A: Authorizer> RelayCore<A> {
         }
         entry.resync_at.get_or_insert(now + self.cfg.resync);
         if let Some((from, to)) = &sent.whole {
-            let bounds = (from.as_ref().map_or(Unbounded, Excluded), to.as_ref().map_or(Unbounded, Included));
-            let stale: Vec<StreamKey> = entry.acked.range::<StreamKey, _>(bounds).map(|(k, _)| k.clone()).collect();
+            #[expect(clippy::disallowed_methods, reason = "every key in bounds is removed independently")]
+            let stale: Vec<StreamKey> = entry
+                .acked
+                .keys()
+                .filter(|k| from.as_ref().is_none_or(|f| *k > f) && to.as_ref().is_none_or(|t| *k <= t))
+                .cloned()
+                .collect();
             for key in stale {
                 entry.acked.remove(&key);
             }
@@ -2856,14 +3615,14 @@ impl<A: Authorizer> RelayCore<A> {
             entry.base = 0;
         }
         for ((key, epoch), Answer { status, path }) in sent.wants.into_iter().zip(answers) {
-            let link = Link { peer: parent.clone(), epoch };
             let feed = self.feeds.get(&key);
-            let current = feed.is_some_and(|f| f.current.as_ref() == Some(&link));
+            let current = feed.is_some_and(|f| f.current.as_ref().is_some_and(|l| l.matches(parent, epoch)));
             // A best-effort start of a stream with no position is refused as any other: the next one is asked.
             let tries_first = feed.is_some_and(|f| f.first.is_some());
             match status {
                 Status::Ok => self.learn_path(&key, parent, epoch, path, now),
                 Status::GenerationMismatch if current && !(tries_first && self.cursor(&key).is_none()) => {
+                    let link = Link { peer: parent.clone(), epoch };
                     self.local_reset(&key, ResetReason::GenerationChanged, now);
                     self.rebranch(&key, &link);
                 }
@@ -2880,12 +3639,12 @@ impl<A: Authorizer> RelayCore<A> {
     /// The first `limit` streams in key order, and how many there are.
     pub fn streams(&self, limit: usize, now: Instant) -> (Vec<StreamInfo>, usize) {
         #[expect(clippy::disallowed_methods, reason = "the hash order never shows: sorted on the next line")]
-        let mut keys: Vec<&StreamKey> = self.originated.iter().chain(self.feeds.keys()).collect();
+        let mut keys: Vec<&StreamKey> = self.originated.iter().chain(self.feed_keys.iter()).collect();
         keys.sort();
         let list = keys.iter().take(limit).map(|key| {
             let (cursor, feed) = (self.cursor(key), self.feeds.get(*key));
-            let local = self.watchers.get(*key).map_or(0, Vec::len);
-            let downstream = self.fed.get(*key).map_or(0, Vec::len);
+            let local = self.watchers.get(*key).map_or(0, Watchers::len);
+            let downstream = self.fed.get(*key).map_or(0, FedBranches::len);
             let node = |link: &Option<Link>| link.as_ref().map(|l| l.peer.node.to_string());
             let mut refused: Vec<String> = (feed.iter().flat_map(|f| &f.refused))
                 .filter(|(_, r)| r.until > now)
@@ -2930,7 +3689,8 @@ impl<A: Authorizer> RelayCore<A> {
 
     pub fn stats(&self) -> RelayStats {
         let (mut parents, mut orphaned) = (BTreeMap::<&str, ParentStats>::new(), 0);
-        for feed in self.feeds.values() {
+        for key in &self.feed_keys {
+            let Some(feed) = self.feeds.get(key) else { continue };
             orphaned += feed.current.is_none() as usize;
             for (link, joining) in [(&feed.current, false), (&feed.joining, true)] {
                 let Some(link) = link else { continue };
@@ -2943,21 +3703,25 @@ impl<A: Authorizer> RelayCore<A> {
         // In node and lane order, as the maps hold them.
         let downstream = self
             .channels()
-            .map(|(d, lane, c)| DownstreamStats {
-                node: d.peer.node.to_string(),
-                lane,
-                branches: c.branches.len(),
-                // Not only the ready branches: one held at half its bound in flight is the child's backlog.
-                queued_bytes: c.branches.iter().filter_map(|id| self.hub.queue_usage(*id)).map(|u| u.bytes).sum(),
-                pushed_bytes: c.pushed_bytes,
-                pushed_records: c.pushed_records,
-                channel: c.channel,
-                window_bytes: c.window,
-                inflight_bytes: c.inflight,
-                inflight_pushes: c.unacked.len(),
-                round_trip_us: c.rtt.map(|rtt| rtt.as_micros() as u64),
-                delivery_rate: c.rates.front().map_or(0, |(_, rate)| *rate),
-                resent: c.resent,
+            .map(|(d, lane, c)| {
+                #[expect(clippy::disallowed_methods, reason = "a sum, the same in any order")]
+                let queued_bytes = c.branches.keys().filter_map(|id| self.hub.queue_usage(*id)).map(|u| u.bytes).sum();
+                DownstreamStats {
+                    node: d.peer.node.to_string(),
+                    lane,
+                    branches: c.branches.len(),
+                    // Not only the ready branches: one held at half its bound in flight is the child's backlog.
+                    queued_bytes,
+                    pushed_bytes: c.pushed_bytes,
+                    pushed_records: c.pushed_records,
+                    channel: c.channel,
+                    window_bytes: c.window,
+                    inflight_bytes: c.inflight,
+                    inflight_pushes: c.unacked.len(),
+                    round_trip_us: c.rtt.map(|rtt| rtt.as_micros() as u64),
+                    delivery_rate: c.rates.front().map_or(0, |(_, rate)| *rate),
+                    resent: c.resent,
+                }
             })
             .collect();
         RelayStats {

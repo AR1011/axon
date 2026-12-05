@@ -389,6 +389,15 @@ pub struct QueueUsage {
     pub events: usize,
 }
 
+pub(crate) struct BranchProbe<'a> {
+    pub key: &'a StreamKey,
+    pub ended: bool,
+    pub inflight: QueueUsage,
+    pub reads_history: bool,
+    pub pollable: bool,
+    pub next_size: Option<(usize, usize)>,
+}
+
 impl QueueUsage {
     /// What an event takes of its branch: its bytes, its records and one event; nothing for a control event.
     fn of(event: &StreamEvent) -> Self {
@@ -463,7 +472,8 @@ struct Stream {
     /// `None` until a relay stream sees its first batch and adopts the origin's position.
     cursor: Option<Cursor>,
     policy: DeliveryPolicy,
-    subscribers: Vec<u64>,
+    /// Dense slot indices into `StreamHub::subs`.
+    subscribers: Vec<u32>,
     /// Fed by a parent, so a cursor past its position is one it has not received yet.
     relay: bool,
     /// A compacted stream's, at its origin.
@@ -472,57 +482,139 @@ struct Stream {
 
 impl Stream {
     /// `None` before a relay stream has a position.
-    fn snapshot(&self) -> Option<Snapshot> {
+    fn snapshot(&mut self) -> Option<Snapshot> {
         let cursor = self.cursor?;
-        Some(match &self.state {
-            Some(state) => Snapshot::new(cursor, state.latest()),
+        Some(match &mut self.state {
+            Some(state) => state.snapshot(cursor),
             None => Snapshot::new(Cursor { sequence: 0, ..cursor }, Vec::new()),
         })
     }
 }
 
+#[derive(Clone, Copy)]
+enum Terminal {
+    Reset(ResetReason),
+    End(EndReason),
+}
+
+impl Terminal {
+    fn from_event(event: StreamEvent) -> Self {
+        match event {
+            StreamEvent::ResetRequired(reason) => Self::Reset(reason),
+            StreamEvent::End(reason) => Self::End(reason),
+            _ => unreachable!("only terminal events end a subscription"),
+        }
+    }
+
+    fn into_event(self) -> StreamEvent {
+        match self {
+            Self::Reset(reason) => StreamEvent::ResetRequired(reason),
+            Self::End(reason) => StreamEvent::End(reason),
+        }
+    }
+}
+
+struct Recovering {
+    next_after: u64,
+    cut: Cursor,
+    source: Arc<dyn RecoverySource>,
+    with_state: bool,
+    /// The source answered `Pending`: it is not asked again until `history_ready`.
+    waiting: bool,
+}
+
 enum Phase {
-    Recovering {
-        next_after: u64,
-        cut: Cursor,
-        source: Arc<dyn RecoverySource>,
-        with_state: bool,
-        /// The source answered `Pending`: it is not asked again until `history_ready`.
-        waiting: bool,
-    },
+    Recovering(Box<Recovering>),
     Live,
-    /// A cursor or `First` (`None` until the generation is known) start on a relay stream that had no position,
-    /// or a cursor ahead of a relay's position in its generation: nothing is queued until the stream reaches it.
-    Waiting(Option<Cursor>),
+    /// A `First` start on a relay stream that had no position yet.
+    WaitingAny,
+    /// A cursor start on a relay stream ahead of its position: nothing is queued until the stream reaches it.
+    WaitingAt(Cursor),
     /// A `SnapshotThenLive` start on a relay stream: nothing is queued until its parent sends a snapshot.
     Snapshot(Option<Arc<dyn RecoverySource>>),
     Done,
 }
 
-struct Sub {
+const FLAG_LIVE: u8 = 1 << 0;
+const FLAG_DONE: u8 = 1 << 1;
+const FLAG_RECOVERING: u8 = 1 << 2;
+const FLAG_UNPLACED: u8 = 1 << 3;
+const FLAG_HAS_REST: u8 = 1 << 4;
+const FLAG_HAS_HELD: u8 = 1 << 5;
+const FLAG_HAS_INFLIGHT: u8 = 1 << 6;
+const FLAG_HAS_AT: u8 = 1 << 7;
+
+const FAST_DELIVER_MASK: u8 = FLAG_LIVE | FLAG_UNPLACED | FLAG_HAS_INFLIGHT | FLAG_HAS_REST | FLAG_HAS_AT;
+const FAST_DELIVER_WANT: u8 = FLAG_LIVE | FLAG_HAS_AT;
+const FAST_POLL_MASK: u8 = FLAG_HAS_REST | FLAG_HAS_HELD | FLAG_RECOVERING;
+
+/// Cache-hot subscription fields touched on every `deliver` and `poll`.
+struct SubHot {
+    front: Option<StreamEvent>,
+    at_gen: u64,
+    at_seq: u64,
+    usage: QueueUsage,
+    limits: BranchLimits,
+    /// Live batches at the back of the queue, held until recovery reaches the cut.
+    tail: u32,
+    terminal: Option<Terminal>,
+    flags: u8,
+}
+
+impl SubHot {
+    #[inline]
+    fn at(&self) -> Option<Cursor> {
+        if self.flags & FLAG_HAS_AT != 0 {
+            Some(Cursor { generation: self.at_gen, sequence: self.at_seq })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set_at(&mut self, at: Option<Cursor>) {
+        match at {
+            Some(c) => {
+                self.at_gen = c.generation;
+                self.at_seq = c.sequence;
+                self.flags |= FLAG_HAS_AT;
+            }
+            None => {
+                self.flags &= !FLAG_HAS_AT;
+            }
+        }
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u8, on: bool) {
+        if on {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    #[inline]
+    fn is_done(&self) -> bool {
+        self.flags & FLAG_DONE != 0
+    }
+}
+
+/// Cold subscription metadata kept in a parallel slab so hot fan-out loops stay dense in L2 cache.
+struct SubCold {
+    id: u64,
     peer: PeerId,
     key: StreamKey,
     policy: SlowConsumerPolicy,
-    limits: BranchLimits,
-    queue: VecDeque<StreamEvent>,
-    /// Live batches at the back of the queue, held until recovery reaches the cut.
-    tail: usize,
-    usage: QueueUsage,
+    rest: VecDeque<StreamEvent>,
     /// Polled with [`StreamHub::poll_charged`] and not yet given back: a downstream branch's records in pushes the
     /// child has not applied. Counted against the branch's limits with `usage`, not against the hub's total.
     inflight: QueueUsage,
     phase: Phase,
-    terminal: Option<StreamEvent>,
     /// Survives restarts and closes of the key: a `Ready` marks each one instead of a terminal event.
     follow: bool,
     /// A [`FollowAfter`](StartPosition::FollowAfter) follower: held to the generation of its position.
     one_generation: bool,
-    /// Told `Ready { start: None }` and no position since: the next batch it is given is announced first, though the
-    /// stream took a position behind its own.
-    unplaced: bool,
-    /// The last position it was given, at a batch or a positioned `Ready`, or the cut its replay runs to: the
-    /// subscription's own, whatever position its stream takes.
-    at: Option<Cursor>,
     /// A branch waiting for the snapshot its relay asked its own parent for.
     awaits_state: bool,
     /// The state for a branch, queued once it has stopped replaying and has room for it, so it never holds back what
@@ -530,19 +622,251 @@ struct Sub {
     held: Option<Box<Snapshot>>,
 }
 
-impl Sub {
+struct SubMut<'a> {
+    hot: &'a mut SubHot,
+    cold: &'a mut SubCold,
+}
+
+/// Dense split hot/cold slab of live subscriptions with a bounded direct-index window for fast `id -> slot` lookup.
+struct Subs {
+    hot: Vec<Option<SubHot>>,
+    cold: Vec<Option<SubCold>>,
+    free: Vec<u32>,
+    len: usize,
+    base: u64,
+    direct: Vec<u32>,
+    direct_live: usize,
+    overflow: HashMap<u64, u32, IdHash>,
+}
+
+impl Subs {
+    const DIRECT_CAP: usize = 65_536;
+
+    fn new() -> Self {
+        Self {
+            hot: Vec::new(),
+            cold: Vec::new(),
+            free: Vec::new(),
+            len: 0,
+            base: 1,
+            direct: Vec::new(),
+            direct_live: 0,
+            overflow: HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn slot_of(&self, id: u64) -> Option<u32> {
+        let off = id.wrapping_sub(self.base);
+        if off < self.direct.len() as u64 {
+            let slot = self.direct[off as usize];
+            (slot != u32::MAX).then_some(slot)
+        } else if !self.overflow.is_empty() {
+            self.overflow.get(&id).copied()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn hot(&self, slot: u32) -> Option<&SubHot> {
+        self.hot.get(slot as usize)?.as_ref()
+    }
+
+    #[inline]
+    fn hot_mut(&mut self, slot: u32) -> Option<&mut SubHot> {
+        self.hot.get_mut(slot as usize)?.as_mut()
+    }
+
+    #[inline]
+    fn slot(&self, slot: u32) -> Option<(&SubHot, &SubCold)> {
+        let h = self.hot.get(slot as usize)?.as_ref()?;
+        let c = self.cold.get(slot as usize)?.as_ref()?;
+        Some((h, c))
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, slot: u32) -> Option<SubMut<'_>> {
+        let h = self.hot.get_mut(slot as usize)?.as_mut()?;
+        let c = self.cold.get_mut(slot as usize)?.as_mut()?;
+        Some(SubMut { hot: h, cold: c })
+    }
+
+    #[inline]
+    fn get(&self, id: u64) -> Option<(&SubHot, &SubCold)> {
+        let slot = self.slot_of(id)?;
+        let h = self.hot[slot as usize].as_ref()?;
+        let c = self.cold[slot as usize].as_ref()?;
+        Some((h, c))
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u64) -> Option<SubMut<'_>> {
+        let slot = self.slot_of(id)?;
+        let h = self.hot[slot as usize].as_mut()?;
+        let c = self.cold[slot as usize].as_mut()?;
+        Some(SubMut { hot: h, cold: c })
+    }
+
+    #[inline]
+    fn contains_key(&self, id: u64) -> bool {
+        self.slot_of(id).is_some()
+    }
+
+    fn insert(&mut self, id: u64, hot: SubHot, cold: SubCold) -> u32 {
+        let slot = match self.free.pop() {
+            Some(idx) => {
+                self.hot[idx as usize] = Some(hot);
+                self.cold[idx as usize] = Some(cold);
+                idx
+            }
+            None => {
+                let idx = self.hot.len() as u32;
+                self.hot.push(Some(hot));
+                self.cold.push(Some(cold));
+                idx
+            }
+        };
+        self.len += 1;
+        if self.direct_live == 0 && self.overflow.is_empty() {
+            self.direct.clear();
+            self.base = id;
+        }
+        if id >= self.base {
+            let off = (id - self.base) as usize;
+            if off == self.direct.len() && off < Self::DIRECT_CAP {
+                self.direct.push(slot);
+                self.direct_live += 1;
+                return slot;
+            }
+            if off < self.direct.len() {
+                self.direct[off] = slot;
+                self.direct_live += 1;
+                return slot;
+            }
+        }
+        self.overflow.insert(id, slot);
+        slot
+    }
+
+    fn remove(&mut self, id: u64) -> Option<(SubHot, SubCold)> {
+        let slot = if id >= self.base && ((id - self.base) as usize) < self.direct.len() {
+            let off = (id - self.base) as usize;
+            let slot = std::mem::replace(&mut self.direct[off], u32::MAX);
+            if slot == u32::MAX {
+                return None;
+            }
+            self.direct_live -= 1;
+            slot
+        } else {
+            self.overflow.remove(&id)?
+        };
+        self.len -= 1;
+        self.free.push(slot);
+        if self.len == 0 {
+            self.direct.clear();
+        }
+        let h = self.hot[slot as usize].take()?;
+        let c = self.cold[slot as usize].take()?;
+        Some((h, c))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&SubHot, &SubCold)> {
+        self.hot.iter().zip(&self.cold).filter_map(|(h, c)| Some((h.as_ref()?, c.as_ref()?)))
+    }
+}
+
+#[inline]
+fn queue_len(hot: &SubHot, cold: &SubCold) -> usize {
+    usize::from(hot.front.is_some()) + cold.rest.len()
+}
+
+#[inline]
+fn sub_pollable(hot: &SubHot, cold: &SubCold) -> bool {
+    if hot.tail == 0 {
+        hot.front.is_some() || hot.terminal.is_some()
+    } else {
+        queue_len(hot, cold) > hot.tail as usize || hot.terminal.is_some()
+    }
+}
+
+impl SubMut<'_> {
+    #[inline]
+    fn set_phase(&mut self, phase: Phase) {
+        self.hot.flags &= !(FLAG_LIVE | FLAG_DONE | FLAG_RECOVERING);
+        match &phase {
+            Phase::Live => self.hot.flags |= FLAG_LIVE,
+            Phase::Done => self.hot.flags |= FLAG_DONE,
+            Phase::Recovering(_) => self.hot.flags |= FLAG_RECOVERING,
+            _ => {}
+        }
+        self.cold.phase = phase;
+    }
+
+    #[inline]
+    fn queue_len(&self) -> usize {
+        queue_len(self.hot, self.cold)
+    }
+
+    #[inline]
+    fn queue_back(&self) -> Option<&StreamEvent> {
+        self.cold.rest.back().or(self.hot.front.as_ref())
+    }
+
+    #[inline]
+    fn queue_push_back(&mut self, event: StreamEvent) {
+        if self.hot.front.is_none() {
+            self.hot.front = Some(event);
+        } else {
+            self.cold.rest.push_back(event);
+            self.hot.flags |= FLAG_HAS_REST;
+        }
+    }
+
+    #[inline]
+    fn queue_pop_back(&mut self) -> Option<StreamEvent> {
+        if let Some(event) = self.cold.rest.pop_back() {
+            if self.cold.rest.is_empty() {
+                self.hot.flags &= !FLAG_HAS_REST;
+            }
+            Some(event)
+        } else {
+            self.hot.front.take()
+        }
+    }
+
+    fn queue_insert(&mut self, at: usize, event: StreamEvent) {
+        if at == self.queue_len() {
+            self.queue_push_back(event);
+        } else if at == 0 {
+            if let Some(old) = self.hot.front.replace(event) {
+                self.cold.rest.push_front(old);
+                self.hot.flags |= FLAG_HAS_REST;
+            }
+        } else {
+            self.cold.rest.insert(at - 1, event);
+            self.hot.flags |= FLAG_HAS_REST;
+        }
+    }
+
     /// What the branch holds: queued, and in flight to its child.
+    #[inline]
     fn held(&self) -> QueueUsage {
-        let mut held = self.usage;
-        held.add(self.inflight);
+        let mut held = self.hot.usage;
+        held.add(self.cold.inflight);
         held
     }
 
     fn fits(&self, bytes: usize, records: usize, total: &QueueUsage, hub: &HubLimits) -> (bool, bool) {
         let held = self.held();
-        let branch = held.events < self.limits.max_events
-            && held.bytes + bytes <= self.limits.max_bytes
-            && held.records + records <= self.limits.max_records;
+        let branch = held.events < self.hot.limits.max_events
+            && held.bytes + bytes <= self.hot.limits.max_bytes
+            && held.records + records <= self.hot.limits.max_records;
         let global = total.bytes + bytes <= hub.max_queued_bytes && total.records + records <= hub.max_queued_records;
         (branch, global)
     }
@@ -550,16 +874,16 @@ impl Sub {
     /// The only place queue capacity is taken.
     fn enqueue(&mut self, at: usize, event: StreamEvent, total: &mut QueueUsage) {
         let charge = QueueUsage::of(&event);
-        self.usage.add(charge);
+        self.hot.usage.add(charge);
         (total.bytes, total.records) = (total.bytes + charge.bytes, total.records + charge.records);
-        self.queue.insert(at, event);
+        self.queue_insert(at, event);
     }
 
     /// A control event after everything queued, held with the live tail while a replay runs.
     fn push(&mut self, event: StreamEvent) {
-        self.queue.push_back(event);
-        if matches!(self.phase, Phase::Recovering { .. }) {
-            self.tail += 1;
+        self.queue_push_back(event);
+        if matches!(self.cold.phase, Phase::Recovering(_)) {
+            self.hot.tail += 1;
         }
     }
 
@@ -567,8 +891,8 @@ impl Sub {
     /// own in its generation, and a reset when it is past it, where it would skip records, or in another generation
     /// than one held to its own.
     fn moves_to(&self, to: Cursor) -> Result<bool, StreamEvent> {
-        match self.at {
-            Some(at) if self.one_generation && at.generation != to.generation => {
+        match self.hot.at() {
+            Some(at) if self.cold.one_generation && at.generation != to.generation => {
                 Err(StreamEvent::ResetRequired(ResetReason::GenerationChanged))
             }
             Some(at) if at.generation == to.generation && to.sequence > at.sequence => {
@@ -582,8 +906,8 @@ impl Sub {
     /// A positioned `Ready`, unless the subscription is past it.
     fn announce(&mut self, to: Cursor) -> Result<(), StreamEvent> {
         if self.moves_to(to)? {
-            self.at = Some(to);
-            self.unplaced = false;
+            self.hot.set_at(Some(to));
+            self.hot.flags &= !FLAG_UNPLACED;
             self.push(StreamEvent::Ready { start: Some(to) });
         }
         Ok(())
@@ -599,11 +923,13 @@ impl Sub {
         }
         // Not a position for none: the generation it announced would go unannounced.
         let replaced = |s: &Option<Cursor>| start.is_some() || s.is_none();
-        if self.tail == 0 && matches!(self.queue.back(), Some(StreamEvent::Ready { start: s }) if replaced(s)) {
-            self.queue.pop_back();
+        if self.hot.tail == 0 && matches!(self.queue_back(), Some(StreamEvent::Ready { start: s }) if replaced(s)) {
+            self.queue_pop_back();
         }
-        self.at = start.or(self.at);
-        self.unplaced = start.is_none();
+        if start.is_some() {
+            self.hot.set_at(start);
+        }
+        self.hot.set_flag(FLAG_UNPLACED, start.is_none());
         self.push(StreamEvent::Ready { start });
         Ok(())
     }
@@ -611,9 +937,9 @@ impl Sub {
     /// The only place queue capacity is given back.
     fn release(&mut self, event: &StreamEvent, total: &mut QueueUsage) {
         if let Some((bytes, records)) = event.charge() {
-            self.usage.bytes -= bytes;
-            self.usage.records -= records;
-            self.usage.events -= 1;
+            self.hot.usage.bytes -= bytes;
+            self.hot.usage.records -= records;
+            self.hot.usage.events -= 1;
             total.bytes -= bytes;
             total.records -= records;
         }
@@ -624,43 +950,54 @@ impl Sub {
     /// its stream to come back to that position, and is told `CaughtUp` there; a `Live` one is told it at once, and
     /// goes on as any `Live` follower at it.
     fn stop_replay(&mut self, total: &mut QueueUsage) {
-        let Phase::Recovering { next_after, cut, .. } = self.phase else { return };
-        for _ in 0..self.tail {
-            let event = self.queue.pop_back().expect("the tail is queued");
+        let Phase::Recovering(rec) = &self.cold.phase else { return };
+        let (next_after, cut) = (rec.next_after, rec.cut);
+        for _ in 0..self.hot.tail {
+            let event = self.queue_pop_back().expect("the tail is queued");
             self.release(&event, total);
         }
         let given = Cursor { generation: cut.generation, sequence: next_after };
-        let phase = if self.one_generation {
-            Phase::Waiting(Some(given))
+        let phase = if self.cold.one_generation {
+            Phase::WaitingAt(given)
         } else {
-            self.queue.push_back(StreamEvent::CaughtUp { through: given });
+            self.queue_push_back(StreamEvent::CaughtUp { through: given });
             Phase::Live
         };
-        (self.tail, self.at, self.phase) = (0, Some(given), phase);
+        self.hot.tail = 0;
+        self.hot.set_at(Some(given));
+        self.set_phase(phase);
     }
 
     /// Behind the position its stream opened at, which `source` holds from its own on: it is told its own position,
     /// as at an open there, then replays the rest to `cut` and goes on live.
     fn catch_up(&mut self, at: Cursor, cut: Cursor, source: Arc<dyn RecoverySource>) {
         let _ = self.ready(Some(at));
-        self.at = Some(cut);
-        self.phase = Phase::Recovering { next_after: at.sequence, cut, source, with_state: false, waiting: false };
+        self.hot.set_at(Some(cut));
+        self.set_phase(Phase::Recovering(Box::new(Recovering {
+            next_after: at.sequence,
+            cut,
+            source,
+            with_state: false,
+            waiting: false,
+        })));
     }
 
     /// Goes live once the stream is at or past a waiting start.
     fn reach(&mut self, at: u64) {
-        if let Phase::Waiting(Some(after)) = self.phase
+        if let Phase::WaitingAt(after) = self.cold.phase
             && at >= after.sequence
         {
-            (self.at, self.unplaced) = (Some(after), false);
-            self.queue.push_back(StreamEvent::Ready { start: Some(after) });
-            self.queue.push_back(StreamEvent::CaughtUp { through: after });
-            self.phase = Phase::Live;
+            self.hot.set_at(Some(after));
+            self.hot.flags &= !FLAG_UNPLACED;
+            self.queue_push_back(StreamEvent::Ready { start: Some(after) });
+            self.queue_push_back(StreamEvent::CaughtUp { through: after });
+            self.set_phase(Phase::Live);
         }
     }
 
+    #[inline]
     fn pollable(&self) -> bool {
-        self.queue.len() > self.tail || self.terminal.is_some()
+        sub_pollable(self.hot, self.cold)
     }
 
     /// Its first events: `Ready`, the state if it has one, then a replay to `cut` or `CaughtUp` at once.
@@ -671,35 +1008,38 @@ impl Sub {
         replay: Option<(u64, Cursor, Arc<dyn RecoverySource>)>,
         total: &mut QueueUsage,
     ) {
-        self.queue.push_back(StreamEvent::Ready { start });
+        self.queue_push_back(StreamEvent::Ready { start });
         let with_state = snapshot.is_some();
-        self.at = replay.as_ref().map_or(start, |(_, cut, _)| Some(*cut));
+        self.hot.set_at(replay.as_ref().map_or(start, |(_, cut, _)| Some(*cut)));
         if let Some(snapshot) = snapshot {
             self.enqueue(1, StreamEvent::Snapshot(snapshot), total);
         }
-        self.phase = match replay {
+        let phase = match replay {
             Some((next_after, cut, source)) => {
-                Phase::Recovering { next_after, cut, source, with_state, waiting: false }
+                Phase::Recovering(Box::new(Recovering { next_after, cut, source, with_state, waiting: false }))
             }
             None => {
-                self.queue.push_back(StreamEvent::CaughtUp { through: start.unwrap_or_default() });
+                self.queue_push_back(StreamEvent::CaughtUp { through: start.unwrap_or_default() });
                 Phase::Live
             }
         };
+        self.set_phase(phase);
     }
 
     /// `true` when the state still waits with nothing to poll ahead of it and nothing in flight: only the hub's
     /// global room is short, and no poll or discharge of this branch would come to try again.
     fn release_held(&mut self, total: &mut QueueUsage, hub: &HubLimits) -> bool {
-        let Some(s) = self.held.as_ref().filter(|_| !matches!(self.phase, Phase::Recovering { .. })) else {
+        let Some(s) = self.cold.held.as_ref().filter(|_| !matches!(self.cold.phase, Phase::Recovering(_))) else {
             return false;
         };
         if self.fits(s.bytes(), 0, total, hub) == (true, true) {
-            let (at, snapshot) = (self.queue.len(), self.held.take().expect("looked at above"));
+            let at = self.queue_len();
+            let snapshot = self.cold.held.take().expect("looked at above");
+            self.hot.flags &= !FLAG_HAS_HELD;
             self.enqueue(at, StreamEvent::Snapshot(*snapshot), total);
             return false;
         }
-        !self.pollable() && self.inflight == QueueUsage::default()
+        !self.pollable() && self.cold.inflight == QueueUsage::default()
     }
 
     /// Admits a live batch or says how the branch ends.
@@ -710,10 +1050,10 @@ impl Sub {
         hub: &HubLimits,
         coalesced: &mut u64,
     ) -> Result<(), StreamEvent> {
-        if matches!(self.phase, Phase::Snapshot(_)) {
+        if matches!(self.cold.phase, Phase::Snapshot(_)) {
             return Ok(());
         }
-        if let Phase::Waiting(Some(after)) = self.phase {
+        if let Phase::WaitingAt(after) = self.cold.phase {
             self.reach(batch.last());
             return match batch.clone().after(after.sequence) {
                 Some(rest) => self.offer(&rest, total, hub, coalesced),
@@ -724,60 +1064,79 @@ impl Sub {
         // announced.
         let from = Cursor { generation: batch.generation(), sequence: batch.first() - 1 };
         let trimmed;
-        let batch = match self.at {
+        let batch = match self.hot.at() {
             Some(at) if !self.moves_to(from)? => {
                 let Some(rest) = batch.clone().after(at.sequence) else { return Ok(()) };
                 trimmed = rest;
                 &trimmed
             }
             Some(at) if at.generation != from.generation => {
-                self.unplaced = false;
+                self.hot.flags &= !FLAG_UNPLACED;
                 self.push(StreamEvent::Ready { start: Some(from) });
                 batch
             }
             _ => batch,
         };
-        if std::mem::take(&mut self.unplaced) {
+        if self.hot.flags & FLAG_UNPLACED != 0 {
+            self.hot.flags &= !FLAG_UNPLACED;
             self.push(StreamEvent::Ready { start: Some(Cursor { sequence: batch.first() - 1, ..from }) });
         }
-        self.at = Some(batch.cursor());
-        let (branch, global) = self.fits(batch.bytes(), batch.len(), total, hub);
+        self.hot.set_at(Some(batch.cursor()));
+        let (bytes, records) = (batch.bytes(), batch.len());
+        let (branch, global) = self.fits(bytes, records, total, hub);
         if branch && global {
-            let at = self.queue.len();
-            self.enqueue(at, StreamEvent::Batch(batch.clone()), total);
-            if matches!(self.phase, Phase::Recovering { .. }) {
-                self.tail += 1;
+            self.hot.usage.bytes += bytes;
+            self.hot.usage.records += records;
+            self.hot.usage.events += 1;
+            total.bytes += bytes;
+            total.records += records;
+            self.queue_push_back(StreamEvent::Batch(batch.clone()));
+            if matches!(self.cold.phase, Phase::Recovering(_)) {
+                self.hot.tail += 1;
             }
             return Ok(());
         }
-        match self.policy {
+        match self.cold.policy {
             SlowConsumerPolicy::Detach => Err(StreamEvent::End(EndReason::SlowConsumer)),
             SlowConsumerPolicy::Reset => Err(StreamEvent::ResetRequired(ResetReason::SlowConsumer)),
             SlowConsumerPolicy::CoalesceLatest => {
-                for event in std::mem::take(&mut self.queue) {
+                let old_front = self.hot.front.take();
+                let old_rest = std::mem::take(&mut self.cold.rest);
+                self.hot.flags &= !FLAG_HAS_REST;
+                for event in old_front.into_iter().chain(old_rest) {
                     if event.charge().is_some() {
                         self.release(&event, total);
                     } else {
-                        self.queue.push_back(event);
+                        self.queue_push_back(event);
                     }
                 }
-                (self.tail, self.phase) = (0, Phase::Live);
-                if !self.fits(batch.bytes(), batch.len(), total, hub).1 {
+                self.hot.tail = 0;
+                self.set_phase(Phase::Live);
+                if !self.fits(bytes, records, total, hub).1 {
                     return Err(StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
                 }
                 *coalesced += 1;
-                let at = self.queue.len();
-                self.enqueue(at, StreamEvent::Replacement { batch: batch.clone() }, total);
+                self.hot.usage.bytes += bytes;
+                self.hot.usage.records += records;
+                self.hot.usage.events += 1;
+                total.bytes += bytes;
+                total.records += records;
+                self.queue_push_back(StreamEvent::Replacement { batch: batch.clone() });
                 Ok(())
             }
         }
     }
 
     fn end(&mut self, terminal: StreamEvent, total: &mut QueueUsage) {
-        for event in std::mem::take(&mut self.queue) {
-            self.release(&event, total);
-        }
-        (self.tail, self.phase, self.terminal) = (0, Phase::Done, Some(terminal));
+        total.bytes -= self.hot.usage.bytes;
+        total.records -= self.hot.usage.records;
+        self.hot.usage = QueueUsage::default();
+        self.hot.front = None;
+        self.cold.rest.clear();
+        self.hot.flags &= !FLAG_HAS_REST;
+        self.hot.tail = 0;
+        self.hot.terminal = Some(Terminal::from_event(terminal));
+        self.set_phase(Phase::Done);
     }
 }
 
@@ -785,28 +1144,34 @@ impl Sub {
 /// are noted in `crossed` until taken.
 #[derive(Default)]
 struct Demand {
-    counts: BTreeMap<StreamKey, usize>,
+    counts: HashMap<StreamKey, usize, IdHash>,
     watched: BTreeSet<String>,
     crossed: BTreeSet<StreamKey>,
 }
 
 impl Demand {
+    #[inline]
     fn add(&mut self, key: &StreamKey) {
         match self.counts.get_mut(key) {
             Some(count) => *count += 1,
             None => {
                 self.counts.insert(key.clone(), 1);
-                self.cross(key);
+                if !self.watched.is_empty() {
+                    self.cross(key);
+                }
             }
         }
     }
 
+    #[inline]
     fn release(&mut self, key: &StreamKey) {
         if let Some(count) = self.counts.get_mut(key) {
             *count -= 1;
             if *count == 0 {
                 self.counts.remove(key);
-                self.cross(key);
+                if !self.watched.is_empty() {
+                    self.cross(key);
+                }
             }
         }
     }
@@ -842,7 +1207,7 @@ fn publishable<'s>(
 #[expect(clippy::too_many_arguments, reason = "the hub's fields apart from the stream, which the caller has looked up")]
 fn deliver(
     stream: &mut Stream,
-    subs: &mut HashMap<u64, Sub, IdHash>,
+    subs: &mut Subs,
     total: &mut QueueUsage,
     limits: &HubLimits,
     stats: &mut HubStats,
@@ -850,18 +1215,70 @@ fn deliver(
     key: &StreamKey,
     batch: &SequencedBatch,
 ) {
-    stream.cursor = Some(batch.cursor());
+    let next = batch.cursor();
+    let from = Cursor { generation: batch.generation(), sequence: batch.first() - 1 };
+    let (bytes, records) = (batch.bytes(), batch.len());
+    stream.cursor = Some(next);
     stats.published_batches += 1;
-    stats.published_records += batch.len() as u64;
-    stats.published_bytes += batch.bytes() as u64;
-    stream.subscribers.retain(|id| {
-        let sub = subs.get_mut(id).expect("subscribers are live subscriptions");
-        let Err(terminal) = sub.offer(batch, total, limits, &mut stats.coalesced) else { return true };
-        stats.count(&terminal);
-        sub.end(terminal, total);
-        demand.release(key);
-        false
-    });
+    stats.published_records += records as u64;
+    stats.published_bytes += bytes as u64;
+    let sub_count = stream.subscribers.len();
+    let all_global_fit = sub_count > 0
+        && bytes.checked_mul(sub_count).is_some_and(|b| total.bytes.saturating_add(b) <= limits.max_queued_bytes)
+        && records.checked_mul(sub_count).is_some_and(|r| total.records.saturating_add(r) <= limits.max_queued_records);
+    let mut rem_bytes = limits.max_queued_bytes.saturating_sub(total.bytes);
+    let mut rem_records = limits.max_queued_records.saturating_sub(total.records);
+    let mut fast_delivered = 0usize;
+    let mut any_ended = false;
+    for &slot in &stream.subscribers {
+        let hot = subs.hot_mut(slot).expect("subscribers are live subscriptions");
+        if (hot.flags & FAST_DELIVER_MASK) == FAST_DELIVER_WANT
+            && hot.front.is_none()
+            && hot.at_gen == from.generation
+            && hot.at_seq == from.sequence
+            && bytes <= hot.limits.max_bytes
+            && records <= hot.limits.max_records
+            && (all_global_fit || (bytes <= rem_bytes && records <= rem_records))
+        {
+            debug_assert_eq!(hot.usage, QueueUsage::default());
+            hot.at_gen = next.generation;
+            hot.at_seq = next.sequence;
+            hot.usage.bytes = bytes;
+            hot.usage.records = records;
+            hot.usage.events = 1;
+            hot.front = Some(StreamEvent::Batch(batch.clone()));
+            fast_delivered += 1;
+            if !all_global_fit {
+                rem_bytes -= bytes;
+                rem_records -= records;
+            }
+            continue;
+        }
+        if fast_delivered > 0 {
+            total.bytes += fast_delivered * bytes;
+            total.records += fast_delivered * records;
+            fast_delivered = 0;
+        }
+        let mut sub = subs.slot_mut(slot).expect("subscribers are live subscriptions");
+        let res = sub.offer(batch, total, limits, &mut stats.coalesced);
+        if let Err(terminal) = res {
+            stats.count(&terminal);
+            sub.end(terminal, total);
+            demand.release(key);
+            any_ended = true;
+        }
+        if !all_global_fit {
+            rem_bytes = limits.max_queued_bytes.saturating_sub(total.bytes);
+            rem_records = limits.max_queued_records.saturating_sub(total.records);
+        }
+    }
+    if fast_delivered > 0 {
+        total.bytes += fast_delivered * bytes;
+        total.records += fast_delivered * records;
+    }
+    if any_ended {
+        stream.subscribers.retain(|&slot| subs.hot(slot).is_some_and(|h| !h.is_done()));
+    }
 }
 
 pub struct StreamHub<A = AllowAll> {
@@ -869,8 +1286,10 @@ pub struct StreamHub<A = AllowAll> {
     limits: HubLimits,
     // Ordered: iterated while it changes demand, so a run stays reproducible.
     sessions: BTreeMap<Arc<str>, Session>,
+    /// Fast pointer-identity cache for the primary session (e.g., the node's local publisher session).
+    cached_session: Option<(Arc<str>, u128)>,
     streams: HashMap<StreamKey, Stream, IdHash>,
-    subs: HashMap<u64, Sub, IdHash>,
+    subs: Subs,
     demand: Demand,
     /// Followers of a closed key, waiting for it to be opened again.
     parked: BTreeMap<StreamKey, Vec<u64>>,
@@ -904,8 +1323,9 @@ impl<A: Authorizer> StreamHub<A> {
             authorizer,
             limits,
             sessions: BTreeMap::new(),
+            cached_session: None,
             streams: HashMap::default(),
-            subs: HashMap::default(),
+            subs: Subs::new(),
             demand: Demand::default(),
             parked: BTreeMap::new(),
             namespace_subs: BTreeMap::new(),
@@ -949,25 +1369,40 @@ impl<A: Authorizer> StreamHub<A> {
         self.sessions.get(&peer.node).filter(|s| s.incarnation == peer.incarnation).ok_or(StreamError::StaleSession)
     }
 
+    #[inline]
+    fn has_session(&self, peer: &PeerId) -> bool {
+        if let Some((node, incarnation)) = &self.cached_session
+            && *incarnation == peer.incarnation
+            && Arc::ptr_eq(node, &peer.node)
+        {
+            return true;
+        }
+        self.sessions.get(&peer.node).is_some_and(|s| s.incarnation == peer.incarnation)
+    }
+
+    #[inline]
     pub(crate) fn allowed(&self, peer: &PeerId, key: &StreamKey, access: Access) -> Result<(), StreamError> {
-        self.session(peer)?;
+        if !self.has_session(peer) {
+            return Err(StreamError::StaleSession);
+        }
         if self.authorizer.authorize(peer, key, access) { Ok(()) } else { Err(StreamError::Forbidden) }
     }
 
     fn terminate(&mut self, id: u64, terminal: StreamEvent) {
-        let Some(sub) = self.subs.get_mut(&id).filter(|s| s.terminal.is_none() && !matches!(s.phase, Phase::Done))
-        else {
+        let Some(slot) = self.subs.slot_of(id) else { return };
+        let Some(mut sub) = self.subs.slot_mut(slot).filter(|s| s.hot.terminal.is_none() && !s.hot.is_done()) else {
             return;
         };
         self.stats.count(&terminal);
         sub.end(terminal, &mut self.total);
-        self.demand.release(&sub.key);
-        if let Some(stream) = self.streams.get_mut(&sub.key) {
-            stream.subscribers.retain(|s| *s != id);
-        } else if let Some(parked) = self.parked.get_mut(&sub.key) {
+        let key = &sub.cold.key;
+        self.demand.release(key);
+        if let Some(stream) = self.streams.get_mut(key) {
+            stream.subscribers.retain(|s| *s != slot);
+        } else if let Some(parked) = self.parked.get_mut(key) {
             parked.retain(|s| *s != id);
             if parked.is_empty() {
-                self.parked.remove(&sub.key);
+                self.parked.remove(key);
             }
         }
     }
@@ -976,12 +1411,14 @@ impl<A: Authorizer> StreamHub<A> {
     /// parked for it to be opened again when `terminal` is an `End`.
     fn terminate_key(&mut self, key: &StreamKey, terminal: StreamEvent) {
         let Some(stream) = self.streams.get_mut(key) else { return };
-        let (ids, start) = (std::mem::take(&mut stream.subscribers), stream.cursor);
-        for id in ids {
-            let Some(sub) = self.subs.get_mut(&id).filter(|s| s.follow) else {
+        let (slots, start) = (std::mem::take(&mut stream.subscribers), stream.cursor);
+        for slot in slots {
+            let Some(mut sub) = self.subs.slot_mut(slot) else { continue };
+            let id = sub.cold.id;
+            if !sub.cold.follow {
                 self.terminate(id, terminal.clone());
                 continue;
-            };
+            }
             sub.stop_replay(&mut self.total);
             if matches!(terminal, StreamEvent::End(_)) {
                 self.parked.entry(key.clone()).or_default().push(id);
@@ -989,20 +1426,16 @@ impl<A: Authorizer> StreamHub<A> {
                 self.terminate(id, reset);
             } else {
                 self.stats.count(&terminal);
-                self.streams.get_mut(key).expect("looked up above").subscribers.push(id);
+                self.streams.get_mut(key).expect("looked up above").subscribers.push(slot);
             }
         }
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "IdHash hashes an id the same in every process, so the same calls give the same order"
-    )]
-    fn ids_where(&self, pick: impl Fn(&Sub) -> bool) -> Vec<u64> {
-        self.subs.iter().filter(|(_, s)| pick(s)).map(|(id, _)| *id).collect()
+    fn ids_where(&self, pick: impl Fn(&SubHot, &SubCold) -> bool) -> Vec<u64> {
+        self.subs.iter().filter(|(h, c)| pick(h, c)).map(|(_, c)| c.id).collect()
     }
 
-    fn terminate_where(&mut self, terminal: StreamEvent, pick: impl Fn(&Sub) -> bool) {
+    fn terminate_where(&mut self, terminal: StreamEvent, pick: impl Fn(&SubHot, &SubCold) -> bool) {
         for id in self.ids_where(pick) {
             self.terminate(id, terminal.clone());
         }
@@ -1010,7 +1443,10 @@ impl<A: Authorizer> StreamHub<A> {
 
     fn close_session(&mut self, peer: &str, reason: EndReason) {
         let Some(session) = self.sessions.remove(peer) else { return };
-        self.terminate_where(StreamEvent::End(reason), |s| *s.peer.node == *peer);
+        if self.cached_session.as_ref().is_some_and(|(node, _)| &**node == peer) {
+            self.cached_session = None;
+        }
+        self.terminate_where(StreamEvent::End(reason), |_, c| *c.peer.node == *peer);
         for key in &session.interests {
             self.demand.release(key);
         }
@@ -1031,6 +1467,9 @@ impl<A: Authorizer> StreamHub<A> {
         }
         let session = Session { incarnation: peer.incarnation, revision: 0, interests: BTreeSet::new() };
         self.sessions.insert(peer.node.clone(), session);
+        if self.cached_session.is_none() {
+            self.cached_session = Some((peer.node.clone(), peer.incarnation));
+        }
         Ok(())
     }
 
@@ -1044,11 +1483,11 @@ impl<A: Authorizer> StreamHub<A> {
     /// every interest it no longer permits. Events already polled cannot be recalled.
     pub fn update_authorizer(&mut self, change: impl FnOnce(&mut A)) {
         change(&mut self.authorizer);
-        let revoked = self.ids_where(|s| {
+        let revoked = self.ids_where(|_, s| {
             let ok = |access| self.authorizer.authorize(&s.peer, &s.key, access);
-            let recovering = match s.phase {
-                Phase::Recovering { with_state, .. } => ok(Access::Replay) && (!with_state || ok(Access::Snapshot)),
-                Phase::Waiting(_) => ok(Access::Replay),
+            let recovering = match &s.phase {
+                Phase::Recovering(rec) => ok(Access::Replay) && (!rec.with_state || ok(Access::Snapshot)),
+                Phase::WaitingAny | Phase::WaitingAt(_) => ok(Access::Replay),
                 Phase::Snapshot(_) => ok(Access::Replay) && ok(Access::Snapshot),
                 _ => true,
             };
@@ -1115,7 +1554,7 @@ impl<A: Authorizer> StreamHub<A> {
     /// relay.
     fn behind(
         &self,
-        sub: &Sub,
+        sub: &SubCold,
         at: Option<Cursor>,
         cut: Option<Cursor>,
         source: Option<&Arc<dyn RecoverySource>>,
@@ -1152,17 +1591,18 @@ impl<A: Authorizer> StreamHub<A> {
         let parked = self.parked.remove(key).unwrap_or_default();
         let mut subscribers = Vec::with_capacity(parked.len());
         for id in parked {
-            let replay = self.subs.get(&id).and_then(|sub| self.behind(sub, sub.at, cursor, source.as_ref()));
-            let Some(sub) = self.subs.get_mut(&id) else { continue };
-            if sub.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
+            let Some(slot) = self.subs.slot_of(id) else { continue };
+            let replay = self.subs.slot(slot).and_then(|(h, c)| self.behind(c, h.at(), cursor, source.as_ref()));
+            let Some(mut sub) = self.subs.slot_mut(slot) else { continue };
+            if sub.cold.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
                 self.terminate(id, StreamEvent::End(EndReason::Unsubscribed));
             } else if let Some((at, cut, source)) = replay {
                 sub.catch_up(at, cut, source);
-                subscribers.push(id);
+                subscribers.push(slot);
             } else if let Err(reset) = sub.ready(cursor) {
                 self.terminate(id, reset);
             } else {
-                subscribers.push(id);
+                subscribers.push(slot);
             }
         }
         let state = cursor.and(compacted(policy).map(MemoryState::new));
@@ -1222,21 +1662,23 @@ impl<A: Authorizer> StreamHub<A> {
             let _ = state.apply(latest, &mut |_| Ok(()));
         }
         (stream.cursor, stream.policy, stream.relay, stream.state) = (Some(cursor), policy, false, state);
-        for id in stream.subscribers.clone() {
-            let Some(sub) = self.subs.get(&id) else { continue };
+        for slot in stream.subscribers.clone() {
+            let Some((h, c)) = self.subs.slot(slot) else { continue };
+            let id = c.id;
             // A start waiting for a position replays from its own, as a subscribe after the open would.
-            let (from, waiting) = match sub.phase {
-                Phase::Live => (sub.at, false),
-                Phase::Waiting(after) => (Some(after.unwrap_or(Cursor { sequence: 0, ..cursor })), true),
+            let (from, waiting) = match c.phase {
+                Phase::Live => (h.at(), false),
+                Phase::WaitingAny => (Some(Cursor { sequence: 0, ..cursor }), true),
+                Phase::WaitingAt(after) => (Some(after), true),
                 _ => (None, false),
             };
-            let replay = self.behind(sub, from, Some(cursor), source.as_ref());
-            let sub = self.subs.get_mut(&id).expect("looked up above");
+            let replay = self.behind(c, from, Some(cursor), source.as_ref());
+            let mut sub = self.subs.slot_mut(slot).expect("looked up above");
             // One waiting for the state replays what follows it from the open's history, not the one it came in with.
-            if let (Phase::Snapshot(held), Some(source)) = (&mut sub.phase, &source) {
+            if let (Phase::Snapshot(held), Some(source)) = (&mut sub.cold.phase, &source) {
                 *held = Some(source.clone());
             }
-            if sub.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
+            if sub.cold.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
                 self.terminate(id, StreamEvent::End(EndReason::Unsubscribed));
             } else if let Some((at, cut, source)) = replay {
                 if waiting {
@@ -1247,7 +1689,7 @@ impl<A: Authorizer> StreamHub<A> {
             }
         }
         self.position(key, cursor, true);
-        let snapshot = self.streams.get(key).and_then(Stream::snapshot).expect("positioned above");
+        let snapshot = self.streams.get_mut(key).and_then(Stream::snapshot).expect("positioned above");
         self.accept_snapshot(publisher, key, snapshot)
     }
 
@@ -1256,43 +1698,46 @@ impl<A: Authorizer> StreamHub<A> {
     fn position(&mut self, key: &StreamKey, at: Cursor, announced: bool) {
         let Some(stream) = self.streams.get_mut(key) else { return };
         // Taken out while the reset are ended, so each end finds no list to search.
-        let mut ids = std::mem::take(&mut stream.subscribers);
+        let mut slots = std::mem::take(&mut stream.subscribers);
         let mut reset = Vec::new();
-        ids.retain(|&id| {
-            let Some(sub) = self.subs.get_mut(&id) else { return true };
-            let terminal = match sub.phase {
-                Phase::Waiting(after) => {
-                    let after = after.unwrap_or(Cursor { sequence: 0, ..at });
+        slots.retain(|&slot| {
+            let Some(mut sub) = self.subs.slot_mut(slot) else { return true };
+            let terminal = match sub.cold.phase {
+                Phase::WaitingAny | Phase::WaitingAt(_) => {
+                    let after = match sub.cold.phase {
+                        Phase::WaitingAt(after) => after,
+                        _ => Cursor { sequence: 0, ..at },
+                    };
                     if after.generation != at.generation {
                         StreamEvent::ResetRequired(ResetReason::GenerationChanged)
                     } else if after.sequence < at.sequence {
                         StreamEvent::ResetRequired(ResetReason::HistoryUnavailable)
                     } else {
-                        sub.phase = Phase::Waiting(Some(after));
+                        sub.set_phase(Phase::WaitingAt(after));
                         sub.reach(at.sequence);
                         return true;
                     }
                 }
                 // Waits for the state, or was told its position as its replay began.
-                Phase::Snapshot(_) | Phase::Recovering { .. } => return true,
+                Phase::Snapshot(_) | Phase::Recovering(_) => return true,
                 _ if !announced => return true,
                 _ => match sub.announce(at) {
                     Ok(()) => return true,
                     Err(terminal) => terminal,
                 },
             };
-            reset.push((id, terminal));
+            reset.push((sub.cold.id, terminal));
             false
         });
         for (id, terminal) in reset {
             self.terminate(id, terminal);
         }
-        self.streams.get_mut(key).expect("looked up above").subscribers = ids;
+        self.streams.get_mut(key).expect("looked up above").subscribers = slots;
     }
 
     /// Tells a follower [`StreamEvent::OriginLost`]; it keeps its position.
     pub(crate) fn origin_lost(&mut self, id: u64) {
-        if let Some(sub) = self.subs.get_mut(&id).filter(|s| s.follow) {
+        if let Some(mut sub) = self.subs.get_mut(id).filter(|s| s.cold.follow) {
             sub.push(StreamEvent::OriginLost);
         }
     }
@@ -1426,45 +1871,61 @@ impl<A: Authorizer> StreamHub<A> {
     /// The relay entry point: admits records that already carry origin positions. Overlap with
     /// published positions is dropped by position, not content; a gap fails without mutation.
     /// Returns what was new, if anything.
-    #[expect(
-        clippy::result_large_err,
-        reason = "a batch is 80 bytes with its trace context, and a rejected one goes back whole, as publish's do"
-    )]
     pub fn accept_batch(
         &mut self,
         publisher: &PeerId,
         key: &StreamKey,
         batch: SequencedBatch,
     ) -> Result<Option<SequencedBatch>, PublishError<SequencedBatch>> {
-        let check = || {
-            self.allowed(publisher, key, Access::Publish)?;
-            if batch.len() > self.limits.max_batch_records || batch.bytes() > self.limits.max_batch_bytes {
+        self.accept_relay_batch(publisher, key, batch).map(|(fresh, _)| fresh)
+    }
+
+    /// As [`accept_batch`](Self::accept_batch), also reporting whether the relay stream took its first cursor from this
+    /// batch so callers can adopt the stream's ring without a second hub lookup.
+    pub(crate) fn accept_relay_batch(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        batch: SequencedBatch,
+    ) -> Result<(Option<SequencedBatch>, bool), PublishError<SequencedBatch>> {
+        let allowed = self.allowed(publisher, key, Access::Publish);
+        let Self { streams, subs, total, limits, stats, demand, .. } = self;
+        let checked = (|| -> Result<(&mut Stream, u64, bool), StreamError> {
+            allowed?;
+            if batch.len() > limits.max_batch_records || batch.bytes() > limits.max_batch_bytes {
                 return Err(StreamError::LimitExceeded);
             }
-            let stream = self.streams.get(key).ok_or(StreamError::UnknownStream)?;
+            let stream = streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
             if stream.policy == DeliveryPolicy::ReplaceableState && batch.len() != 1 {
                 return Err(RecoveryError::InvalidBatch.into());
             }
-            let Some(cursor) = stream.cursor else { return Ok(batch.first() - 1) };
+            let Some(cursor) = stream.cursor else { return Ok((stream, batch.first() - 1, false)) };
             if batch.generation() != cursor.generation {
                 return Err(RecoveryError::GenerationMismatch.into());
             }
             if batch.first() > cursor.sequence + 1 {
                 return Err(RecoveryError::Gap { expected: cursor.sequence + 1, actual: batch.first() }.into());
             }
-            Ok(cursor.sequence)
-        };
-        let published = match check() {
-            Ok(published) => published,
+            Ok((stream, cursor.sequence, true))
+        })();
+        let (stream, published, had_cursor) = match checked {
+            Ok(ok) => ok,
             Err(error) => {
-                self.stats.publish_rejected += 1;
+                stats.publish_rejected += 1;
                 return Err(PublishError { error, returned: batch });
             }
         };
-        if self.cursor(key) == Ok(None) {
-            self.position(key, Cursor { generation: batch.generation(), sequence: published }, false);
-        }
         let offered = batch.len();
+        if had_cursor {
+            let fresh = batch.after(published);
+            stats.duplicate_records += (offered - fresh.as_ref().map_or(0, SequencedBatch::len)) as u64;
+            if let Some(batch) = &fresh {
+                deliver(stream, subs, total, limits, stats, demand, key, batch);
+                self.check();
+            }
+            return Ok((fresh, false));
+        }
+        self.position(key, Cursor { generation: batch.generation(), sequence: published }, false);
         let fresh = batch.after(published);
         self.stats.duplicate_records += (offered - fresh.as_ref().map_or(0, SequencedBatch::len)) as u64;
         if let Some(batch) = &fresh {
@@ -1473,7 +1934,7 @@ impl<A: Authorizer> StreamHub<A> {
             deliver(stream, subs, total, limits, stats, demand, key, batch);
             self.check();
         }
-        Ok(fresh)
+        Ok((fresh, true))
     }
 
     /// The cut is the stream cursor now; live batches after it are retained from this call on.
@@ -1536,6 +1997,7 @@ impl<A: Authorizer> StreamHub<A> {
         if counted && self.namespace_subs.get(key.namespace()).is_some_and(|(max, held)| held >= max) {
             return Err(self.refuse(key, NamespaceLimit::Subscriptions, None));
         }
+        let stream = self.streams.get_mut(key).expect("checked above");
         let cut = stream.cursor;
         // A relay holds no state: the subscriber waits for the one its parent sends.
         let pending = (asked == StartPosition::SnapshotThenLive && stream.relay).then(|| source.clone());
@@ -1546,21 +2008,26 @@ impl<A: Authorizer> StreamHub<A> {
             }
             _ => false,
         };
-        let mut sub = Sub {
+        let mut hot = SubHot {
+            front: None,
+            at_gen: 0,
+            at_seq: 0,
+            usage: QueueUsage::default(),
+            limits: l,
+            tail: 0,
+            terminal: None,
+            flags: FLAG_LIVE,
+        };
+        let mut cold = SubCold {
+            id: 0,
             peer: peer.clone(),
             key: key.clone(),
             policy: options.slow_consumer,
-            limits: l,
-            queue: VecDeque::new(),
-            tail: 0,
-            usage: QueueUsage::default(),
+            rest: VecDeque::new(),
             inflight: QueueUsage::default(),
             phase: Phase::Live,
-            terminal: None,
             follow: follow || one_generation,
             one_generation,
-            unplaced: false,
-            at: None,
             awaits_state: false,
             held: None,
         };
@@ -1599,23 +2066,30 @@ impl<A: Authorizer> StreamHub<A> {
         };
         let id = self.next_subscription;
         self.next_subscription = id.checked_add(1).ok_or(StreamError::LimitExceeded)?;
+        cold.id = id;
         // Nothing can fail from here on, so nothing charged below can leak.
-        if let Some(source) = pending {
-            sub.phase = Phase::Snapshot(source);
-        } else if waiting {
-            let after = match asked {
-                StartPosition::After(after) => Some(after),
-                _ => None,
-            };
-            sub.phase = Phase::Waiting(after);
-            // Its own position until the stream reaches it, so a new generation before then ends it.
-            sub.at = after.filter(|_| one_generation);
-        } else {
-            sub.begin(start, snapshot, recovering, &mut self.total);
+        {
+            let mut sub = SubMut { hot: &mut hot, cold: &mut cold };
+            if let Some(source) = pending {
+                sub.set_phase(Phase::Snapshot(source));
+            } else if waiting {
+                match asked {
+                    StartPosition::After(after) => {
+                        sub.set_phase(Phase::WaitingAt(after));
+                        // Its own position until the stream reaches it, so a new generation before then ends it.
+                        sub.hot.set_at(one_generation.then_some(after));
+                    }
+                    _ => {
+                        sub.set_phase(Phase::WaitingAny);
+                    }
+                }
+            } else {
+                sub.begin(start, snapshot, recovering, &mut self.total);
+            }
         }
         self.demand.add(key);
-        self.streams.get_mut(key).expect("looked up above").subscribers.push(id);
-        self.subs.insert(id, sub);
+        let slot = self.subs.insert(id, hot, cold);
+        self.streams.get_mut(key).expect("looked up above").subscribers.push(slot);
         if let Some((_, held)) = self.namespace_subs.get_mut(key.namespace()).filter(|_| counted) {
             *held += 1;
         }
@@ -1641,10 +2115,11 @@ impl<A: Authorizer> StreamHub<A> {
         if through.sequence > cut.sequence {
             return Err(RecoveryError::InvalidSnapshot.into());
         }
-        for id in stream.subscribers.clone() {
-            let Some(sub) = self.subs.get_mut(&id) else { continue };
-            let Phase::Snapshot(source) = &sub.phase else {
-                if sub.awaits_state {
+        for slot in stream.subscribers.clone() {
+            let Some(mut sub) = self.subs.slot_mut(slot) else { continue };
+            let id = sub.cold.id;
+            let Phase::Snapshot(source) = &sub.cold.phase else {
+                if sub.cold.awaits_state {
                     self.send_snapshot(id, &snapshot);
                 }
                 continue;
@@ -1681,10 +2156,10 @@ impl<A: Authorizer> StreamHub<A> {
     /// A branch asks for the state. An origin sends it now, after every record it covers; a relay has none and
     /// answers `true`: the branch gets the next one [`accept_snapshot`](Self::accept_snapshot) takes.
     pub(crate) fn want_snapshot(&mut self, id: u64) -> bool {
-        let Some(sub) = self.subs.get_mut(&id) else { return false };
-        let Some(stream) = self.streams.get(&sub.key) else { return false };
+        let Some(sub) = self.subs.get_mut(id) else { return false };
+        let Some(stream) = self.streams.get_mut(&sub.cold.key) else { return false };
         if stream.relay {
-            sub.awaits_state = true;
+            sub.cold.awaits_state = true;
             return true;
         }
         if let Some(snapshot) = stream.snapshot() {
@@ -1696,12 +2171,13 @@ impl<A: Authorizer> StreamHub<A> {
 
     /// Behind every record the branch holds or replays: the child continues it from its own ring.
     fn send_snapshot(&mut self, id: u64, snapshot: &Snapshot) {
-        let Some(sub) = self.subs.get_mut(&id) else { return };
-        sub.awaits_state = false;
-        if snapshot.bytes() > sub.limits.max_bytes || snapshot.bytes() > self.limits.max_queued_bytes {
+        let Some(mut sub) = self.subs.get_mut(id) else { return };
+        sub.cold.awaits_state = false;
+        if snapshot.bytes() > sub.hot.limits.max_bytes || snapshot.bytes() > self.limits.max_queued_bytes {
             return self.terminate(id, StreamEvent::End(EndReason::SlowConsumer));
         }
-        sub.held = Some(Box::new(snapshot.clone()));
+        sub.cold.held = Some(Box::new(snapshot.clone()));
+        sub.hot.flags |= FLAG_HAS_HELD;
         if sub.release_held(&mut self.total, &self.limits) {
             self.terminate(id, StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
         }
@@ -1709,32 +2185,35 @@ impl<A: Authorizer> StreamHub<A> {
 
     /// Ends every subscription on this node waiting for the key's state, branches included: the state cannot reach it.
     pub(crate) fn end_state_waits(&mut self, key: &StreamKey, reason: EndReason) {
-        let waits = |s: &Sub| s.key == *key && (s.awaits_state || matches!(s.phase, Phase::Snapshot(_)));
+        let waits =
+            |_: &SubHot, s: &SubCold| s.key == *key && (s.awaits_state || matches!(s.phase, Phase::Snapshot(_)));
         self.terminate_where(StreamEvent::End(reason), waits);
     }
 
     /// One bounded read from the subscription's source. Loop it, polling in between.
     pub fn drive_recovery(&mut self, id: u64, bounds: ReadBounds) -> Result<RecoveryProgress, StreamError> {
         let limits = self.limits;
-        let sub = self.subs.get_mut(&id).ok_or(StreamError::UnknownSubscription)?;
-        let (next_after, cut, source) = match &sub.phase {
-            Phase::Recovering { waiting: true, .. } => return Err(RecoveryError::Pending.into()),
-            Phase::Recovering { next_after, cut, source, .. } => (*next_after, *cut, source.clone()),
+        let mut sub = self.subs.get_mut(id).ok_or(StreamError::UnknownSubscription)?;
+        let (next_after, cut, source) = match &sub.cold.phase {
+            Phase::Recovering(rec) if rec.waiting => return Err(RecoveryError::Pending.into()),
+            Phase::Recovering(rec) => (rec.next_after, rec.cut, rec.source.clone()),
             Phase::Live => return Ok(RecoveryProgress::Live),
-            Phase::Waiting(_) | Phase::Snapshot(_) | Phase::Done => return Err(StreamError::NotRecovering),
+            Phase::WaitingAny | Phase::WaitingAt(_) | Phase::Snapshot(_) | Phase::Done => {
+                return Err(StreamError::NotRecovering);
+            }
         };
         let (room, held) = (|used: usize, max: usize| max.saturating_sub(used), sub.held());
-        let own = (room(held.records, sub.limits.max_records), room(held.bytes, sub.limits.max_bytes));
+        let own = (room(held.records, sub.hot.limits.max_records), room(held.bytes, sub.hot.limits.max_bytes));
         let branch = ReadBounds {
             max_records: own.0.min(bounds.max_records).min(limits.max_batch_records),
             max_bytes: own.1.min(bounds.max_bytes).min(limits.max_batch_bytes),
         };
         // Only the live tail is left, held until this replay ends: no poll and no child's answer frees the branch.
-        let stuck = sub.queue.len() <= sub.tail && sub.inflight == QueueUsage::default();
-        if branch.max_records == 0 || branch.max_bytes == 0 || held.events >= sub.limits.max_events {
+        let stuck = sub.queue_len() <= sub.hot.tail as usize && sub.cold.inflight == QueueUsage::default();
+        if branch.max_records == 0 || branch.max_bytes == 0 || held.events >= sub.hot.limits.max_events {
             self.stats.recovery_blocked += 1;
             // Its own limits, not the node's pool: the reset of a subscriber too slow for them.
-            if stuck && (own.0 == 0 || own.1 == 0 || held.events >= sub.limits.max_events) {
+            if stuck && (own.0 == 0 || own.1 == 0 || held.events >= sub.hot.limits.max_events) {
                 self.terminate(id, StreamEvent::ResetRequired(ResetReason::SlowConsumer));
             }
             return Ok(RecoveryProgress::Blocked);
@@ -1747,17 +2226,17 @@ impl<A: Authorizer> StreamHub<A> {
             self.stats.recovery_blocked += 1;
             // Waiting would deadlock when retained live batches hold every credit and this
             // branch has nothing to poll that would free one.
-            if sub.queue.len() <= sub.tail {
+            if sub.queue_len() <= sub.hot.tail as usize {
                 self.terminate(id, StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
             }
             return Ok(RecoveryProgress::Blocked);
         }
         let after = Cursor { generation: cut.generation, sequence: next_after };
-        let pages = match source.read_after(&sub.key, after, cut.sequence, bounds) {
+        let mut pages = match source.read_after(&sub.cold.key, after, cut.sequence, bounds) {
             Ok(pages) => pages,
             Err(RecoveryError::LimitExceeded) => {
                 // A branch bounded only by its own size never holds the next record when it is empty, or stuck.
-                if (held.events == 0 && bounds.max_bytes == sub.limits.max_bytes)
+                if (held.events == 0 && bounds.max_bytes == sub.hot.limits.max_bytes)
                     || (stuck && bounds.max_bytes == own.1)
                 {
                     self.terminate(id, StreamEvent::ResetRequired(ResetReason::SlowConsumer));
@@ -1765,8 +2244,8 @@ impl<A: Authorizer> StreamHub<A> {
                 return Err(RecoveryError::LimitExceeded.into());
             }
             Err(RecoveryError::Pending) => {
-                if let Phase::Recovering { waiting, .. } = &mut sub.phase {
-                    *waiting = true;
+                if let Phase::Recovering(rec) = &mut sub.cold.phase {
+                    rec.waiting = true;
                 }
                 return Err(RecoveryError::Pending.into());
             }
@@ -1780,44 +2259,73 @@ impl<A: Authorizer> StreamHub<A> {
                 return Err(error.into());
             }
         };
-        let (mut records, mut reached, mut fault) = (Vec::new(), next_after, None);
-        for page in pages {
-            let Some(page) = page.after(reached) else { continue };
-            if page.generation() != cut.generation || page.last() > cut.sequence {
+        // Fast path for the common single-page source: reuse its `SequencedBatch` directly without re-copying records.
+        let batch_result: Result<(SequencedBatch, u64), ResetReason> = if pages.len() == 1 {
+            let page = pages.pop().expect("len checked");
+            match page.after(next_after) {
+                None => Err(ResetReason::HistoryUnavailable),
+                Some(page) if page.generation() != cut.generation || page.last() > cut.sequence => {
+                    Err(ResetReason::InvalidRecovery)
+                }
+                Some(page) if page.first() != next_after + 1 => Err(ResetReason::Gap),
+                Some(page) if page.len() > bounds.max_records || page.bytes() > bounds.max_bytes => {
+                    Err(ResetReason::InvalidRecovery)
+                }
+                Some(page) => {
+                    let reached = page.last();
+                    Ok((page, reached))
+                }
+            }
+        } else {
+            let (mut records, mut reached, mut fault) = (Vec::new(), next_after, None);
+            for page in pages {
+                let Some(page) = page.after(reached) else { continue };
+                if page.generation() != cut.generation || page.last() > cut.sequence {
+                    fault = Some(ResetReason::InvalidRecovery);
+                } else if page.first() != reached + 1 {
+                    fault = Some(ResetReason::Gap);
+                }
+                if fault.is_some() {
+                    break;
+                }
+                reached = page.last();
+                records.extend_from_slice(page.records());
+            }
+            let bytes: usize = records.iter().map(Payload::len).sum();
+            if fault.is_none() && (records.len() > bounds.max_records || bytes > bounds.max_bytes) {
                 fault = Some(ResetReason::InvalidRecovery);
-            } else if page.first() != reached + 1 {
-                fault = Some(ResetReason::Gap);
             }
-            if fault.is_some() {
-                break;
+            if fault.is_none() && records.is_empty() {
+                fault = Some(ResetReason::HistoryUnavailable);
             }
-            reached = page.last();
-            records.extend_from_slice(page.records());
-        }
-        let bytes: usize = records.iter().map(Payload::len).sum();
-        if fault.is_none() && (records.len() > bounds.max_records || bytes > bounds.max_bytes) {
-            fault = Some(ResetReason::InvalidRecovery);
-        }
-        if fault.is_none() && records.is_empty() {
-            fault = Some(ResetReason::HistoryUnavailable);
-        }
-        if let Some(reason) = fault {
-            self.terminate(id, StreamEvent::ResetRequired(reason));
-            return Ok(RecoveryProgress::Blocked);
-        }
-        self.stats.replayed_records += records.len() as u64;
-        let batch = SequencedBatch::new(cut.generation, next_after + 1, records).expect("non-empty and within the cut");
-        let at = sub.queue.len() - sub.tail;
+            match fault {
+                Some(reason) => Err(reason),
+                None => Ok((
+                    SequencedBatch::new(cut.generation, next_after + 1, records).expect("non-empty and within the cut"),
+                    reached,
+                )),
+            }
+        };
+        let (batch, reached) = match batch_result {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.terminate(id, StreamEvent::ResetRequired(reason));
+                return Ok(RecoveryProgress::Blocked);
+            }
+        };
+        self.stats.replayed_records += batch.len() as u64;
+        let at = sub.queue_len() - sub.hot.tail as usize;
         sub.enqueue(at, StreamEvent::Batch(batch), &mut self.total);
         let progress = if reached == cut.sequence {
-            sub.queue.insert(at + 1, StreamEvent::CaughtUp { through: cut });
-            (sub.tail, sub.phase) = (0, Phase::Live);
+            sub.queue_insert(at + 1, StreamEvent::CaughtUp { through: cut });
+            sub.hot.tail = 0;
+            sub.set_phase(Phase::Live);
             // CaughtUp is queued ahead of it, so it is never stuck here.
             sub.release_held(&mut self.total, &limits);
             RecoveryProgress::CaughtUp(cut)
         } else {
-            if let Phase::Recovering { next_after, .. } = &mut sub.phase {
-                *next_after = reached;
+            if let Phase::Recovering(rec) = &mut sub.cold.phase {
+                rec.next_after = reached;
             }
             RecoveryProgress::Advanced(Cursor { generation: cut.generation, sequence: reached })
         };
@@ -1827,14 +2335,53 @@ impl<A: Authorizer> StreamHub<A> {
 
     /// Hands the next event to the host and releases its queue capacity. Polling the terminal
     /// event removes the subscription; after that, and for unknown ids, this is `None`.
+    #[inline]
     pub fn poll(&mut self, id: u64) -> Option<StreamEvent> {
-        self.take(id, false).map(|(event, _)| event)
+        self.take(id, false).map(|(event, _, _)| event)
+    }
+
+    /// Single-lookup fast path for local polling when the subscription is neither recovering nor ended.
+    /// Returns `Err(())` when the caller must run recovery or handle termination cleanup.
+    #[inline]
+    pub(crate) fn poll_if_live(&mut self, id: u64) -> Result<Option<StreamEvent>, ()> {
+        let Some(slot) = self.subs.slot_of(id) else { return Ok(None) };
+        let Some(hot) = self.subs.hot_mut(slot) else { return Ok(None) };
+        if (hot.flags & (FLAG_RECOVERING | FLAG_DONE)) != 0 {
+            return Err(());
+        }
+        if hot.front.is_none() && hot.terminal.is_none() {
+            return Ok(None);
+        }
+        if (hot.flags & FAST_POLL_MASK) == 0
+            && hot.tail == 0
+            && let Some(event) = hot.front.take()
+        {
+            debug_assert_eq!(hot.usage, QueueUsage::of(&event));
+            if hot.usage.events != 0 {
+                let bytes = hot.usage.bytes;
+                let records = hot.usage.records;
+                hot.usage = QueueUsage::default();
+                self.total.bytes -= bytes;
+                self.total.records -= records;
+                self.stats.delivered_bytes += bytes as u64;
+                self.stats.delivered_records += records as u64;
+            }
+            return Ok(Some(event));
+        }
+        Ok(self.take_slot(slot, id, false).map(|(event, _, _)| event))
     }
 
     /// As [`poll`](Self::poll), but the event's charge stays on the branch, as in flight, until
     /// [`discharge`](Self::discharge) gives it back: the branch's limits count what its child has not applied. The
     /// hub's total does not.
+    #[inline]
     pub fn poll_charged(&mut self, id: u64) -> Option<(StreamEvent, QueueUsage)> {
+        self.take(id, true).map(|(event, charge, _)| (event, charge))
+    }
+
+    /// As [`poll_charged`](Self::poll_charged), also reporting whether the branch still has an event or history left.
+    #[inline]
+    pub(crate) fn poll_charged_more(&mut self, id: u64) -> Option<(StreamEvent, QueueUsage, bool)> {
         self.take(id, true)
     }
 
@@ -1842,92 +2389,209 @@ impl<A: Authorizer> StreamHub<A> {
     /// more to give: an event to poll (a state held for room may have been queued) or history to read. Nothing for a
     /// subscription gone: its charge went with it.
     pub fn discharge(&mut self, id: u64, charge: QueueUsage) -> bool {
-        let Some(sub) = self.subs.get_mut(&id) else { return false };
-        sub.inflight.sub(charge);
-        if sub.release_held(&mut self.total, &self.limits) {
+        let Some(mut sub) = self.subs.get_mut(id) else { return false };
+        sub.cold.inflight.sub(charge);
+        sub.hot.set_flag(FLAG_HAS_INFLIGHT, sub.cold.inflight != QueueUsage::default());
+        if (sub.hot.flags & FLAG_HAS_HELD) != 0 && sub.release_held(&mut self.total, &self.limits) {
             self.terminate(id, StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
+            self.check();
+            return self.pollable(id) || self.reads_history(id);
         }
+        let more = sub.pollable()
+            || ((sub.hot.flags & FLAG_RECOVERING) != 0
+                && matches!(&sub.cold.phase, Phase::Recovering(rec) if !rec.waiting));
         self.check();
-        self.pollable(id) || self.reads_history(id)
+        more
+    }
+
+    /// Single-lookup branch snapshot used by push packing.
+    #[inline]
+    pub(crate) fn probe_branch(&self, id: u64) -> Option<BranchProbe<'_>> {
+        let (hot, cold) = self.subs.get(id)?;
+        let has_queue = if hot.tail == 0 { hot.front.is_some() } else { queue_len(hot, cold) > hot.tail as usize };
+        let next_size = if has_queue {
+            Some(hot.front.as_ref()?.charge().unwrap_or_default())
+        } else {
+            hot.terminal.as_ref().map(|_| (0, 0))
+        };
+        let reads_history =
+            (hot.flags & FLAG_RECOVERING) != 0 && matches!(&cold.phase, Phase::Recovering(rec) if !rec.waiting);
+        Some(BranchProbe {
+            key: &cold.key,
+            ended: hot.is_done(),
+            inflight: cold.inflight,
+            reads_history,
+            pollable: has_queue || hot.terminal.is_some(),
+            next_size,
+        })
     }
 
     /// What the subscription has in flight, by [`poll_charged`](Self::poll_charged).
+    #[inline]
     pub fn inflight(&self, id: u64) -> Option<QueueUsage> {
-        self.subs.get(&id).map(|s| s.inflight)
+        self.subs.get(id).map(|(_, c)| c.inflight)
     }
 
-    fn take(&mut self, id: u64, charged: bool) -> Option<(StreamEvent, QueueUsage)> {
-        let sub = self.subs.get_mut(&id)?;
-        if sub.queue.len() > sub.tail {
-            let event = sub.queue.pop_front()?;
-            sub.release(&event, &mut self.total);
-            let charge = if charged { QueueUsage::of(&event) } else { QueueUsage::default() };
-            sub.inflight.add(charge);
-            if sub.release_held(&mut self.total, &self.limits) {
-                self.terminate(id, StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
-            }
-            if let Some((bytes, records)) = event.charge() {
+    #[inline(never)]
+    fn take(&mut self, id: u64, charged: bool) -> Option<(StreamEvent, QueueUsage, bool)> {
+        let slot = self.subs.slot_of(id)?;
+        let hot = self.subs.hot_mut(slot)?;
+        if hot.front.is_none() && hot.terminal.is_none() {
+            return None;
+        }
+        if !charged
+            && (hot.flags & FAST_POLL_MASK) == 0
+            && hot.tail == 0
+            && let Some(event) = hot.front.take()
+        {
+            debug_assert_eq!(hot.usage, QueueUsage::of(&event));
+            if hot.usage.events != 0 {
+                let bytes = hot.usage.bytes;
+                let records = hot.usage.records;
+                hot.usage = QueueUsage::default();
+                self.total.bytes -= bytes;
+                self.total.records -= records;
                 self.stats.delivered_bytes += bytes as u64;
                 self.stats.delivered_records += records as u64;
             }
-            return Some((event, charge));
+            let more = hot.terminal.is_some();
+            return Some((event, QueueUsage::default(), more));
         }
-        let terminal = sub.terminal.take()?;
+        self.take_slot(slot, id, charged)
+    }
+
+    #[inline]
+    fn take_slot(&mut self, slot: u32, id: u64, charged: bool) -> Option<(StreamEvent, QueueUsage, bool)> {
+        let mut sub = self.subs.slot_mut(slot)?;
+        if sub.queue_len() > sub.hot.tail as usize {
+            let event = sub.hot.front.take()?;
+            if (sub.hot.flags & FLAG_HAS_REST) != 0
+                && let Some(next_front) = sub.cold.rest.pop_front()
+            {
+                sub.hot.front = Some(next_front);
+                if sub.cold.rest.is_empty() {
+                    sub.hot.flags &= !FLAG_HAS_REST;
+                }
+            }
+            let mut charge = QueueUsage::default();
+            if let Some((bytes, records)) = event.charge() {
+                sub.hot.usage.bytes -= bytes;
+                sub.hot.usage.records -= records;
+                sub.hot.usage.events -= 1;
+                self.total.bytes -= bytes;
+                self.total.records -= records;
+                self.stats.delivered_bytes += bytes as u64;
+                self.stats.delivered_records += records as u64;
+                if charged {
+                    charge = QueueUsage { bytes, records, events: 1 };
+                    sub.cold.inflight.add(charge);
+                    sub.hot.flags |= FLAG_HAS_INFLIGHT;
+                }
+            }
+            if (sub.hot.flags & FLAG_HAS_HELD) != 0 && sub.release_held(&mut self.total, &self.limits) {
+                self.terminate(id, StreamEvent::ResetRequired(ResetReason::GlobalCapacity));
+                let more = self.pollable(id) || self.reads_history(id);
+                return Some((event, charge, more));
+            }
+            let more = sub.pollable()
+                || ((sub.hot.flags & FLAG_RECOVERING) != 0
+                    && matches!(&sub.cold.phase, Phase::Recovering(rec) if !rec.waiting));
+            return Some((event, charge, more));
+        }
+        let terminal = sub.hot.terminal.take()?;
         self.remove(id);
-        Some((terminal, QueueUsage::default()))
+        Some((terminal.into_event(), QueueUsage::default(), false))
     }
 
     /// `(bytes, records)` of the event `poll` would return; zeros for a control event.
+    #[inline]
     pub fn next_size(&self, id: u64) -> Option<(usize, usize)> {
-        let sub = self.subs.get(&id)?;
-        if sub.queue.len() > sub.tail {
-            return Some(sub.queue.front()?.charge().unwrap_or_default());
+        let slot = self.subs.slot_of(id)?;
+        let hot = self.subs.hot(slot)?;
+        if hot.tail == 0 {
+            if let Some(front) = &hot.front {
+                return Some(front.charge().unwrap_or_default());
+            }
+            return hot.terminal.as_ref().map(|_| (0, 0));
         }
-        sub.terminal.as_ref().map(|_| (0, 0))
+        let (_, cold) = self.subs.slot(slot)?;
+        if queue_len(hot, cold) > hot.tail as usize {
+            return Some(hot.front.as_ref()?.charge().unwrap_or_default());
+        }
+        hot.terminal.as_ref().map(|_| (0, 0))
     }
 
     /// The subscription's stream, and whether only its terminal event is left to poll.
+    #[inline]
     pub fn subscription(&self, id: u64) -> Option<(&StreamKey, bool)> {
-        self.subs.get(&id).map(|s| (&s.key, matches!(s.phase, Phase::Done)))
+        self.subs.get(id).map(|(h, c)| (&c.key, h.is_done()))
     }
 
     /// Whether `poll` would return an event.
+    #[inline]
     pub fn pollable(&self, id: u64) -> bool {
-        self.subs.get(&id).is_some_and(Sub::pollable)
+        let Some(slot) = self.subs.slot_of(id) else { return false };
+        let Some(hot) = self.subs.hot(slot) else { return false };
+        if hot.tail == 0 {
+            hot.front.is_some() || hot.terminal.is_some()
+        } else {
+            self.subs.slot(slot).is_some_and(|(h, c)| sub_pollable(h, c))
+        }
     }
 
     /// Where each subscription to the key needs its stream to go on from, by id: the start one waits for, and the
     /// position of a follower that has one.
     pub(crate) fn waiting(&self, key: &StreamKey) -> Vec<(u64, StartPosition)> {
-        let ids = self.streams.get(key).map_or(&[][..], |s| &s.subscribers);
-        let start = |id| {
-            let sub = self.subs.get(id)?;
-            match sub.phase {
-                Phase::Waiting(None) => Some((*id, StartPosition::First)),
-                Phase::Waiting(Some(after)) => Some((*id, StartPosition::After(after))),
-                Phase::Live if sub.follow => Some((*id, StartPosition::After(sub.at?))),
+        let slots = self.streams.get(key).map_or(&[][..], |s| &s.subscribers);
+        let start = |&slot| {
+            let (hot, cold) = self.subs.slot(slot)?;
+            match cold.phase {
+                Phase::WaitingAny => Some((cold.id, StartPosition::First)),
+                Phase::WaitingAt(after) => Some((cold.id, StartPosition::After(after))),
+                Phase::Live if cold.follow => Some((cold.id, StartPosition::After(hot.at()?))),
                 _ => None,
             }
         };
-        ids.iter().filter_map(start).collect()
+        slots.iter().filter_map(start).collect()
     }
 
     /// The newest generation the key's stream, or a follower of it, parked ones too, holds a position in.
     pub(crate) fn newest_generation(&self, key: &StreamKey) -> Option<u64> {
         let stream = self.streams.get(key);
-        let ids = stream.map_or(&[][..], |s| &s.subscribers).iter().chain(self.parked.get(key).into_iter().flatten());
-        let followers = ids.filter_map(|id| self.subs.get(id).filter(|s| s.follow)?.at);
-        stream.and_then(|s| s.cursor).into_iter().chain(followers).map(|c| c.generation).max()
+        let live_followers = stream
+            .map_or(&[][..], |s| &s.subscribers)
+            .iter()
+            .filter_map(|&slot| self.subs.slot(slot).filter(|(_, c)| c.follow).and_then(|(h, _)| h.at()));
+        let parked_followers = self
+            .parked
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter_map(|&id| self.subs.get(id).filter(|(_, c)| c.follow).and_then(|(h, _)| h.at()));
+        stream
+            .and_then(|s| s.cursor)
+            .into_iter()
+            .chain(live_followers)
+            .chain(parked_followers)
+            .map(|c| c.generation)
+            .max()
     }
 
+    #[inline]
     pub fn is_recovering(&self, id: u64) -> bool {
-        self.subs.get(&id).is_some_and(|s| matches!(s.phase, Phase::Recovering { .. }))
+        self.subs.slot_of(id).and_then(|s| self.subs.hot(s)).is_some_and(|h| (h.flags & FLAG_RECOVERING) != 0)
     }
 
     /// Whether the subscription recovers with history to read now: [`drive_recovery`](Self::drive_recovery) asks its
     /// source. One whose source answered `Pending` waits for [`history_ready`](Self::history_ready).
+    #[inline]
     pub fn reads_history(&self, id: u64) -> bool {
-        self.subs.get(&id).is_some_and(|s| matches!(s.phase, Phase::Recovering { waiting: false, .. }))
+        let Some(slot) = self.subs.slot_of(id) else { return false };
+        let Some(hot) = self.subs.hot(slot) else { return false };
+        if (hot.flags & FLAG_RECOVERING) == 0 {
+            return false;
+        }
+        self.subs.slot(slot).is_some_and(|(_, c)| matches!(&c.phase, Phase::Recovering(rec) if !rec.waiting))
     }
 
     /// A source's read for `key` is in: each of its subscriptions that waits on a `Pending` is driven again. Returns
@@ -1935,11 +2599,12 @@ impl<A: Authorizer> StreamHub<A> {
     pub fn history_ready(&mut self, key: &StreamKey) -> Vec<u64> {
         let Some(stream) = self.streams.get(key) else { return Vec::new() };
         let mut woken = Vec::new();
-        for id in &stream.subscribers {
-            if let Some(Phase::Recovering { waiting, .. }) = self.subs.get_mut(id).map(|s| &mut s.phase)
-                && std::mem::take(waiting)
+        for &slot in &stream.subscribers {
+            if let Some(sub) = self.subs.slot_mut(slot)
+                && let Phase::Recovering(rec) = &mut sub.cold.phase
+                && std::mem::take(&mut rec.waiting)
             {
-                woken.push(*id);
+                woken.push(sub.cold.id);
             }
         }
         woken
@@ -1958,8 +2623,9 @@ impl<A: Authorizer> StreamHub<A> {
         self.terminate(id, StreamEvent::ResetRequired(reason));
     }
 
+    #[inline]
     pub fn contains(&self, id: u64) -> bool {
-        self.subs.contains_key(&id)
+        self.subs.contains_key(id)
     }
 
     /// Ends the subscription and frees its slot without the host reading the final event.
@@ -1969,9 +2635,9 @@ impl<A: Authorizer> StreamHub<A> {
     }
 
     fn remove(&mut self, id: u64) {
-        if let Some(sub) = self.subs.remove(&id)
-            && sub.peer.node == self.counted
-            && let Some((_, held)) = self.namespace_subs.get_mut(sub.key.namespace())
+        if let Some((_, cold)) = self.subs.remove(id)
+            && cold.peer.node == self.counted
+            && let Some((_, held)) = self.namespace_subs.get_mut(cold.key.namespace())
         {
             *held -= 1;
         }
@@ -2027,16 +2693,19 @@ impl<A: Authorizer> StreamHub<A> {
     }
 
     /// Local subscriptions plus session interests for the key.
+    #[inline]
     pub fn demand_count(&self, key: &StreamKey) -> usize {
         self.demand.counts.get(key).copied().unwrap_or(0)
     }
 
+    #[expect(clippy::disallowed_methods, reason = "callers either count or collect into an ordered set")]
     pub fn demanded(&self) -> impl Iterator<Item = &StreamKey> {
         self.demand.counts.keys()
     }
 
+    #[inline]
     pub fn queue_usage(&self, id: u64) -> Option<QueueUsage> {
-        self.subs.get(&id).map(|s| s.usage)
+        self.subs.slot_of(id).and_then(|s| self.subs.hot(s)).map(|h| h.usage)
     }
 
     /// `(bytes, records)` queued across all branches.
@@ -2056,8 +2725,8 @@ impl<A: Authorizer> StreamHub<A> {
     }
 
     pub fn stats(&self) -> HubStats {
-        #[expect(clippy::disallowed_methods, reason = "a count, the same in any order")]
-        let recovering = self.subs.values().filter(|s| matches!(s.phase, Phase::Recovering { .. })).count();
+        let recovering =
+            self.subs.hot.iter().filter_map(Option::as_ref).filter(|h| (h.flags & FLAG_RECOVERING) != 0).count();
         HubStats {
             streams: self.streams.len(),
             sessions: self.sessions.len(),
@@ -2070,13 +2739,20 @@ impl<A: Authorizer> StreamHub<A> {
         }
     }
 
-    // On the function: an attribute on the debug_assert_eq! statement does not reach its expansion.
-    #[expect(clippy::disallowed_methods, reason = "sums, the same in any order")]
     fn check(&self) {
         debug_assert_eq!(
             (self.total.bytes, self.total.records),
-            self.subs.values().fold((0, 0), |(b, r), s| (b + s.usage.bytes, r + s.usage.records)),
+            self.subs.iter().fold((0, 0), |(b, r), (h, _)| (b + h.usage.bytes, r + h.usage.records)),
             "global queue accounting drifted from the branches"
         );
+        #[cfg(debug_assertions)]
+        for (h, c) in self.subs.iter() {
+            debug_assert_eq!((h.flags & FLAG_LIVE) != 0, matches!(c.phase, Phase::Live));
+            debug_assert_eq!((h.flags & FLAG_DONE) != 0, matches!(c.phase, Phase::Done));
+            debug_assert_eq!((h.flags & FLAG_RECOVERING) != 0, matches!(c.phase, Phase::Recovering(_)));
+            debug_assert_eq!((h.flags & FLAG_HAS_REST) != 0, !c.rest.is_empty());
+            debug_assert_eq!((h.flags & FLAG_HAS_HELD) != 0, c.held.is_some());
+            debug_assert_eq!((h.flags & FLAG_HAS_INFLIGHT) != 0, c.inflight != QueueUsage::default());
+        }
     }
 }
