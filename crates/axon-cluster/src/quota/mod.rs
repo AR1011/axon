@@ -19,7 +19,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 pub use self::core::Denied;
-use self::core::{Candidates, HEARTBEAT, Limit, Members, Node, PATIENCE, REPORT_EVERY, Table};
+use self::core::{Candidates, HEARTBEAT, Limit, Members, Node, PATIENCE, REPORT_EVERY, STRIPES, Table, thread_stripe};
 use self::wire::{
     PROTOCOL, Request, SCHEMA, decode_ack, decode_grants, decode_page, decode_request, encode_ack, encode_grants,
     encode_page, encode_pull, encode_push, encode_report,
@@ -119,16 +119,24 @@ pub struct QuotaStats {
 #[derive(Clone)]
 pub struct Quotas(Arc<Shared>);
 
+/// Cache-line-isolated release handle for [`Permit`], striped across [`STRIPES`] independent `Arc` allocations so
+/// concurrent `acquire`/`drop` threads never contend on a single reference-count cache line.
+#[repr(align(64))]
+struct PermitStripe {
+    table: Arc<Table>,
+    clock: Clock,
+}
+
 /// A permit of a `Permits` limit, given back when dropped.
 #[must_use = "dropping a permit gives it back at once"]
 pub struct Permit {
-    shared: Arc<Shared>,
+    stripe: Arc<PermitStripe>,
     id: u64,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.shared.table.release(self.id, 1, self.shared.clock.now());
+        self.stripe.table.release_one_permit(self.id, self.stripe.clock.now());
     }
 }
 
@@ -143,7 +151,8 @@ pub(crate) struct Shared {
     clock: Clock,
     cfg: QuotaConfig,
     protocol: u64,
-    table: Table,
+    table: Arc<Table>,
+    permit_stripes: [Arc<PermitStripe>; STRIPES],
     // ponytail: one lock over the replica and the drive, held through a report cycle's scan of the table, which report
     // answers wait behind; split them if the benchmark at 10⁷ keys shows it.
     node: Mutex<Node>,
@@ -177,14 +186,17 @@ impl Quotas {
         let clock = system.clock().clone();
         let identity = cluster.identity();
         let now = clock.now();
-        let table = Table::new(PROTOCOL, lease_hold(LEASE, DRIFT), cfg.capacity);
+        let table = Arc::new(Table::new(PROTOCOL, lease_hold(LEASE, DRIFT), cfg.capacity));
         let seen = members(&cluster.view(), cfg.replicas_per_region);
         let node = Node::new(&identity.node_id, identity.incarnation, seen, &table, LEASE, now);
+        let permit_stripes =
+            std::array::from_fn(|_| Arc::new(PermitStripe { table: table.clone(), clock: clock.clone() }));
         let shared = Arc::new(Shared {
             cluster: cluster.downgrade(),
             // Nodes that disagree on it choose other replicas: they refuse each other rather than mix.
             protocol: PROTOCOL.wrapping_add(cfg.replicas_per_region as u64),
             table,
+            permit_stripes,
             node: Mutex::new(node),
             health: Mutex::default(),
             cfg,
@@ -258,9 +270,8 @@ impl Quotas {
 
     /// One permit of `limit` for `key`, given back when the `Permit` drops. Never waits.
     pub fn acquire(&self, key: impl AsRef<[u8]>, limit: &Permits) -> Result<Permit, Denied> {
-        let key = key.as_ref();
-        self.0.table.take(key, &[(limit.0, 1)], self.0.clock.now())?;
-        Ok(Permit { shared: self.0.clone(), id: self.0.table.id(&limit.0, key) })
+        let id = self.0.table.acquire_one(key.as_ref(), &limit.0, self.0.clock.now())?;
+        Ok(Permit { stripe: self.0.permit_stripes[thread_stripe()].clone(), id })
     }
 
     pub fn stats(&self) -> QuotaStats {

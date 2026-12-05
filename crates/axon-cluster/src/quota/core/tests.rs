@@ -231,7 +231,7 @@ fn fill_each_shard(table: &Table, limit: Limit, keys: std::ops::RangeFrom<u32>, 
 }
 
 fn shard_lens(table: &Table) -> Vec<usize> {
-    table.shards.iter().map(|s| s.lock().entries.len()).collect()
+    (0..SHARDS).map(|s| table.shards.read_with(s, |sh| sh.entries.len())).collect()
 }
 
 #[test]
@@ -741,7 +741,7 @@ fn rows_raised_at_once_share_the_room() {
     r.report(&c, &report(1, 0, vec![permits(1, 0, 1)]), at(4)).unwrap();
     let plan: Vec<u64> = r.plan(1, at(4)).iter().map(|p| p.2).collect();
     assert_eq!(plan, vec![4, 3, 3]);
-    let held: u64 = r.keys[&1].rows.values().map(Row::held).sum();
+    let held: u64 = r.keys[&1].rows().iter().map(|row| row.held(1, &r.old_held)).sum();
     assert_eq!(held, 10, "a holds 5 until it acknowledges its lower to 4: b and c share the other 5");
 }
 
@@ -776,7 +776,7 @@ fn room_short_of_the_raises_is_split_fairly_not_handed_out_in_node_order() {
     r.report(&t, &report(1, 0, asking()), at(1)).unwrap();
     let g = r.report(&s, &report(2, g.gseq, vec![]), at(2)).unwrap();
     r.report(&s, &report(3, g.gseq, asking()), at(3)).unwrap();
-    let grants = |r: &Replica| r.keys[&1].rows.values().map(|row| row.grant).collect::<Vec<u64>>();
+    let grants = |r: &Replica| r.keys[&1].rows().iter().map(|row| row.grant).collect::<Vec<u64>>();
     assert_eq!(grants(&r), vec![5, 5], "s acknowledged its lower to 5, and t took the other 5");
     for (i, n) in [&a, &b, &c].into_iter().enumerate() {
         r.report(n, &report(1, 0, asking()), at(4 + i as u64)).unwrap();
@@ -803,7 +803,7 @@ fn a_lower_that_moves_again_before_each_acknowledgement_still_frees_what_the_nod
         r.report(&b, &report(i, 0, vec![permits(1, 5 + i % 2, 10)]), at(10 * i)).unwrap();
         acked = r.report(&a, &report(i + 1, acked, vec![]), at(10 * i + 5)).unwrap().gseq;
     }
-    let held = r.keys[&1].rows[&(a.clone(), 1)].held();
+    let held = r.row_held(1, &(a.clone(), 1));
     assert!(held <= 5, "a took in grants of 4 and 5 after its 10, so the 10 is gone: it counts {held}");
 }
 
@@ -831,7 +831,7 @@ fn a_node_the_replica_forgot_takes_its_grants_in_when_it_returns() {
     for s in 5..=30 {
         pair.replica.tick(at(1000 * s));
     }
-    assert!(pair.replica.peers.is_empty(), "silent 15 s, with no rows");
+    assert!(pair.replica.peer_ids.is_empty(), "silent 15 s, with no rows");
     let (g, taken) = pair.send(vec![permits(1, 0, 1)], at(30_100));
     assert!(taken && grant_of(&g, 1) == Some(10), "{g:?}");
 }
@@ -879,7 +879,7 @@ fn a_node_behind_gets_at_most_resend_grants_it_has_not_acknowledged_a_message_an
         now += REPORT_EVERY;
     }
     assert_eq!((carried.len(), now), (keys as usize, at(500)), "the lost answer's grants, each once, in four answers");
-    assert!(pair.replica.peers.values().all(|p| p.pending.is_empty()), "and each acknowledged");
+    assert!(pair.replica.peer_slots.iter().flatten().all(|(_, p)| p.pending_count == 0), "and each acknowledged");
 }
 
 #[test]
@@ -897,11 +897,11 @@ fn a_lower_left_out_of_a_message_still_counts_the_grant_before_it_however_many_a
     for seq in 2..=3 {
         let g = r.report(&n, &report(seq, acked, vec![]), at(seq)).unwrap();
         assert_eq!(grant_of(&g, key), (seq == 3).then_some(5), "the lower to 5 waits for room in an answer");
-        assert_eq!(r.keys[&key].rows[&(n.clone(), 1)].held(), 10, "n may hold 10 until it acknowledges the lower");
+        assert_eq!(r.row_held(key, &(n.clone(), 1)), 10, "n may hold 10 until it acknowledges the lower");
         acked = g.gseq;
     }
     r.report(&n, &report(4, acked, vec![]), at(4)).unwrap();
-    assert_eq!(r.keys[&key].rows[&(n, 1)].held(), 5);
+    assert_eq!(r.row_held(key, &(n, 1)), 5);
 }
 
 #[test]
@@ -942,15 +942,14 @@ fn permit_rows_go_after_a_silence_or_at_once_when_retired_and_departed_rates_com
         r.report(&peer.0, &from, at(1000));
         r.retire(|node, incarnation| (node, incarnation) == (&*peer.0, peer.1), at(1000));
     }
-    let departed = &r.keys[&2].rows[&departed()];
-    let Used::Rate(drops) = &departed.used else { panic!() };
-    assert_eq!(drops.len(), BUCKETS, "three processes, a drop per bucket");
-    assert_eq!(r.keys[&2].rows.len(), 2);
+    let departed = r.row(2, &departed());
+    assert_eq!(departed.used.rate_drops_len(), BUCKETS, "three processes, a drop per bucket");
+    assert_eq!(r.keys[&2].rows_len(), 2);
     for s in 1..=15 {
         r.tick(at(1000 * s));
     }
     assert_eq!(used(&r, 1, at(15_000)), 0, "n was silent for 15 s: its permits are dropped");
-    assert!(r.keys.is_empty() && r.peers.is_empty(), "nothing left");
+    assert!(r.keys.is_empty() && r.peer_ids.is_empty(), "nothing left");
 }
 
 #[test]
@@ -981,11 +980,11 @@ fn a_view_showing_a_later_incarnation_retires_every_earlier_one_even_one_it_neve
     // The view went from n#1 to n#3 while n#2 lived and died unseen; n#4 is ahead of it.
     r.see("r", &members(&[("n", 1), ("m", 1)]), &members(&[("n", 3), ("m", 1)]), at(10));
     assert_eq!(r.keys[&1].used(at(10)), 3, "only n#4's permits count");
-    assert_eq!(r.peers.keys().map(|p| p.1).collect::<Vec<_>>(), vec![4]);
+    assert_eq!(r.peer_ids.keys().map(|p| p.1).collect::<Vec<_>>(), vec![4]);
     r.see("r", &members(&[("n", 3), ("m", 1)]), &members(&[("n", 3)]), at(20));
     assert_eq!(r.keys[&1].used(at(20)), 3, "m left; n#4 is later than the n#3 the view showed");
     r.see("r", &members(&[("n", 4)]), &members(&[]), at(30));
-    assert!(r.peers.is_empty(), "n#4 left");
+    assert!(r.peer_ids.is_empty(), "n#4 left");
 }
 
 #[test]
@@ -1123,7 +1122,7 @@ fn pulled_rows_of_an_incarnation_the_view_shows_a_later_one_of_are_retired_as_th
     new.absorb(old.pull(0, 9, |_| true, at(100)).0, &members(&[("n", 2), ("j", 1), ("m", 1)]), at(100));
     new.pulled();
     assert!(
-        new.keys[&2].rows.iter().map(|(peer, _)| peer).eq([&departed()]) && new.keys[&2].used(at(100)) > 0,
+        new.keys[&2].rows().iter().map(|r| r.peer).eq([DEPARTED_ID]) && new.keys[&2].used(at(100)) > 0,
         "a rate stays a window"
     );
     assert_eq!(new.keys[&1].used(at(100)), 2, "n#1's permits went with it, j#2's stay");
@@ -1361,7 +1360,7 @@ fn a_row_nobody_reported_for_long_is_lowered_to_zero_then_dropped() {
     assert!(r.keys.is_empty(), "acknowledged, then dropped");
     r.report(&n, &report(300, 0, vec![Item { max: 12, ..permits(1, 0, 1) }]), at(121_000)).unwrap();
     r.report(&n, &report(301, 0, vec![Item { max: 11, ..permits(1, 0, 1) }]), at(121_000)).unwrap();
-    assert_eq!((r.mismatched, r.keys[&1].max), (1, 11), "the newest maximum wins");
+    assert_eq!((r.mismatched, r.keys[&1].max()), (1, 11), "the newest maximum wins");
 }
 
 #[test]
@@ -1412,4 +1411,97 @@ fn ids_are_seeded_and_spread_over_the_shards() {
         per[Table::shard(entry_id(9, &WS, &i.to_be_bytes()))] += 1;
     }
     assert!(per.iter().all(|n| (800..1200).contains(n)), "{per:?}");
+}
+
+/// Reference oracle for `Candidates::replicas`: full sort of each region.
+fn replicas_by_sorting(c: &Candidates, id: u64) -> Vec<&Arc<str>> {
+    let score = |node: &Arc<str>| crate::placement::hash(c.seed, id.to_le_bytes().into_iter().chain(node.bytes()));
+    let ranked: Vec<Vec<&Arc<str>>> = c
+        .regions()
+        .iter()
+        .map(|nodes| {
+            let mut nodes: Vec<&Arc<str>> = nodes.iter().collect();
+            nodes.sort_by_cached_key(|node| (std::cmp::Reverse(score(node)), *node));
+            nodes
+        })
+        .collect();
+    (0..c.per_region)
+        .flat_map(|i| ranked.iter().filter_map(move |nodes| nodes.get(i).copied()))
+        .take(c.per_key())
+        .collect()
+}
+
+#[test]
+fn replicas_match_a_whole_sort_of_each_region() {
+    for (regions, per_region, nodes) in
+        [(1, 8, 1), (1, 8, 2), (1, 8, 12), (2, 8, 3), (3, 2, 3), (3, 8, 4), (4, 8, 5), (6, 3, 4), (7, 40, 40)]
+    {
+        let names: Vec<(String, String)> =
+            (0..regions * nodes).map(|i| (format!("n{}", (i * 7919) % 1000), format!("r{}", i % regions))).collect();
+        let c = Candidates::new(42, per_region, names.iter().map(|(n, r)| (n.as_str(), r.as_str())));
+        let twice =
+            c.of(c.regions().iter().map(|nodes| nodes.iter().chain(nodes.first()).cloned().collect()).collect());
+        for c in [&c, &twice] {
+            for id in (0..400u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) {
+                let want = replicas_by_sorting(c, id);
+                assert_eq!(c.replicas(id), want, "{regions} regions of {nodes}, {per_region} a region, key {id}");
+                for node in c.all() {
+                    assert_eq!(c.serves(id, node), want.contains(&node), "{node} for key {id}");
+                }
+                assert!(!c.serves(id, "nobody"));
+            }
+        }
+    }
+}
+
+/// Reference oracle for `targets`: binary search over the fair level.
+fn targets_by_search(max: u64, rows: &[(u64, Option<u64>)]) -> Vec<u64> {
+    let shares = |r: &&(u64, Option<u64>)| r.1.is_some();
+    let need = |r: &(u64, Option<u64>)| r.0.saturating_add(r.1.unwrap_or(0));
+    let fixed = rows.iter().filter(|r| !shares(r)).fold(0u64, |sum, r| sum.saturating_add(r.0));
+    let budget = max.saturating_sub(fixed);
+    let at = |level: u64| rows.iter().filter(shares).fold(0, |sum: u64, r| sum.saturating_add(level.min(need(r))));
+    let mut out = vec![0; rows.len()];
+    let (mut level, mut hi) = (0, max);
+    while level < hi {
+        let mid = level + (hi - level).div_ceil(2);
+        if at(mid) <= budget { level = mid } else { hi = mid - 1 }
+    }
+    let mut left = budget - at(level);
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| shares(r)) {
+        out[i] = level.min(need(r));
+        if left > 0 && level < need(r) {
+            (out[i], left) = (out[i] + 1, left - 1);
+        }
+    }
+    let n = rows.iter().filter(shares).count() as u64;
+    for (k, (i, _)) in rows.iter().enumerate().filter(|(_, r)| shares(r)).enumerate() {
+        out[i] += left / n + u64::from((k as u64) < left % n);
+    }
+    out
+}
+
+#[test]
+fn targets_match_a_search_for_the_level() {
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let big = [u64::MAX, u64::MAX - 1, u64::MAX / 2, u64::MAX / 3 + 7, 1 << 63];
+    for case in 0..20_000 {
+        let len = [0, 1, 2, 3, 5, 8, 16, 31, 32, 33, 40][case % 11];
+        let scale = [3, 100, 10_000, u64::MAX][case / 11 % 4];
+        let pick = |v: u64| if scale == u64::MAX { big[(v % 5) as usize].wrapping_sub(v % 3) } else { v % scale };
+        let max = pick(next());
+        let rows: Vec<(u64, Option<u64>)> = (0..len)
+            .map(|_| {
+                let (u, d, none) = (pick(next()), pick(next()), next().is_multiple_of(5));
+                (u, (!none).then_some(d))
+            })
+            .collect();
+        assert_eq!(targets(max, &rows), targets_by_search(max, &rows), "max {max}, rows {rows:?}");
+    }
 }
