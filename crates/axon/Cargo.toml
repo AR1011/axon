@@ -27,6 +27,7 @@ core_affinity = "0.8"
 futures-core = "0.3"
 futures-sink = "0.3"
 parking_lot = "0.12"
+pin-project-lite = "0.2"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time"], optional = true }
 tracing = { workspace = true, optional = true }

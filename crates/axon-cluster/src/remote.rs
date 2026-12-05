@@ -45,6 +45,9 @@ impl<P> std::fmt::Debug for RemoteRef<P> {
 impl<P: WireProtocol> RemoteRef<P> {
     /// `target` takes `P`: `Route::target` checked it.
     pub(crate) fn new(engine: Arc<Engine>, target: Target, epoch: Option<u64>) -> Self {
+        if !P::NAME.is_empty() {
+            engine.meters.register_protocol_name(P::ID, P::NAME);
+        }
         let local = engine.is_local(&target);
         Self { engine, target, cached: LinkCache::default(), local, epoch, protocol: PhantomData }
     }

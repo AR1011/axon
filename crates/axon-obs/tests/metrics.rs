@@ -1071,6 +1071,7 @@ async fn contract<P: MetricsSink + MetricsQuery>(provider: &P) {
         failed,
         error: if failed { "rejected.full".into() } else { String::new() },
         attrs: if id == 2 { BTreeMap::from([("note".into(), "it's \"quoted\"\t".into())]) } else { BTreeMap::new() },
+        links: Vec::new(),
     };
     let spans = [span(1, 0, 0, false), span(2, 1, 500, false), span(3, 2, 900, true)];
     provider.write_spans(&spans).await.unwrap();

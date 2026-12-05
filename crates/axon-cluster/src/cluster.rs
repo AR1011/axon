@@ -177,14 +177,21 @@ pub struct EndpointBuilder<'a> {
     cluster: &'a Cluster,
     name: &'a str,
     protocol: u64,
+    protocol_name: Option<&'a str>,
     schema: u16,
     lane: Lane,
 }
 
-impl EndpointBuilder<'_> {
+impl<'a> EndpointBuilder<'a> {
     /// The lane its calls take. `Control` is axon's own: only a name under `axon.` takes it.
     pub fn lane(mut self, lane: Lane) -> Self {
         self.lane = lane;
+        self
+    }
+
+    /// Human-readable label for `protocol` in [`LinkMeter::protocol`](crate::LinkMeter::protocol).
+    pub fn protocol_name(mut self, name: &'a str) -> Self {
+        self.protocol_name = Some(name);
         self
     }
 
@@ -193,9 +200,12 @@ impl EndpointBuilder<'_> {
     where
         F: Fn(&Identity, Bytes, Option<crate::Reply>) -> Result<(), Rejection> + Send + Sync + 'static,
     {
-        let Self { cluster, name, protocol, schema, lane } = self;
+        let Self { cluster, name, protocol, protocol_name, schema, lane } = self;
         if lane == Lane::Control && !name.starts_with("axon.") {
             return Err(ClusterError::Config("Lane::Control takes only endpoints named axon.*"));
+        }
+        if let Some(label) = protocol_name {
+            cluster.register_protocol_name(protocol, label);
         }
         let admit: Admit = Arc::new(move |peer, body, reply| handler(&peer.identity, body, reply).map(|()| None));
         cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, admit })
@@ -260,6 +270,7 @@ impl Route {
 /// One `SCHEMA` of a protocol, decoded straight into an actor's mailbox.
 pub(crate) struct Schema<M> {
     pub protocol: u64,
+    pub protocol_name: &'static str,
     pub schema: u16,
     pub lane: Lane,
     pub decode: fn(Bytes, Option<crate::Reply>) -> Result<M, Rejection>,
@@ -284,7 +295,7 @@ impl<M> Copy for Schema<M> {}
 impl<M> Schema<M> {
     pub fn of<P: ActorProtocol<Mailbox = M>>() -> Self {
         let decode = |body, reply: Option<crate::Reply>| P::decode(body, reply.map(|r| r.typed(P::encode_reply)));
-        Self { protocol: P::ID, schema: P::SCHEMA, lane: P::LANE, decode }
+        Self { protocol: P::ID, protocol_name: P::NAME, schema: P::SCHEMA, lane: P::LANE, decode }
     }
 }
 
@@ -912,7 +923,14 @@ impl Cluster {
 
     /// A raw endpoint to serve, on `Lane::Live` unless [`lane`](EndpointBuilder::lane) says otherwise.
     pub fn endpoint<'a>(&'a self, name: &'a str, protocol: u64, schema: u16) -> EndpointBuilder<'a> {
-        EndpointBuilder { cluster: self, name, protocol, schema, lane: Lane::Live }
+        EndpointBuilder { cluster: self, name, protocol, protocol_name: None, schema, lane: Lane::Live }
+    }
+
+    /// Registers a human-readable protocol name for `protocol`, so [`LinkMeter::protocol`](crate::LinkMeter::protocol)
+    /// renders it instead of 16 hex digits. Named [`WireProtocol`] / [`Contract`](crate::Contract) types register
+    /// their [`WireProtocol::NAME`] automatically when published or resolved.
+    pub fn register_protocol_name(&self, protocol: u64, name: &str) {
+        self.0.engine.meters.register_protocol_name(protocol, name);
     }
 
     /// Once this returns the endpoint's handler is not running and its name is free.
@@ -1122,7 +1140,7 @@ impl Inner {
     fn expose_to<M: Send + 'static>(
         &self,
         admit: impl Fn(M) -> Result<Option<Waiting>, Rejection> + Send + Sync + 'static,
-        Schema { protocol, schema, lane, decode }: Schema<M>,
+        Schema { protocol, protocol_name, schema, lane, decode }: Schema<M>,
         lifecycle: &LifecycleHandle,
         name: Arc<str>,
         published: bool,
@@ -1132,6 +1150,9 @@ impl Inner {
             return Err(ClusterError::Config("protocol ID 0 is reserved for Unaddressed"));
         }
         refuse_control(lane)?;
+        if !protocol_name.is_empty() {
+            self.engine.meters.register_protocol_name(protocol, protocol_name);
+        }
         let admit: Admit = Arc::new(move |_, body, reply| admit(decode(body, reply)?));
         let endpoint = self.engine.register(None, published, Entry { name, protocol, schema, lane, admit })?;
         if watch_exit {

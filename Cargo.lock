@@ -78,6 +78,7 @@ dependencies = [
  "futures-sink",
  "loom",
  "parking_lot",
+ "pin-project-lite",
  "serde",
  "tokio",
  "tracing",

@@ -9,11 +9,10 @@ mod clickhouse;
 mod control;
 #[cfg(feature = "dashboard")]
 mod dashboard;
-#[cfg(feature = "dashboard")]
 mod health;
 mod metrics;
 mod model;
-mod prometheus;
+pub mod prometheus;
 mod provider;
 mod sources;
 mod telemetry;
@@ -23,13 +22,18 @@ mod traces;
 pub use clickhouse::{ClickHouseConfig, ClickHouseProvider};
 #[cfg(feature = "dashboard")]
 pub use dashboard::{Dashboard, DashboardConfig, SessionConfig, User, hash_password};
-#[cfg(feature = "dashboard")]
+#[cfg(feature = "health")]
 pub use health::Health;
+pub use health::{HealthChecks, HealthSnapshot};
 pub use metrics::{
     HISTORY_SOURCE, METRICS_SERVICE, MetricsConfig, MetricsHealth, MetricsRequest, MetricsService, OWN_SEQUENCE,
     history_sources, query_metrics,
 };
 pub use model::*;
+pub use prometheus::{
+    ActorMetrics, ConnectionMetrics, HistogramMode, MetricSections, MetricsScraper, ScrapeConfig, StreamMetrics,
+    TimingMode, scrape_prometheus,
+};
 pub use provider::*;
 pub use telemetry::{Telemetry, TelemetryConfig, fetch, fetch_samples};
 pub use traces::*;

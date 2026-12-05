@@ -231,6 +231,9 @@ fn take_spans(push: &mut Push, from: &str) -> Vec<(u16, Span)> {
     for (index, (key, _, item)) in push.items.iter_mut().enumerate() {
         let Item::Batch(batch) = item else { continue };
         let Some(parent) = batch.trace() else { continue };
+        if !parent.is_sampled() {
+            continue;
+        }
         let here = parent.child();
         let mut span = Span::begin(parent, here.span, SpanKind::Stream, key.to_string());
         span.peer = Some(from.into());
@@ -812,6 +815,9 @@ impl StreamNode {
             })
         };
         let Some(parent) = TraceContext::current() else { return publish(records, None) };
+        if !parent.is_sampled() {
+            return publish(records, Some(parent));
+        }
         let (here, started) = (parent.child(), Instant::now());
         let mut span = Span::begin(parent, here.span, SpanKind::Stream, key.to_string());
         let published = publish(records, Some(here));

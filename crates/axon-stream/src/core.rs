@@ -471,6 +471,9 @@ pub struct RelayStats {
     /// The history this node keeps on disk for the streams it originates, with a `StreamNodeConfig::disk`.
     pub disk: Option<DiskStats>,
     pub downstream_expired: u64,
+    /// Per-namespace stream gauges and cumulative counters in namespace order.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    pub namespaces: Vec<NamespaceStats>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3688,10 +3691,30 @@ impl<A: Authorizer> RelayCore<A> {
     }
 
     pub fn stats(&self) -> RelayStats {
+        let mut by_ns = self.hub.namespace_stats();
+        #[expect(
+            clippy::disallowed_methods,
+            clippy::iter_over_hash_type,
+            reason = "aggregated into a BTreeMap, the same in any order"
+        )]
+        for key in self.originated.iter() {
+            let entry = by_ns.entry(key.namespace().to_owned()).or_insert_with(|| NamespaceStats {
+                namespace: key.namespace().to_owned(),
+                ..NamespaceStats::default()
+            });
+            entry.originated += 1;
+        }
         let (mut parents, mut orphaned) = (BTreeMap::<&str, ParentStats>::new(), 0);
         for key in &self.feed_keys {
             let Some(feed) = self.feeds.get(key) else { continue };
-            orphaned += feed.current.is_none() as usize;
+            let is_orphaned = feed.current.is_none();
+            orphaned += is_orphaned as usize;
+            let ns_entry = by_ns.entry(key.namespace().to_owned()).or_insert_with(|| NamespaceStats {
+                namespace: key.namespace().to_owned(),
+                ..NamespaceStats::default()
+            });
+            ns_entry.feeds += 1;
+            ns_entry.orphaned += is_orphaned as usize;
             for (link, joining) in [(&feed.current, false), (&feed.joining, true)] {
                 let Some(link) = link else { continue };
                 let entry = parents
@@ -3733,6 +3756,7 @@ impl<A: Authorizer> RelayCore<A> {
             parents: parents.into_values().collect(),
             downstream,
             disk: self.disk.as_ref().map(DiskStore::stats),
+            namespaces: by_ns.into_values().collect(),
             ..self.stats.clone()
         }
     }

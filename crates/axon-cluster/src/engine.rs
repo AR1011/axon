@@ -24,7 +24,10 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use axon::trace::{Scoped, enter, unix_micros};
-use axon::{AtomicHistogram, DeadLetter, DeadLetters, HistogramSnapshot, Span, SpanKind, Stream, TraceContext, Tracer};
+use axon::{
+    AtomicHistogram, DeadLetter, DeadLetters, Histogram, HistogramSnapshot, Span, SpanKind, Stream, TraceContext,
+    Tracer,
+};
 use axon_net::rustls::pki_types::ServerName;
 use axon_net::rustls::{ClientConfig, ServerConfig};
 use axon_net::{
@@ -1413,7 +1416,7 @@ impl RemoteSlotGuard {
         {
             let rtt = at.elapsed();
             self.link.record_rtt(rtt);
-            engine.counters.rtt.record(rtt);
+            engine.counters.rtt_by_lane[self.link.sender.peer().lane as usize].record(rtt);
         }
         Poll::Ready(outcome.into_result())
     }
@@ -1536,12 +1539,16 @@ impl<E: Deref<Target = Engine>> Counted<E> {
         let now = Instant::now();
         let deadline = now + within.map_or(engine.cfg.request_timeout, |d| d.min(LONGEST));
         let parent = TraceContext::current();
-        let span = parent.map(|parent| {
-            let mut span = Span::begin(parent, parent.child().span, SpanKind::Call, name);
-            span.peer = Some(target.node.clone());
-            (span, now)
-        });
-        let here = span.as_ref().map(|(span, _)| TraceContext { span: span.span, ..parent.expect("traced") });
+        let (span, here) = match parent {
+            Some(parent) if parent.is_sampled() => {
+                let mut span = Span::begin(parent, parent.child().span, SpanKind::Call, name);
+                span.peer = Some(target.node.clone());
+                let here = TraceContext { span: span.span, ..parent };
+                (Some((span, now)), Some(here))
+            }
+            Some(parent) => (None, Some(parent)),
+            None => (None, None),
+        };
         Ok((Self { engine, span, ended: false }, deadline, here))
     }
 
@@ -1573,6 +1580,11 @@ impl<E: Deref<Target = Engine>> Counted<E> {
 impl<E: Deref<Target = Engine>> Drop for Counted<E> {
     fn drop(&mut self) {
         if !self.ended {
+            if let Some((mut span, started)) = self.span.take() {
+                span.busy = started.elapsed();
+                span.error = Some("abandoned");
+                self.engine.cfg.tracer.record(span);
+            }
             self.engine.counters.abandoned.fetch_add(1, Relaxed);
         }
     }
@@ -1593,7 +1605,7 @@ struct Counters {
     inbound_expired: AtomicU64,
     connects: AtomicU64,
     dial_failures: AtomicU64,
-    rtt: AtomicHistogram,
+    rtt_by_lane: [AtomicHistogram; 3],
 }
 
 impl Counters {
@@ -1646,6 +1658,8 @@ pub struct EngineStats {
     /// waited for their actor's next generation.
     pub inbound_expired: u64,
     pub request_rtt: HistogramSnapshot,
+    /// Sampled request round trips split by [`Lane`] (`Control = 0`, `Live = 1`, `Bulk = 2`).
+    pub request_rtt_by_lane: [HistogramSnapshot; 3],
     pub connects: u64,
     pub dial_failures: u64,
     pub pending: usize,
@@ -3786,6 +3800,16 @@ impl Engine {
                 })
             })
         });
+        let request_rtt_by_lane = std::array::from_fn(|i| c.rtt_by_lane[i].snapshot());
+        let request_rtt = {
+            let mut merged = Histogram::default();
+            for lane_rtt in &request_rtt_by_lane {
+                if lane_rtt.count() != 0 {
+                    merged.merge(&Histogram::from(lane_rtt));
+                }
+            }
+            if merged.count == 0 { HistogramSnapshot::default() } else { HistogramSnapshot::from(&merged) }
+        };
         EngineStats {
             calls: c.calls.load(Relaxed),
             succeeded: c.succeeded.load(Relaxed),
@@ -3797,7 +3821,8 @@ impl Engine {
             inbound_calls: c.inbound.load(Relaxed),
             inbound_rejected: std::array::from_fn(|i| c.inbound_rejected[i].load(Relaxed)),
             inbound_expired: c.inbound_expired.load(Relaxed),
-            request_rtt: c.rtt.snapshot(),
+            request_rtt,
+            request_rtt_by_lane,
             connects: c.connects.load(Relaxed),
             dial_failures: c.dial_failures.load(Relaxed),
             pending: self.pending.in_use(),

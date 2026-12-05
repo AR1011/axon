@@ -468,6 +468,63 @@ struct Session {
     interests: BTreeSet<StreamKey>,
 }
 
+/// Per-namespace stream gauges and cumulative counters, aggregated without per-`StreamKey` cardinality.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct NamespaceStats {
+    pub namespace: String,
+    pub streams: usize,
+    pub subscriptions: usize,
+    pub recovering: usize,
+    pub queued_bytes: usize,
+    pub queued_records: usize,
+    pub originated: usize,
+    pub feeds: usize,
+    pub orphaned: usize,
+    pub published_batches: u64,
+    pub published_records: u64,
+    pub published_bytes: u64,
+    pub delivered_records: u64,
+    pub delivered_bytes: u64,
+    pub replayed_records: u64,
+    pub coalesced: u64,
+    /// By [`RESET_REASONS`].
+    pub resets: [u64; 6],
+    /// By [`END_REASONS`].
+    pub ends: [u64; 7],
+    /// By [`NAMESPACE_LIMITS`].
+    pub quota_refused: [u64; 5],
+}
+
+/// Maximum individually tracked namespaces in the dense hot-path table before folding into `"_other"`.
+const MAX_TRACKED_NAMESPACES: usize = 254;
+const OTHER_NAMESPACE: &str = "_other";
+
+#[derive(Clone, Debug, Default)]
+struct NamespaceCounters {
+    namespace: String,
+    published_batches: u64,
+    published_records: u64,
+    published_bytes: u64,
+    delivered_records: u64,
+    delivered_bytes: u64,
+    replayed_records: u64,
+    coalesced: u64,
+    resets: [u64; 6],
+    ends: [u64; 7],
+    quota_refused: [u64; 5],
+}
+
+impl NamespaceCounters {
+    fn count(&mut self, terminal: &StreamEvent) {
+        match terminal {
+            StreamEvent::ResetRequired(reason) => self.resets[*reason as usize] += 1,
+            StreamEvent::End(reason) => self.ends[*reason as usize] += 1,
+            _ => {}
+        }
+    }
+}
+
 struct Stream {
     /// `None` until a relay stream sees its first batch and adopts the origin's position.
     cursor: Option<Cursor>,
@@ -476,6 +533,8 @@ struct Stream {
     subscribers: Vec<u32>,
     /// Fed by a parent, so a cursor past its position is one it has not received yet.
     relay: bool,
+    /// Dense index into `StreamHub::ns_stats` for zero-lookup hot-path namespace accounting.
+    ns_idx: u8,
     /// A compacted stream's, at its origin.
     state: Option<MemoryState>,
 }
@@ -559,6 +618,8 @@ struct SubHot {
     tail: u32,
     terminal: Option<Terminal>,
     flags: u8,
+    /// Dense index into `StreamHub::ns_stats` (fits in existing tail padding).
+    ns_idx: u8,
 }
 
 impl SubHot {
@@ -1211,6 +1272,7 @@ fn deliver(
     total: &mut QueueUsage,
     limits: &HubLimits,
     stats: &mut HubStats,
+    ns_stats: &mut [NamespaceCounters],
     demand: &mut Demand,
     key: &StreamKey,
     batch: &SequencedBatch,
@@ -1222,6 +1284,13 @@ fn deliver(
     stats.published_batches += 1;
     stats.published_records += records as u64;
     stats.published_bytes += bytes as u64;
+    let ns = ns_stats.get_mut(stream.ns_idx as usize);
+    let mut coalesced = 0u64;
+    if let Some(ns) = ns {
+        ns.published_batches += 1;
+        ns.published_records += records as u64;
+        ns.published_bytes += bytes as u64;
+    }
     let sub_count = stream.subscribers.len();
     let all_global_fit = sub_count > 0
         && bytes.checked_mul(sub_count).is_some_and(|b| total.bytes.saturating_add(b) <= limits.max_queued_bytes)
@@ -1260,9 +1329,14 @@ fn deliver(
             fast_delivered = 0;
         }
         let mut sub = subs.slot_mut(slot).expect("subscribers are live subscriptions");
+        let before = stats.coalesced;
         let res = sub.offer(batch, total, limits, &mut stats.coalesced);
+        coalesced += stats.coalesced - before;
         if let Err(terminal) = res {
             stats.count(&terminal);
+            if let Some(ns) = ns_stats.get_mut(sub.hot.ns_idx as usize) {
+                ns.count(&terminal);
+            }
             sub.end(terminal, total);
             demand.release(key);
             any_ended = true;
@@ -1271,6 +1345,11 @@ fn deliver(
             rem_bytes = limits.max_queued_bytes.saturating_sub(total.bytes);
             rem_records = limits.max_queued_records.saturating_sub(total.records);
         }
+    }
+    if coalesced > 0
+        && let Some(ns) = ns_stats.get_mut(stream.ns_idx as usize)
+    {
+        ns.coalesced += coalesced;
     }
     if fast_delivered > 0 {
         total.bytes += fast_delivered * bytes;
@@ -1299,6 +1378,10 @@ pub struct StreamHub<A = AllowAll> {
     next_subscription: u64,
     total: QueueUsage,
     stats: HubStats,
+    /// Namespace -> dense slot index in `ns_stats`.
+    ns_index: BTreeMap<String, u8>,
+    /// Cumulative counters per namespace (index `MAX_TRACKED_NAMESPACES` holds `"_other"` overflow).
+    ns_stats: Vec<NamespaceCounters>,
 }
 
 impl<A: Authorizer> StreamHub<A> {
@@ -1333,7 +1416,27 @@ impl<A: Authorizer> StreamHub<A> {
             next_subscription: 1,
             total: QueueUsage::default(),
             stats: HubStats::default(),
+            ns_index: BTreeMap::new(),
+            ns_stats: Vec::new(),
         })
+    }
+
+    fn namespace_slot(&mut self, namespace: &str) -> u8 {
+        if let Some(&idx) = self.ns_index.get(namespace) {
+            return idx;
+        }
+        if self.ns_stats.len() < MAX_TRACKED_NAMESPACES {
+            let idx = self.ns_stats.len() as u8;
+            self.ns_stats.push(NamespaceCounters { namespace: namespace.to_owned(), ..NamespaceCounters::default() });
+            self.ns_index.insert(namespace.to_owned(), idx);
+            idx
+        } else {
+            if self.ns_stats.len() == MAX_TRACKED_NAMESPACES {
+                self.ns_stats
+                    .push(NamespaceCounters { namespace: OTHER_NAMESPACE.to_owned(), ..NamespaceCounters::default() });
+            }
+            MAX_TRACKED_NAMESPACES as u8
+        }
     }
 
     /// Holds the subscriptions of `local`'s session to each namespace's `subscriptions`.
@@ -1362,6 +1465,10 @@ impl<A: Authorizer> StreamHub<A> {
         retry_after: Option<Duration>,
     ) -> StreamError {
         self.stats.quota_refused[limit as usize] += 1;
+        let idx = self.namespace_slot(key.namespace());
+        if let Some(ns) = self.ns_stats.get_mut(idx as usize) {
+            ns.quota_refused[limit as usize] += 1;
+        }
         StreamError::QuotaExceeded { namespace: key.namespace().into(), limit, retry_after }
     }
 
@@ -1393,7 +1500,11 @@ impl<A: Authorizer> StreamHub<A> {
         let Some(mut sub) = self.subs.slot_mut(slot).filter(|s| s.hot.terminal.is_none() && !s.hot.is_done()) else {
             return;
         };
+        let ns_idx = sub.hot.ns_idx;
         self.stats.count(&terminal);
+        if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+            ns.count(&terminal);
+        }
         sub.end(terminal, &mut self.total);
         let key = &sub.cold.key;
         self.demand.release(key);
@@ -1425,7 +1536,11 @@ impl<A: Authorizer> StreamHub<A> {
             } else if let Err(reset) = sub.ready(start) {
                 self.terminate(id, reset);
             } else {
+                let ns_idx = sub.hot.ns_idx;
                 self.stats.count(&terminal);
+                if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                    ns.count(&terminal);
+                }
                 self.streams.get_mut(key).expect("looked up above").subscribers.push(slot);
             }
         }
@@ -1605,8 +1720,10 @@ impl<A: Authorizer> StreamHub<A> {
                 subscribers.push(slot);
             }
         }
+        let ns_idx = self.namespace_slot(key.namespace());
         let state = cursor.and(compacted(policy).map(MemoryState::new));
-        self.streams.insert(key.clone(), Stream { cursor, policy, subscribers, relay: cursor.is_none(), state });
+        self.streams
+            .insert(key.clone(), Stream { cursor, policy, subscribers, relay: cursor.is_none(), ns_idx, state });
         Ok(())
     }
 
@@ -1797,7 +1914,7 @@ impl<A: Authorizer> StreamHub<A> {
         admit: impl FnOnce(&[Payload], Option<usize>) -> Result<(), StreamError>,
     ) -> Result<SequencedBatch, PublishError<Vec<Payload>>> {
         let allowed = self.allowed(publisher, key, Access::Publish);
-        let Self { streams, subs, total, limits, stats, demand, .. } = self;
+        let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
         // The stream is looked up once for all of it: a second lookup on every publish cost 6 % of it.
         let checked = match allowed {
             Ok(()) => publishable(limits, streams, key, &records),
@@ -1824,7 +1941,7 @@ impl<A: Authorizer> StreamHub<A> {
         let batch = SequencedBatch::new(cursor.generation, cursor.sequence + 1, records)
             .expect("validated above")
             .traced(trace);
-        deliver(stream, subs, total, limits, stats, demand, key, &batch);
+        deliver(stream, subs, total, limits, stats, ns_stats, demand, key, &batch);
         self.check();
         Ok(batch)
     }
@@ -1846,15 +1963,19 @@ impl<A: Authorizer> StreamHub<A> {
     /// Counts a publish refused after [`check_publish`](Self::check_publish) passed it.
     pub(crate) fn count_rejected(&mut self, error: &StreamError) {
         self.stats.publish_rejected += 1;
-        if let StreamError::QuotaExceeded { limit, .. } = error {
+        if let StreamError::QuotaExceeded { namespace, limit, .. } = error {
             self.stats.quota_refused[*limit as usize] += 1;
+            let idx = self.namespace_slot(namespace);
+            if let Some(ns) = self.ns_stats.get_mut(idx as usize) {
+                ns.quota_refused[*limit as usize] += 1;
+            }
         }
     }
 
     /// Hands on a batch that took its positions before, as [`DiskStore`](crate::disk::DiskStore) admits them: the one right
     /// after the stream's cursor. `false`, and nothing done, for any other.
     pub(crate) fn commit_admitted(&mut self, key: &StreamKey, batch: &SequencedBatch) -> bool {
-        let Self { streams, subs, total, limits, stats, demand, .. } = self;
+        let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
         let Some(stream) = streams.get_mut(key) else { return false };
         if stream.cursor != Some(Cursor { generation: batch.generation(), sequence: batch.first() - 1 }) {
             return false;
@@ -1863,7 +1984,7 @@ impl<A: Authorizer> StreamHub<A> {
             // Admitted by the same state under the same limits, so it fits.
             let _ = state.apply(batch.records(), &mut |_| Ok(()));
         }
-        deliver(stream, subs, total, limits, stats, demand, key, batch);
+        deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
         self.check();
         true
     }
@@ -1889,7 +2010,7 @@ impl<A: Authorizer> StreamHub<A> {
         batch: SequencedBatch,
     ) -> Result<(Option<SequencedBatch>, bool), PublishError<SequencedBatch>> {
         let allowed = self.allowed(publisher, key, Access::Publish);
-        let Self { streams, subs, total, limits, stats, demand, .. } = self;
+        let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
         let checked = (|| -> Result<(&mut Stream, u64, bool), StreamError> {
             allowed?;
             if batch.len() > limits.max_batch_records || batch.bytes() > limits.max_batch_bytes {
@@ -1920,7 +2041,7 @@ impl<A: Authorizer> StreamHub<A> {
             let fresh = batch.after(published);
             stats.duplicate_records += (offered - fresh.as_ref().map_or(0, SequencedBatch::len)) as u64;
             if let Some(batch) = &fresh {
-                deliver(stream, subs, total, limits, stats, demand, key, batch);
+                deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
                 self.check();
             }
             return Ok((fresh, false));
@@ -1929,9 +2050,9 @@ impl<A: Authorizer> StreamHub<A> {
         let fresh = batch.after(published);
         self.stats.duplicate_records += (offered - fresh.as_ref().map_or(0, SequencedBatch::len)) as u64;
         if let Some(batch) = &fresh {
-            let Self { streams, subs, total, limits, stats, demand, .. } = self;
+            let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
             let stream = streams.get_mut(key).expect("checked above");
-            deliver(stream, subs, total, limits, stats, demand, key, batch);
+            deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
             self.check();
         }
         Ok((fresh, true))
@@ -1999,6 +2120,7 @@ impl<A: Authorizer> StreamHub<A> {
         }
         let stream = self.streams.get_mut(key).expect("checked above");
         let cut = stream.cursor;
+        let ns_idx = stream.ns_idx;
         // A relay holds no state: the subscriber waits for the one its parent sends.
         let pending = (asked == StartPosition::SnapshotThenLive && stream.relay).then(|| source.clone());
         let waiting = match (asked, cut) {
@@ -2017,6 +2139,7 @@ impl<A: Authorizer> StreamHub<A> {
             tail: 0,
             terminal: None,
             flags: FLAG_LIVE,
+            ns_idx,
         };
         let mut cold = SubCold {
             id: 0,
@@ -2314,6 +2437,9 @@ impl<A: Authorizer> StreamHub<A> {
             }
         };
         self.stats.replayed_records += batch.len() as u64;
+        if let Some(ns) = self.ns_stats.get_mut(sub.hot.ns_idx as usize) {
+            ns.replayed_records += batch.len() as u64;
+        }
         let at = sub.queue_len() - sub.hot.tail as usize;
         sub.enqueue(at, StreamEvent::Batch(batch), &mut self.total);
         let progress = if reached == cut.sequence {
@@ -2360,11 +2486,16 @@ impl<A: Authorizer> StreamHub<A> {
             if hot.usage.events != 0 {
                 let bytes = hot.usage.bytes;
                 let records = hot.usage.records;
+                let ns_idx = hot.ns_idx;
                 hot.usage = QueueUsage::default();
                 self.total.bytes -= bytes;
                 self.total.records -= records;
                 self.stats.delivered_bytes += bytes as u64;
                 self.stats.delivered_records += records as u64;
+                if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                    ns.delivered_bytes += bytes as u64;
+                    ns.delivered_records += records as u64;
+                }
             }
             return Ok(Some(event));
         }
@@ -2448,11 +2579,16 @@ impl<A: Authorizer> StreamHub<A> {
             if hot.usage.events != 0 {
                 let bytes = hot.usage.bytes;
                 let records = hot.usage.records;
+                let ns_idx = hot.ns_idx;
                 hot.usage = QueueUsage::default();
                 self.total.bytes -= bytes;
                 self.total.records -= records;
                 self.stats.delivered_bytes += bytes as u64;
                 self.stats.delivered_records += records as u64;
+                if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                    ns.delivered_bytes += bytes as u64;
+                    ns.delivered_records += records as u64;
+                }
             }
             let more = hot.terminal.is_some();
             return Some((event, QueueUsage::default(), more));
@@ -2475,6 +2611,7 @@ impl<A: Authorizer> StreamHub<A> {
             }
             let mut charge = QueueUsage::default();
             if let Some((bytes, records)) = event.charge() {
+                let ns_idx = sub.hot.ns_idx;
                 sub.hot.usage.bytes -= bytes;
                 sub.hot.usage.records -= records;
                 sub.hot.usage.events -= 1;
@@ -2482,6 +2619,10 @@ impl<A: Authorizer> StreamHub<A> {
                 self.total.records -= records;
                 self.stats.delivered_bytes += bytes as u64;
                 self.stats.delivered_records += records as u64;
+                if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                    ns.delivered_bytes += bytes as u64;
+                    ns.delivered_records += records as u64;
+                }
                 if charged {
                     charge = QueueUsage { bytes, records, events: 1 };
                     sub.cold.inflight.add(charge);
@@ -2737,6 +2878,57 @@ impl<A: Authorizer> StreamHub<A> {
             queued_records: self.total.records,
             ..self.stats.clone()
         }
+    }
+
+    /// Per-namespace live gauges and cumulative counters in deterministic namespace order.
+    pub fn namespace_stats(&self) -> BTreeMap<String, NamespaceStats> {
+        let mut by_ns: BTreeMap<String, NamespaceStats> = BTreeMap::new();
+        for c in &self.ns_stats {
+            let entry = by_ns
+                .entry(c.namespace.clone())
+                .or_insert_with(|| NamespaceStats { namespace: c.namespace.clone(), ..NamespaceStats::default() });
+            entry.published_batches += c.published_batches;
+            entry.published_records += c.published_records;
+            entry.published_bytes += c.published_bytes;
+            entry.delivered_records += c.delivered_records;
+            entry.delivered_bytes += c.delivered_bytes;
+            entry.replayed_records += c.replayed_records;
+            entry.coalesced += c.coalesced;
+            for (dst, src) in entry.resets.iter_mut().zip(c.resets) {
+                *dst += src;
+            }
+            for (dst, src) in entry.ends.iter_mut().zip(c.ends) {
+                *dst += src;
+            }
+            for (dst, src) in entry.quota_refused.iter_mut().zip(c.quota_refused) {
+                *dst += src;
+            }
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            clippy::iter_over_hash_type,
+            reason = "aggregated into a BTreeMap, the same in any order"
+        )]
+        for (key, stream) in self.streams.iter() {
+            let ns_name = self.ns_stats.get(stream.ns_idx as usize).map_or(key.namespace(), |c| c.namespace.as_str());
+            let entry = by_ns
+                .entry(ns_name.to_owned())
+                .or_insert_with(|| NamespaceStats { namespace: ns_name.to_owned(), ..NamespaceStats::default() });
+            entry.streams += 1;
+        }
+        for (hot, cold) in self.subs.iter() {
+            let ns_name = self.ns_stats.get(hot.ns_idx as usize).map_or(cold.key.namespace(), |c| c.namespace.as_str());
+            let entry = by_ns
+                .entry(ns_name.to_owned())
+                .or_insert_with(|| NamespaceStats { namespace: ns_name.to_owned(), ..NamespaceStats::default() });
+            entry.subscriptions += 1;
+            if (hot.flags & FLAG_RECOVERING) != 0 {
+                entry.recovering += 1;
+            }
+            entry.queued_bytes += hot.usage.bytes;
+            entry.queued_records += hot.usage.records;
+        }
+        by_ns
     }
 
     fn check(&self) {

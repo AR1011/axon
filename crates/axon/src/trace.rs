@@ -177,8 +177,9 @@ impl std::fmt::Display for TraceId {
     }
 }
 
-/// `span` is the span that causes whatever is sent next; 0 at the root. `flags` are W3C's trace flags, carried as
-/// they came: axon records a traced message whatever they say.
+/// `span` is the span that causes whatever is sent next; 0 at the root. `flags` are W3C's trace flags: contexts
+/// without [`SAMPLED`](Self::SAMPLED) propagate across mailboxes, timers, RPCs and streams for log correlation
+/// without opening or recording spans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraceContext {
     pub trace: TraceId,
@@ -204,6 +205,18 @@ impl TraceContext {
     /// One begun outside the cluster, such as from a `traceparent` header.
     pub const fn new(trace: TraceId, span: u64, flags: u8) -> Self {
         Self { trace, span, flags }
+    }
+
+    /// The W3C trace flags byte.
+    #[inline]
+    pub const fn flags(self) -> u8 {
+        self.flags
+    }
+
+    /// Whether the W3C `sampled` bit (`0x01`) is set.
+    #[inline]
+    pub const fn is_sampled(self) -> bool {
+        (self.flags & Self::SAMPLED) != 0
     }
 
     /// Starts a new trace. With the `tracing` feature it says so, with the trace id, in the current `tracing` span.
@@ -312,23 +325,28 @@ pub(crate) fn set_current_active(context: TraceContext) {
     CURRENT.set(Some(context));
 }
 
-pub struct Scoped<F> {
-    context: Option<TraceContext>,
-    future: Pin<Box<F>>,
+pin_project_lite::pin_project! {
+    /// A future polled with a [`TraceContext`] active on whichever thread polls it, with no heap allocation.
+    pub struct Scoped<F> {
+        context: Option<TraceContext>,
+        #[pin]
+        future: F,
+    }
 }
 
 impl<F> Scoped<F> {
     pub fn new(context: Option<TraceContext>, future: F) -> Self {
-        Self { context, future: Box::pin(future) }
+        Self { context, future }
     }
 }
 
 impl<F: Future> Future for Scoped<F> {
     type Output = F::Output;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let context = self.context;
-        enter(context, || self.future.as_mut().poll(cx))
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let context = *this.context;
+        enter(context, || this.future.poll(cx))
     }
 }
 
@@ -349,6 +367,7 @@ pub enum SpanKind {
 pub enum Attr {
     U64(u64),
     I64(i64),
+    Bool(bool),
     Str(Cow<'static, str>),
 }
 
@@ -361,6 +380,12 @@ impl From<u64> for Attr {
 impl From<i64> for Attr {
     fn from(value: i64) -> Self {
         Self::I64(value)
+    }
+}
+
+impl From<bool> for Attr {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
     }
 }
 
@@ -381,6 +406,7 @@ impl std::fmt::Display for Attr {
         match self {
             Self::U64(n) => write!(f, "{n}"),
             Self::I64(n) => write!(f, "{n}"),
+            Self::Bool(b) => write!(f, "{b}"),
             Self::Str(text) => f.write_str(text),
         }
     }
@@ -394,6 +420,8 @@ pub struct Span {
     pub span: u64,
     /// 0 for the first span of a trace.
     pub parent: u64,
+    /// W3C trace flags from the originating [`TraceContext`].
+    pub flags: u8,
     pub kind: SpanKind,
     /// The message label, the call kind, the stream, or the application's step.
     pub name: Cow<'static, str>,
@@ -404,11 +432,14 @@ pub struct Span {
     pub wait: Duration,
     pub busy: Duration,
     /// What it ended with, when it failed: `error` or `panic` for a handler, `dead_letter` for a message dropped
-    /// before a handler ran it, a call's `CallError::kind`, a stream's error, or the application's own.
+    /// before a handler ran it, a call's `CallError::kind`, `abandoned` for a dropped call, a stream's error, or the
+    /// application's own.
     pub error: Option<&'static str>,
     /// An `App` span's attributes, and a dropped message's `reason`; `None` on axon's other spans. Shared rather than
     /// owned, so that copying a page of spans out of the ring costs no more for them (guide/benchmarks.md).
     pub attrs: Option<Arc<[(&'static str, Attr)]>>,
+    /// Causal links to spans in other traces or earlier batches; `None` unless added with [`AppSpan::link`].
+    pub links: Option<Arc<[(TraceId, u64)]>>,
 }
 
 impl Span {
@@ -430,6 +461,7 @@ impl Span {
             trace: parent.trace,
             span: id,
             parent: parent.span,
+            flags: parent.flags,
             kind,
             name,
             actor: None,
@@ -439,6 +471,7 @@ impl Span {
             busy: Duration::ZERO,
             error: None,
             attrs: None,
+            links: None,
         }
     }
 }
@@ -501,11 +534,75 @@ impl Ring {
     }
 }
 
+/// A page of spans borrowed directly from the tracer ring's shared segments without cloning `Span` structs.
+#[derive(Clone, Debug, Default)]
+pub struct SegmentPage {
+    segments: Vec<(Arc<Vec<Span>>, std::ops::Range<usize>)>,
+    len: usize,
+    next: u64,
+    missed: u64,
+}
+
+impl SegmentPage {
+    /// The underlying shared segment buffers and valid index ranges within each.
+    pub fn segments(&self) -> &[(Arc<Vec<Span>>, std::ops::Range<usize>)] {
+        &self.segments
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Position (`seq`) of the last span in this page, or the requested `after` cursor if empty.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Spans evicted between `after` and the first span returned in this page.
+    pub fn missed(&self) -> u64 {
+        self.missed
+    }
+
+    /// Iterates every span in this page in sequence order without cloning.
+    pub fn iter(&self) -> impl Iterator<Item = &Span> {
+        self.segments.iter().flat_map(|(segment, range)| segment[range.clone()].iter())
+    }
+}
+
+struct ErrorRing {
+    recorded: u64,
+    spans: VecDeque<Span>,
+}
+
+impl ErrorRing {
+    fn new(capacity: usize) -> Self {
+        Self { recorded: 0, spans: VecDeque::with_capacity(capacity) }
+    }
+
+    fn push(&mut self, span: Span, capacity: usize) {
+        if capacity == 0 {
+            return;
+        }
+        self.recorded += 1;
+        if self.spans.len() == capacity {
+            self.spans.pop_front();
+        }
+        self.spans.push_back(span);
+    }
+}
+
 /// The most recent spans of one system.
 pub struct Tracer {
     capacity: usize,
+    error_capacity: usize,
     sample_every: u32,
     ring: Mutex<Ring>,
+    /// Dedicated small ring retaining failed (`error.is_some()`) spans across healthy traffic bursts.
+    errors: Mutex<ErrorRing>,
     /// The most spans a reader looked at in one hold of the ring's lock.
     #[cfg(test)]
     most_held: AtomicUsize,
@@ -528,10 +625,13 @@ impl Tracer {
         // Room for every segment the ring holds at its fullest, taken now: a recorder never waits on the list growing.
         let sealed = VecDeque::with_capacity(if capacity == 0 { 0 } else { capacity.div_ceil(SEGMENT) + 2 });
         let ring = Mutex::new(Ring { next: 0, sealed, open: Arc::new(Vec::with_capacity(SEGMENT)) });
+        let error_capacity = if capacity == 0 { 0 } else { (capacity / 8).clamp(16.min(capacity), 4096) };
         Arc::new(Self {
             capacity,
+            error_capacity,
             sample_every,
             ring,
+            errors: Mutex::new(ErrorRing::new(error_capacity)),
             #[cfg(test)]
             most_held: AtomicUsize::new(0),
             clock,
@@ -573,11 +673,15 @@ impl Tracer {
         let mut ring = self.ring.lock();
         ring.next += 1;
         span.seq = ring.next;
+        let error_copy = (span.error.is_some() && self.error_capacity > 0).then(|| span.clone());
         let open = ring.open_mut();
         open.push(span);
         let evicted = if open.len() == SEGMENT { ring.seal_open(self.capacity) } else { None };
         drop(ring);
         drop(evicted);
+        if let Some(err_span) = error_copy {
+            self.errors.lock().push(err_span, self.error_capacity);
+        }
     }
 
     /// Records a batch of finished spans under a single hold of the ring lock.
@@ -598,11 +702,15 @@ impl Tracer {
         let mut ring = self.ring.lock();
         let mut evicted_one: Option<Arc<Vec<Span>>> = None;
         let mut evicted_more: Vec<Arc<Vec<Span>>> = Vec::new();
+        let mut error_spans: Vec<Span> = Vec::new();
         let mut next = ring.next;
         let mut open = ring.open_mut();
         for mut span in spans.drain(..) {
             next += 1;
             span.seq = next;
+            if span.error.is_some() && self.error_capacity > 0 {
+                error_spans.push(span.clone());
+            }
             open.push(span);
             if open.len() == SEGMENT {
                 ring.next = next;
@@ -620,16 +728,25 @@ impl Tracer {
         drop(ring);
         drop(evicted_one);
         drop(evicted_more);
+        if !error_spans.is_empty() {
+            let mut errors = self.errors.lock();
+            for err_span in error_spans {
+                errors.push(err_span, self.error_capacity);
+            }
+        }
     }
 
-    /// A span of the application's under the current trace, named `name`; `None` outside a trace. It records itself
-    /// when dropped.
+    /// A span of the application's under the current trace, named `name`; `None` outside a sampled trace.
+    /// It records itself when dropped (or when [`AppSpan::scope`] finishes or is dropped).
     pub fn app(self: &Arc<Self>, name: impl Into<Cow<'static, str>>) -> Option<AppSpan> {
         let parent = TraceContext::current()?;
+        if !parent.is_sampled() {
+            return None;
+        }
         let here = parent.child();
         let began = self.clock.now();
         let span = Span::begin_at(parent, here.span, SpanKind::App, name.into(), self.clock.wall_micros_at(began));
-        Some(AppSpan { tracer: self.clone(), span, attrs: Vec::new(), here, began })
+        Some(AppSpan { tracer: self.clone(), span: Some(span), attrs: Vec::new(), links: Vec::new(), here, began })
     }
 
     /// Spans recorded so far, including the ones the ring has dropped.
@@ -642,14 +759,97 @@ impl Tracer {
         self.recorded().saturating_sub(self.capacity as u64)
     }
 
+    /// Capacity of the dedicated error-span ring.
+    pub fn error_capacity(&self) -> usize {
+        self.error_capacity
+    }
+
+    /// Failed (`error.is_some()`) spans recorded into the error ring so far.
+    pub fn errors_recorded(&self) -> u64 {
+        self.errors.lock().recorded
+    }
+
+    /// Failed spans evicted from the error ring.
+    pub fn errors_evicted(&self) -> u64 {
+        self.errors_recorded().saturating_sub(self.error_capacity as u64)
+    }
+
     /// Up to `limit` spans after position `after`, oldest first, read a [`PAGE`](Self::PAGE) at a time.
     pub fn since(&self, after: u64, limit: usize) -> Vec<Span> {
         self.read(after, limit, None)
     }
 
-    /// The spans of `trace` the ring holds, read a page at a time.
+    /// Up to `limit` spans after position `after` returned as shared segment slices without cloning `Span` structs.
+    pub fn since_segments(&self, mut after: u64, limit: usize) -> SegmentPage {
+        let start_after = after;
+        if limit == 0 || self.capacity == 0 {
+            return SegmentPage { segments: Vec::new(), len: 0, next: start_after, missed: 0 };
+        }
+        let mut segments = Vec::with_capacity((limit.min(Self::PAGE) / SEGMENT) + 2);
+        let (mut len, mut newest, mut missed) = (0usize, None, 0u64);
+        while len < limit {
+            let page = Self::PAGE.min(limit - len);
+            let ring = self.ring.lock();
+            let first_page = newest.is_none();
+            let newest = *newest.get_or_insert(ring.next);
+            let base = ring.base();
+            let first = after.saturating_add(1).max(base).max((ring.next + 1).saturating_sub(self.capacity as u64));
+            let avail = newest.saturating_add(1).saturating_sub(first) as usize;
+            let held = avail.min(page);
+            if held == 0 {
+                break;
+            }
+            if first_page {
+                missed = first.saturating_sub(start_after.saturating_add(1));
+            }
+            let (from, to) = ((first - base) as usize, (first - base) as usize + held);
+            let mut at = from;
+            while at < to {
+                let start = at / SEGMENT * SEGMENT;
+                let end = (start + SEGMENT).min(to);
+                segments.push((ring.segment(at / SEGMENT).clone(), at - start..end - start));
+                at = end;
+            }
+            drop(ring);
+            len += held;
+            after = first + held as u64 - 1;
+            #[cfg(test)]
+            self.most_held.fetch_max(held, Ordering::Relaxed);
+            if held < page {
+                break;
+            }
+        }
+        SegmentPage { segments, len, next: if len == 0 { start_after } else { after }, missed }
+    }
+
+    /// Up to `limit` retained failed (`error.is_some()`) spans with `seq > after`, oldest first.
+    /// These survive high-volume healthy span bursts that evict the main ring.
+    pub fn errors_since(&self, after: u64, limit: usize) -> Vec<Span> {
+        if limit == 0 || self.error_capacity == 0 {
+            return Vec::new();
+        }
+        let errors = self.errors.lock();
+        let skip = errors.spans.partition_point(|s| s.seq <= after);
+        errors.spans.iter().skip(skip).take(limit).cloned().collect()
+    }
+
+    /// The spans of `trace` the ring holds (plus any failed spans still retained in the error ring), read a page at a time.
     pub fn trace(&self, trace: TraceId) -> Vec<Span> {
-        self.read(0, usize::MAX, Some(trace))
+        let mut out = self.read(0, usize::MAX, Some(trace));
+        if self.error_capacity > 0 {
+            let errors = self.errors.lock();
+            let mut added = false;
+            for err in errors.spans.iter().filter(|s| s.trace == trace) {
+                if out.binary_search_by_key(&err.seq, |s| s.seq).is_err() {
+                    out.push(err.clone());
+                    added = true;
+                }
+            }
+            if added {
+                out.sort_by_key(|s| s.seq);
+            }
+        }
+        out
     }
 
     /// Copies the spans after `after`, of `trace` alone if given, up to `limit`, taking a page of them per hold of
@@ -667,8 +867,11 @@ impl Tracer {
             let newest = *newest.get_or_insert(ring.next);
             let base = ring.base();
             let first = after.saturating_add(1).max(base).max((ring.next + 1).saturating_sub(self.capacity as u64));
-            let avail = (newest + 1).saturating_sub(first) as usize;
+            let avail = newest.saturating_add(1).saturating_sub(first) as usize;
             let held = avail.min(page);
+            if held == 0 {
+                break;
+            }
             let (from, to) = ((first - base) as usize, (first - base) as usize + held);
             let mut at = from;
             while at < to {
@@ -701,25 +904,40 @@ impl Tracer {
     }
 }
 
-/// A step of the application's inside a trace, from [`Tracer::app`]. What is sent under [`enter`](Self::enter) is
-/// its child. Dropped, it records itself, `busy` from its start.
+/// A step of the application's inside a trace, from [`Tracer::app`]. What is sent under [`enter`](Self::enter) or
+/// [`scope`](Self::scope) is its child. Dropped, it records itself, `busy` from its start.
 pub struct AppSpan {
     tracer: Arc<Tracer>,
-    span: Span,
+    span: Option<Span>,
     attrs: Vec<(&'static str, Attr)>,
+    links: Vec<(TraceId, u64)>,
     here: TraceContext,
     began: Duration,
 }
 
 impl AppSpan {
+    /// The [`TraceContext`] representing this span.
+    #[inline]
+    pub const fn context(&self) -> TraceContext {
+        self.here
+    }
+
     pub fn attr(&mut self, key: &'static str, value: impl Into<Attr>) -> &mut Self {
         self.attrs.push((key, value.into()));
         self
     }
 
+    /// Links this span to another span (for example, a producer span in a batch or another trace).
+    pub fn link(&mut self, trace: TraceId, span: u64) -> &mut Self {
+        self.links.push((trace, span));
+        self
+    }
+
     /// Marks it failed, with `kind` the name of what went wrong.
     pub fn error(&mut self, kind: &'static str) -> &mut Self {
-        self.span.error = Some(kind);
+        if let Some(span) = &mut self.span {
+            span.error = Some(kind);
+        }
         self
     }
 
@@ -727,14 +945,45 @@ impl AppSpan {
     pub fn enter<T>(&self, f: impl FnOnce() -> T) -> T {
         self.here.enter(f)
     }
+
+    /// Keeps this span alive across `.await`, activating its [`TraceContext`] on every poll, and records it
+    /// when `future` completes or is dropped.
+    pub fn scope<F: Future>(self, future: F) -> AppScoped<F> {
+        AppScoped { span: Some(self), future }
+    }
 }
 
 impl Drop for AppSpan {
     fn drop(&mut self) {
-        let busy = self.tracer.clock.now().saturating_sub(self.began);
-        let attrs = (!self.attrs.is_empty()).then(|| std::mem::take(&mut self.attrs).into());
-        let name = std::mem::take(&mut self.span.name);
-        self.tracer.record(Span { name, attrs, busy, ..self.span.clone() });
+        let Some(mut span) = self.span.take() else { return };
+        span.busy = self.tracer.clock.now().saturating_sub(self.began);
+        span.attrs = (!self.attrs.is_empty()).then(|| std::mem::take(&mut self.attrs).into());
+        span.links = (!self.links.is_empty()).then(|| std::mem::take(&mut self.links).into());
+        self.tracer.record(span);
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// A future running inside an [`AppSpan`], activating its [`TraceContext`] on every poll and recording
+    /// the span when the future completes or is dropped, with no heap allocation.
+    pub struct AppScoped<F> {
+        span: Option<AppSpan>,
+        #[pin]
+        future: F,
+    }
+}
+
+impl<F: Future> Future for AppScoped<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        let context = this.span.as_ref().map(AppSpan::context);
+        let polled = enter(context, || this.future.poll(cx));
+        if polled.is_ready() {
+            drop(this.span.take());
+        }
+        polled
     }
 }
 

@@ -258,9 +258,9 @@ async fn a_context_from_outside_keeps_its_id_and_flags_through_tells_timers_and_
     let witness = system.spawn(Witness(seen.clone())).start().unwrap();
     let router = system.spawn(Router(witness.clone())).start().unwrap();
     let id = TraceId::new(0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736).unwrap();
-    let outside = TraceContext::new(id, 0x00f0_67aa_0ba9_02b7, 0);
-
-    outside.scope(async { router.send(Front::Go).await.unwrap() }).await;
+    // Unsampled (flags = 0x00): propagates trace_id and flags across tells, timers, and jobs without recording spans.
+    let unsampled = TraceContext::new(id, 0x00f0_67aa_0ba9_02b7, 0);
+    unsampled.scope(async { router.send(Front::Go).await.unwrap() }).await;
     for _ in 0..250 {
         if seen.lock().len() == 3 {
             break;
@@ -269,11 +269,29 @@ async fn a_context_from_outside_keeps_its_id_and_flags_through_tells_timers_and_
     }
 
     // Go tells, Later is a timer's and tells, Fetched is a job's completion and tells.
+    let unsampled_seen = std::mem::take(&mut *seen.lock());
+    assert_eq!(unsampled_seen.iter().map(|(label, _)| *label).collect::<Vec<_>>(), ["work", "work", "fail"]);
+    assert!(unsampled_seen.iter().all(|(_, c)| c.is_some_and(|c| (c.trace, c.flags) == (id, 0))), "{unsampled_seen:?}");
+    assert!(system.tracer().trace(id).is_empty(), "unsampled trace records no spans");
+    assert_eq!(system.tracer().recorded(), 0, "unsampled trace touches neither ring nor counters");
+    assert!(unsampled.enter(|| system.tracer().app("skipped")).is_none(), "app span skipped when unsampled");
+
+    // Sampled with extra flags (0x03 = SAMPLED | 0x02): propagates flags and records every hop with Span.flags = 0x03.
+    let sampled_id = TraceId::new(0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4737).unwrap();
+    let outside = TraceContext::new(sampled_id, 0x00f0_67aa_0ba9_02b7, 0x03);
+    outside.scope(async { router.send(Front::Go).await.unwrap() }).await;
+    for _ in 0..250 {
+        if seen.lock().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let seen = seen.lock().clone();
     assert_eq!(seen.iter().map(|(label, _)| *label).collect::<Vec<_>>(), ["work", "work", "fail"]);
-    assert!(seen.iter().all(|(_, c)| c.is_some_and(|c| (c.trace, c.flags) == (id, 0))), "{seen:?}");
-    let spans = system.tracer().trace(id);
+    assert!(seen.iter().all(|(_, c)| c.is_some_and(|c| (c.trace, c.flags) == (sampled_id, 0x03))), "{seen:?}");
+    let spans = system.tracer().trace(sampled_id);
     assert_eq!(spans.len(), 6, "every hop is in the trace begun outside: {spans:?}");
+    assert!(spans.iter().all(|s| s.flags == 0x03), "Span.flags preserves trace flags: {spans:?}");
     let go = spans.iter().find(|s| s.name == "go").unwrap();
     assert_eq!(go.parent, outside.span, "the first span's parent is the one from outside");
     assert_eq!(TraceContext::root().flags, TraceContext::SAMPLED);
@@ -573,4 +591,87 @@ async fn a_sampled_trace_is_not_logged_as_started() {
     let events = bridge::events(spans[0].trace);
     assert_eq!(events.len(), 1, "the handle span alone: {events:?}");
     assert!(events[0].1.contains_key("span"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_span_scope_propagates_across_await_and_records_attrs_and_links() {
+    let tracer = Tracer::new(64, 0);
+    let root = TraceContext::root();
+    let linked_trace = TraceContext::root().trace;
+
+    let mut step = root.enter(|| tracer.app("batch.process")).expect("sampled trace");
+    let step_ctx = step.context();
+    assert_eq!(step_ctx.trace, root.trace);
+    step.attr("retry", true).attr("count", 3u64).link(linked_trace, 0xbeef);
+
+    let (before_yield, after_yield) = step
+        .scope(async {
+            let a = TraceContext::current();
+            tokio::task::yield_now().await;
+            let b = TraceContext::current();
+            (a, b)
+        })
+        .await;
+    assert_eq!(before_yield, Some(step_ctx));
+    assert_eq!(after_yield, Some(step_ctx));
+
+    let spans = tracer.since(0, 16);
+    assert_eq!(spans.len(), 1);
+    let s = &spans[0];
+    assert_eq!(s.span, step_ctx.span);
+    assert_eq!(s.flags, TraceContext::SAMPLED);
+    assert_eq!(s.attrs.as_deref(), Some(&[("retry", axon::Attr::Bool(true)), ("count", axon::Attr::U64(3))][..]));
+    assert_eq!(s.links.as_deref(), Some(&[(linked_trace, 0xbeef)][..]));
+    assert_eq!(axon::Attr::from(true).to_string(), "true");
+    assert_eq!(axon::Attr::from(false).to_string(), "false");
+
+    // Dropping an AppScoped future before completion still records the span.
+    let cancelled = root.enter(|| tracer.app("cancelled")).expect("sampled");
+    let fut = cancelled.scope(std::future::pending::<()>());
+    drop(fut);
+    assert_eq!(tracer.recorded(), 2);
+    assert_eq!(tracer.since(1, 16)[0].name, "cancelled");
+}
+
+#[test]
+fn since_segments_drains_without_cloning_and_error_ring_survives_healthy_burst() {
+    let tracer = Tracer::new(128, 0);
+    let failed_trace = TraceContext::root();
+    let ok_trace = TraceContext::root();
+
+    let mut err_span = Span::begin(failed_trace, 77, SpanKind::Call, "rpc.fail");
+    err_span.error = Some("timeout");
+    tracer.record(err_span);
+
+    // Flood the main ring far past its 128-span capacity with healthy spans.
+    for i in 1..=600u64 {
+        tracer.record(Span::begin(ok_trace, i, SpanKind::Handle, "healthy"));
+    }
+
+    // Main ring evicted the early error span, so `since_segments` sees only the tail.
+    let page = tracer.since_segments(0, 1000);
+    assert_eq!(page.len(), 128);
+    assert_eq!(page.next(), 601);
+    assert_eq!(page.missed(), 601 - 128);
+    assert!(!page.segments().is_empty());
+    let seqs: Vec<u64> = page.iter().map(|s| s.seq).collect();
+    assert_eq!(seqs, (474..=601).collect::<Vec<_>>());
+    assert_eq!(
+        page.iter().map(|s| s.seq).collect::<Vec<_>>(),
+        tracer.since(0, 1000).iter().map(|s| s.seq).collect::<Vec<_>>()
+    );
+
+    // Error ring still holds the failed span despite the 600-span healthy burst.
+    assert!(tracer.error_capacity() >= 16);
+    assert_eq!(tracer.errors_recorded(), 1);
+    assert_eq!(tracer.errors_evicted(), 0);
+    let errs = tracer.errors_since(0, 16);
+    assert_eq!(errs.len(), 1);
+    assert_eq!((errs[0].seq, errs[0].trace, errs[0].span, errs[0].error), (1, failed_trace.trace, 77, Some("timeout")));
+    assert!(tracer.errors_since(1, 16).is_empty());
+
+    // `Tracer::trace` also recovers the retained failed span.
+    let by_trace = tracer.trace(failed_trace.trace);
+    assert_eq!(by_trace.len(), 1);
+    assert_eq!(by_trace[0].error, Some("timeout"));
 }

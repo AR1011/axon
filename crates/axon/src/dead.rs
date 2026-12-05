@@ -118,10 +118,12 @@ impl DeadLetters {
     /// ended. `cause`, when given, also sets `trace`; with `None` the letter keeps the trace it carries.
     pub fn record(&self, mut letter: DeadLetter, cause: Option<TraceContext>) {
         if let Some(cause) = cause {
-            let mut span = Span::begin(cause, cause.child().span, SpanKind::Handle, letter.label);
-            (span.actor, span.peer, span.error) = (letter.actor, letter.peer.clone(), Some("dead_letter"));
-            span.attrs = Some([("reason", Attr::from(letter.reason))].into());
-            self.tracer.record(span);
+            if cause.is_sampled() {
+                let mut span = Span::begin(cause, cause.child().span, SpanKind::Handle, letter.label);
+                (span.actor, span.peer, span.error) = (letter.actor, letter.peer.clone(), Some("dead_letter"));
+                span.attrs = Some([("reason", Attr::from(letter.reason))].into());
+                self.tracer.record(span);
+            }
             letter.trace = Some(cause.trace);
         }
         let now = self.clock.now();

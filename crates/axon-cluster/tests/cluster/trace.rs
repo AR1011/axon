@@ -41,14 +41,23 @@ async fn a_trace_crosses_nodes_and_untraced_calls_carry_nothing() {
         reply.expect("a request").send(Bytes::copy_from_slice(&here.to_bytes())).map_err(|_| Rejection::Stopped)
     };
     a.cluster.serve("echo", 0xE1, 1, echo).unwrap();
+    // Unsampled (flags = 0x02): propagates trace_id and flags across RPC, records zero spans.
+    let unsampled_id = axon::TraceId::new(0xfedc_ba98_7654_3210_0123_4567_89ab_cdee).unwrap();
+    let unsampled = TraceContext::new(unsampled_id, 0x1234, 0x02);
+    let answer = unsampled.scope(b.cluster.request("a", "echo", 0xE1, 1, Bytes::new())).await.unwrap();
+    let far = TraceContext::from_bytes(answer[..].try_into().unwrap()).unwrap();
+    assert_eq!((far.trace, far.flags), (unsampled_id, 0x02));
+    assert!(b.system.tracer().trace(unsampled_id).is_empty(), "unsampled RPC records no call span");
+
+    // Sampled with extra flags (0x03): propagates and records the Call span with flags = 0x03.
     let id = axon::TraceId::new(0xfedc_ba98_7654_3210_0123_4567_89ab_cdef).unwrap();
-    let outside = TraceContext::new(id, 0x1234, 0x02);
+    let outside = TraceContext::new(id, 0x1234, 0x03);
     let answer = outside.scope(b.cluster.request("a", "echo", 0xE1, 1, Bytes::new())).await.unwrap();
     let far = TraceContext::from_bytes(answer[..].try_into().unwrap()).unwrap();
-    assert_eq!((far.trace, far.flags), (id, 0x02));
+    assert_eq!((far.trace, far.flags), (id, 0x03));
     let calls = b.system.tracer().trace(id);
     let call = calls.iter().find(|s| s.span == far.span).expect("the far end is a call's child");
-    assert_eq!((call.kind, call.parent), (SpanKind::Call, outside.span));
+    assert_eq!((call.kind, call.parent, call.flags), (SpanKind::Call, outside.span, 0x03));
 }
 
 /// Keeps the fields of every `axon::trace` event in `CAPTURED`.
@@ -196,4 +205,107 @@ async fn a_failed_call_span_names_its_error_kind() {
     let errors: Vec<_> = spans.iter().filter(|s| s.error.is_some()).map(|s| (s.kind, s.error)).collect();
     let call = |error| (SpanKind::Call, Some(error));
     assert_eq!(errors, [call("timeout"), call("rejected.full"), call("outcome_unknown")]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_rpc_records_a_span_with_abandoned_error() {
+    let discovery = MemoryDiscovery::new();
+    let (a, b) = (node("a", &discovery).await, node("b", &discovery).await);
+    sees(&b, 2).await;
+    let arrived = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = arrived.clone();
+    a.cluster
+        .serve("hang", 0xE5, 1, move |_: &axon_net::Identity, _, reply| {
+            seen.lock().unwrap().push(reply);
+            Ok(())
+        })
+        .unwrap();
+
+    // Warm the route cache first outside the trace so the trace only contains the abandoned request.
+    let _ =
+        tokio::time::timeout(Duration::from_millis(80), b.cluster.request("a", "hang", 0xE5, 1, Bytes::new())).await;
+    arrived.lock().unwrap().clear();
+
+    let root = TraceContext::root();
+    let timed = tokio::time::timeout(
+        Duration::from_millis(80),
+        root.scope(b.cluster.request("a", "hang", 0xE5, 1, Bytes::new())),
+    )
+    .await;
+    assert!(timed.is_err(), "caller cancels before reply");
+
+    let spans = b.system.tracer().trace(root.trace);
+    let abandoned = spans
+        .iter()
+        .find(|s| s.kind == SpanKind::Call && s.error == Some("abandoned"))
+        .expect("dropping an in-flight RPC records an abandoned span");
+    assert_eq!(abandoned.peer.as_deref(), Some("a"));
+    assert!(abandoned.busy > Duration::ZERO);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn link_meters_render_registered_protocol_names_instead_of_hex() {
+    let discovery = MemoryDiscovery::new();
+    let (a, b) = (node("a", &discovery).await, node("b", &discovery).await);
+    sees(&a, 2).await;
+    sees(&b, 2).await;
+
+    // 1. Raw endpoint with explicit protocol name registration on both sides.
+    a.cluster
+        .endpoint("named_raw", 0xABCD, 1)
+        .protocol_name("my.protocol")
+        .serve(|_: &axon_net::Identity, body, reply| reply.expect("request").send(body).map_err(|_| Rejection::Stopped))
+        .unwrap();
+    b.cluster.register_protocol_name(0xABCD, "my.protocol");
+    let reply = b.cluster.request("a", "named_raw", 0xABCD, 1, Bytes::from_static(b"hi")).await.unwrap();
+    assert_eq!(reply, Bytes::from_static(b"hi"));
+
+    // 2. Named WireProtocol / Contract auto-registers its NAME.
+    struct NamedApi;
+    impl WireProtocol for NamedApi {
+        type Message = Bytes;
+        type Reply = Bytes;
+        const ID: u64 = 0xBEEF;
+        const SCHEMA: u16 = 1;
+        const NAME: &'static str = "echo.v1";
+
+        fn encode(message: Bytes) -> Result<Bytes, CallError> {
+            Ok(message)
+        }
+        fn decode_reply(body: Bytes) -> Result<Bytes, CallError> {
+            Ok(body)
+        }
+    }
+    impl ActorProtocol for NamedApi {
+        type Mailbox = (Bytes, Option<axon_cluster::Reply<Bytes>>);
+        fn decode(body: Bytes, reply: Option<axon_cluster::Reply<Bytes>>) -> Result<Self::Mailbox, Rejection> {
+            Ok((body, reply))
+        }
+        fn encode_reply(reply: Bytes) -> Result<Bytes, CallError> {
+            Ok(reply)
+        }
+    }
+    struct EchoActor;
+    impl Actor for EchoActor {
+        type Message = (Bytes, Option<axon_cluster::Reply<Bytes>>);
+        type Error = ();
+        fn on_message(&mut self, (b, r): Self::Message, _: &mut Context<'_, Self>) -> Result<(), ()> {
+            if let Some(r) = r {
+                let _ = r.send(b);
+            }
+            Ok(())
+        }
+    }
+    let actor = a.system.spawn(EchoActor).start().unwrap();
+    a.cluster.publish::<NamedApi>(&actor, "echo_named").unwrap();
+    let remote = b.cluster.resolve::<NamedApi>("echo_named").await.unwrap();
+    assert_eq!(remote.request(Bytes::from_static(b"ok")).await.unwrap(), Bytes::from_static(b"ok"));
+
+    for (label, node) in [("a", &a), ("b", &b)] {
+        let protos: HashSet<String> = node.cluster.stats().links.into_iter().filter_map(|l| l.protocol).collect();
+        assert!(protos.contains("my.protocol"), "{label} missing my.protocol: {protos:?}");
+        assert!(protos.contains("echo.v1"), "{label} missing echo.v1: {protos:?}");
+        assert!(!protos.contains("000000000000abcd"), "{label} rendered hex instead of name: {protos:?}");
+        assert!(!protos.contains("000000000000beef"), "{label} rendered hex instead of name: {protos:?}");
+    }
 }

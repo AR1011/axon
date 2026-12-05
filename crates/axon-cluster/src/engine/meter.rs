@@ -13,7 +13,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
 
 use crate::membership::Membership;
-use crate::wire::CONTROL_PROTOCOL;
+use crate::wire::protocol_label;
 
 /// One protocol's frames on one link and their bytes: the header and the payload before compression. Sent then
 /// received.
@@ -227,9 +227,22 @@ pub(crate) struct Meters {
     book: Mutex<Book>,
     /// Shared region labels across links on this node so idle links do not duplicate region strings.
     regions: Mutex<Vec<Arc<str>>>,
+    /// Registered human-readable names for protocol ids (overrides 16-digit hex in `LinkMeter.protocol`).
+    names: RwLock<BTreeMap<u64, Arc<str>>>,
 }
 
 impl Meters {
+    /// Registers a human-readable name for `protocol` so [`LinkMeter::protocol`] renders it instead of 16 hex digits.
+    pub fn register_protocol_name(&self, protocol: u64, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        if self.names.read().get(&protocol).is_some_and(|existing| &**existing == name) {
+            return;
+        }
+        self.names.write().insert(protocol, Arc::from(name));
+    }
+
     fn intern_region(&self, region: &str) -> Arc<str> {
         let mut regions = self.regions.lock();
         if let Some(existing) = regions.iter().find(|r| &***r == region) {
@@ -270,6 +283,7 @@ impl Meters {
             }
             totals
         };
+        let names = self.names.read();
         let mut rows = Vec::new();
         for ((region, lane), totals) in totals {
             let row = |sent: bool, protocol, [frames, frame_bytes, wire_bytes]: [u64; 3]| {
@@ -288,7 +302,7 @@ impl Meters {
             let [tx, rx] = totals.wire;
             rows.extend([row(true, None, [0, 0, tx]), row(false, None, [0, 0, rx])]);
             for (protocol, [sent, sent_bytes, received, received_bytes]) in totals.protocols {
-                let label = label(protocol);
+                let label = label(protocol, &names);
                 rows.push(row(true, Some(label.clone()), [sent, sent_bytes, 0]));
                 rows.push(row(false, Some(label), [received, received_bytes, 0]));
             }
@@ -297,12 +311,13 @@ impl Meters {
     }
 }
 
-/// `axon.control` for the system endpoints, else the id as 16 hex digits. 0 counts what went under no known protocol.
-fn label(protocol: u64) -> String {
-    match protocol {
-        CONTROL_PROTOCOL => "axon.control".into(),
-        _ => format!("{protocol:016x}"),
+/// Registered name, else axon's built-in name (`axon.control`, `axon.stream`, `axon.lease`, `axon.quota`),
+/// else the id as 16 hex digits. 0 counts what went under no known protocol.
+fn label(protocol: u64, names: &BTreeMap<u64, Arc<str>>) -> String {
+    if let Some(name) = names.get(&protocol) {
+        return name.to_string();
     }
+    protocol_label(protocol, "").into_owned()
 }
 
 /// What crossed the links between two regions on one lane, as this node counted it, since it started. Never reset:

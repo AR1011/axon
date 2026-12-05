@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axon::{
@@ -48,6 +48,11 @@ pub struct TelemetryConfig {
     /// once when the wall stepped back; zero stores every series every sample. At most half of [`HELD_MS`], so a
     /// store can tell a series that holds its value from one that has ended.
     pub rewrite_unchanged: Duration,
+    /// When `true` (default), spawns the periodic background sampler loop for snapshots and cluster history.
+    /// Set to `false` when using scrape-on-demand Prometheus exposition ([`Telemetry::prometheus_text`]) alone.
+    pub background_loop: bool,
+    /// Bounded-cardinality settings used by [`Telemetry::prometheus_text`].
+    pub scrape: crate::prometheus::ScrapeConfig,
     pub access: AccessPolicy,
 }
 
@@ -67,6 +72,8 @@ impl Default for TelemetryConfig {
             process_metrics: false,
             host_metrics: false,
             rewrite_unchanged: Duration::from_secs(30),
+            background_loop: true,
+            scrape: crate::prometheus::ScrapeConfig::default(),
             access: AccessPolicy::Deny,
         }
     }
@@ -184,6 +191,7 @@ struct Inner {
     sampler: Mutex<Sampler>,
     /// A batch was dropped, or a reader missed some: the next one carries every series, not only those that changed.
     lost: AtomicBool,
+    capped_total: AtomicU64,
     streams: Mutex<Option<axon_stream::StreamNode>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -195,6 +203,7 @@ pub struct Telemetry(Arc<Inner>);
 impl Telemetry {
     pub async fn start(system: &ActorSystem, cluster: &Cluster, cfg: TelemetryConfig) -> Result<Self, String> {
         cfg.validate()?;
+        let background_loop = cfg.background_loop;
         let inner = Arc::new(Inner {
             system: system.downgrade(),
             cluster: cluster.clone(),
@@ -204,23 +213,28 @@ impl Telemetry {
             state: Mutex::default(),
             sampler: Mutex::new(Sampler::new(Sources::new(cfg.process_metrics, cfg.host_metrics))),
             lost: AtomicBool::new(false),
+            capped_total: AtomicU64::new(0),
             streams: Mutex::default(),
             task: Mutex::default(),
             cfg,
         });
-        let first = inner.clone();
-        #[expect(clippy::disallowed_methods, reason = "telemetry reads real threads; the World never runs it")]
-        tokio::task::spawn_blocking(move || first.sample()).await.map_err(|e| e.to_string())?;
+        if background_loop {
+            let first = inner.clone();
+            #[expect(clippy::disallowed_methods, reason = "telemetry reads real threads; the World never runs it")]
+            tokio::task::spawn_blocking(move || first.sample()).await.map_err(|e| e.to_string())?;
+        }
 
         let (weak, access) = (Arc::downgrade(&inner), inner.cfg.access.clone());
         serve(cluster, TELEMETRY_SERVICE, access, weak.clone(), "telemetry stopped", Inner::serve)?;
         system.attach_extension(inner.clone()).map_err(|e| e.to_string())?;
-        // The first sample was taken above.
-        let run = every(weak, inner.cfg.sample_interval, true, |inner| async move {
-            #[expect(clippy::disallowed_methods, reason = "telemetry reads real threads; the World never runs it")]
-            let _ = tokio::task::spawn_blocking(move || inner.sample()).await;
-        });
-        *inner.task.lock() = Some(tokio::spawn(run));
+        if background_loop {
+            // The first sample was taken above.
+            let run = every(weak, inner.cfg.sample_interval, true, |inner| async move {
+                #[expect(clippy::disallowed_methods, reason = "telemetry reads real threads; the World never runs it")]
+                let _ = tokio::task::spawn_blocking(move || inner.sample()).await;
+            });
+            *inner.task.lock() = Some(tokio::spawn(run));
+        }
         Ok(Self(inner))
     }
 
@@ -234,9 +248,31 @@ impl Telemetry {
         self.0.state.lock().snapshot.clone()
     }
 
+    /// Scrapes live metrics on demand and renders them as bounded-cardinality Prometheus text using
+    /// [`TelemetryConfig::scrape`]. Works with `background_loop: false` and with `--no-default-features`.
+    pub fn prometheus_text(&self) -> String {
+        self.prometheus_text_with(&self.0.cfg.scrape)
+    }
+
+    /// Scrapes live metrics on demand using an explicit [`ScrapeConfig`](crate::ScrapeConfig).
+    pub fn prometheus_text_with(&self, config: &crate::prometheus::ScrapeConfig) -> String {
+        let Some(system) = self.0.system.upgrade() else { return String::new() };
+        let streams = self.0.streams.lock().clone();
+        crate::prometheus::scrape_with_counter(
+            &system,
+            Some(&self.0.cluster),
+            streams.as_ref(),
+            config,
+            &self.0.capped_total,
+        )
+    }
+
     /// The last sample in the Prometheus text format, rendered once however many scrapes ask for it.
-    #[cfg_attr(not(feature = "dashboard"), expect(dead_code, reason = "served by Health"))]
+    #[cfg_attr(not(feature = "health"), expect(dead_code, reason = "served by Health"))]
     pub(crate) fn exposition(&self) -> Bytes {
+        if !self.0.cfg.background_loop {
+            return self.prometheus_text().into();
+        }
         let mut state = self.0.state.lock();
         let State { latest, exposition, .. } = &mut *state;
         exposition.get_or_insert_with(|| crate::prometheus::render(latest).into()).clone()
@@ -347,12 +383,12 @@ impl Inner {
             }
             Request::Spans { incarnation: asked, after, limit } => {
                 let after = self.after(&asked, after);
-                let spans = self.spans(|tracer| tracer.since(after, limit.min(MAX_TRACE_LIMIT)))?;
+                let spans = self.spans_segments(|tracer| tracer.since_segments(after, limit.min(MAX_TRACE_LIMIT)))?;
                 let missed = self.missed(&asked, after, spans.first().map(|(seq, _)| *seq));
                 page(spans, after, max, |next, spans| SpanPage { incarnation: incarnation(), next, missed, spans })?
             }
             Request::Traces { limit } => {
-                let spans = self.spans(|tracer| tracer.since(0, usize::MAX))?;
+                let spans = self.spans_segments(|tracer| tracer.since_segments(0, usize::MAX))?;
                 let mut traces = summarize(spans.iter().map(|(_, span)| span));
                 traces.sort_by_key(|t| std::cmp::Reverse(t.start_us));
                 traces.truncate(limit.min(MAX_TRACE_LIMIT));
@@ -436,6 +472,22 @@ impl Inner {
             (span.seq, SpanRecord::new(span, node, name.as_deref().unwrap_or_default()))
         };
         Ok(pick(system.tracer()).iter().map(&mut record).collect())
+    }
+
+    fn spans_segments(
+        &self,
+        pick: impl FnOnce(&axon::Tracer) -> axon::SegmentPage,
+    ) -> Result<Vec<(u64, SpanRecord)>, String> {
+        let system = self.system.upgrade().ok_or("system stopped")?;
+        let node = &self.cluster.identity().node_id;
+        let mut names = HashMap::new();
+        let page = pick(system.tracer());
+        let mut out = Vec::with_capacity(page.len());
+        for span in page.iter() {
+            let name = span.actor.and_then(|(id, _)| names.entry(id).or_insert_with(|| system.name_of(id)).clone());
+            out.push((span.seq, SpanRecord::new(span, node, name.as_deref().unwrap_or_default())));
+        }
+        Ok(out)
     }
 
     /// The ring holds encoded batches, so a page is its header, a count, and those bytes as they are.

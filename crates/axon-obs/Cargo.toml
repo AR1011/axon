@@ -18,13 +18,16 @@ all-features = true
 [features]
 system-metrics = ["dep:sysinfo"]
 clickhouse = ["dep:reqwest", "dep:zstd"]
-dashboard = [
+health = [
   "tokio/macros",
   "tokio/net",
-  "dep:argon2",
   "dep:axum",
-  "dep:base64",
   "dep:hyper-util",
+]
+dashboard = [
+  "health",
+  "dep:argon2",
+  "dep:base64",
   "dep:include_dir",
   "dep:ring",
   "dep:tokio-rustls",

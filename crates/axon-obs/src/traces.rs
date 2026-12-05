@@ -37,6 +37,9 @@ pub struct SpanRecord {
     /// An `app` span's attributes, and a dropped message's `reason`.
     #[serde(default)]
     pub attrs: BTreeMap<String, String>,
+    /// Causal links `(trace, span)` in hex, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(String, String)>,
 }
 
 /// A message a node accepted and never handled, or a group of the same within a second.
@@ -135,6 +138,7 @@ impl SpanRecord {
                 .flat_map(|attrs| attrs.iter())
                 .map(|(k, v)| ((*k).into(), v.to_string()))
                 .collect(),
+            links: span.links.iter().flat_map(|links| links.iter()).map(|(t, s)| (t.to_string(), hex(*s))).collect(),
         }
     }
 

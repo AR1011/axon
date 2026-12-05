@@ -19,8 +19,7 @@ use crate::types::*;
 
 /// A traced message being handled: the thread's current context until it is finished.
 struct OpenSpan {
-    span: Span,
-    began: Duration,
+    span: Option<(Span, Duration)>,
     outer: Option<TraceContext>,
 }
 
@@ -31,26 +30,25 @@ impl OpenSpan {
         label: &'static str,
         admitted: Option<Duration>,
     ) -> Self {
+        if !parent.is_sampled() {
+            let outer = trace::replace_current(Some(parent));
+            return Self { span: None, outer };
+        }
         let (began, here) = (mailbox.clock.now(), parent.child());
         let outer = trace::replace_current(Some(here));
         let start_us = mailbox.clock.wall_micros_at(began);
         let mut span = Span::begin_at(parent, here.span, SpanKind::Handle, label.into(), start_us);
         span.wait = admitted.map_or(Duration::ZERO, |at| began.saturating_sub(at));
-        Self { span, began, outer }
+        Self { span: Some((span, began)), outer }
     }
 
-    fn finish<M: Send + 'static>(
-        mut self,
-        mailbox: &Mailbox<M>,
-        actor_type: &'static str,
-        error: Option<&'static str>,
-    ) {
+    fn finish<M: Send + 'static>(self, mailbox: &Mailbox<M>, actor_type: &'static str, error: Option<&'static str>) {
         trace::replace_current(self.outer);
-        if let Some(tracer) = &mailbox.tracer {
-            self.span.actor = Some((mailbox.incarnation(), actor_type));
-            self.span.busy = mailbox.clock.now().saturating_sub(self.began);
-            self.span.error = error;
-            tracer.record(self.span);
+        if let (Some((mut span, began)), Some(tracer)) = (self.span, &mailbox.tracer) {
+            span.actor = Some((mailbox.incarnation(), actor_type));
+            span.busy = mailbox.clock.now().saturating_sub(began);
+            span.error = error;
+            tracer.record(span);
         }
     }
 }
@@ -74,7 +72,7 @@ pub struct MailboxBatch<'a, M: Send + 'static> {
     label: fn(&M) -> &'static str,
     actor_type: &'static str,
     open: Option<(&'static str, Duration)>,
-    span: Option<OpenSpan>,
+    span: Option<(Span, Duration)>,
     outer: Option<TraceContext>,
     pending_spans: Vec<Span>,
     slots: usize,
@@ -105,13 +103,13 @@ impl<M: Send + 'static> MailboxBatch<'_, M> {
     }
 
     #[inline]
-    fn queue_finished_span(&mut self, mut open: OpenSpan, now: Duration, error: Option<&'static str>) {
+    fn queue_finished_span(&mut self, (mut span, began): (Span, Duration), now: Duration, error: Option<&'static str>) {
         let Some(tracer) = &self.mailbox.tracer else { return };
-        open.span.actor = Some((self.mailbox.incarnation(), self.actor_type));
-        open.span.busy = now.saturating_sub(open.began);
-        open.span.error = error;
+        span.actor = Some((self.mailbox.incarnation(), self.actor_type));
+        span.busy = now.saturating_sub(began);
+        span.error = error;
         if self.immediate_trace {
-            tracer.record(open.span);
+            tracer.record(span);
             return;
         }
         if self.pending_spans.capacity() == 0 {
@@ -120,7 +118,7 @@ impl<M: Send + 'static> MailboxBatch<'_, M> {
                 self.pending_spans.reserve(trace::SEGMENT);
             }
         }
-        self.pending_spans.push(open.span);
+        self.pending_spans.push(span);
         if self.pending_spans.len() >= trace::SEGMENT {
             tracer.record_batch(&mut self.pending_spans);
         }
@@ -162,19 +160,23 @@ impl<M: Send + 'static> MailboxBatch<'_, M> {
         if self.open.is_none() && self.span.is_none() && !self.has_outer && at.is_none() && trace.is_none() {
             return Some(msg);
         }
-        let now = cached_now.unwrap_or_else(|| self.mailbox.clock.now());
-        if let (Some((label, at)), Some(t)) = (self.open.take(), self.mailbox.timings()) {
+        let need_now = self.open.is_some()
+            || self.span.is_some()
+            || (at.is_some() && self.has_timings)
+            || trace.is_some_and(TraceContext::is_sampled);
+        let now = need_now.then(|| cached_now.unwrap_or_else(|| self.mailbox.clock.now()));
+        if let (Some((label, at)), Some(t), Some(now)) = (self.open.take(), self.mailbox.timings(), now) {
             t.lock().record_message(label, now.saturating_sub(at));
         }
-        if let Some(prev) = self.span.take() {
+        if let (Some(prev), Some(now)) = (self.span.take(), now) {
             self.queue_finished_span(prev, now, None);
-            if trace.is_none() && self.has_outer {
-                trace::replace_current(self.outer.take());
-                self.has_outer = false;
-            }
+        }
+        if trace.is_none() && self.has_outer {
+            trace::replace_current(self.outer.take());
+            self.has_outer = false;
         }
         let mut cached_label = None;
-        if let Some(at) = at
+        if let (Some(at), Some(now)) = (at, now)
             && self.has_timings
             && let Some(t) = self.mailbox.timings()
         {
@@ -184,18 +186,25 @@ impl<M: Send + 'static> MailboxBatch<'_, M> {
             self.open = (!label.is_empty()).then_some((label, now));
         }
         if let Some(parent) = trace {
-            let label = cached_label.unwrap_or_else(|| (self.label)(&msg));
-            let here = parent.child();
-            if self.has_outer {
-                trace::set_current_active(here);
+            if let Some(now) = now.filter(|_| parent.is_sampled()) {
+                let label = cached_label.unwrap_or_else(|| (self.label)(&msg));
+                let here = parent.child();
+                if self.has_outer {
+                    trace::set_current_active(here);
+                } else {
+                    self.outer = trace::replace_current(Some(here));
+                    self.has_outer = true;
+                }
+                let start_us = self.mailbox.clock.wall_micros_at(now);
+                let mut span = Span::begin_at(parent, here.span, SpanKind::Handle, label.into(), start_us);
+                span.wait = at.map_or(Duration::ZERO, |admitted| now.saturating_sub(admitted));
+                self.span = Some((span, now));
+            } else if self.has_outer {
+                trace::set_current_active(parent);
             } else {
-                self.outer = trace::replace_current(Some(here));
+                self.outer = trace::replace_current(Some(parent));
                 self.has_outer = true;
             }
-            let start_us = self.mailbox.clock.wall_micros_at(now);
-            let mut span = Span::begin_at(parent, here.span, SpanKind::Handle, label.into(), start_us);
-            span.wait = at.map_or(Duration::ZERO, |admitted| now.saturating_sub(admitted));
-            self.span = Some(OpenSpan { span, began: now, outer: None });
         }
         Some(msg)
     }
@@ -378,7 +387,8 @@ impl<A: Actor> Driver<A> {
     /// sampled as any is, but it has no mailbox wait and no timing by label.
     fn handle(&mut self, msg: A::Message, trace: Option<TraceContext>) -> Result<(), StopReason> {
         let Some(parent) = trace else { return self.call(|a, cx| a.on_message(msg, cx)) };
-        let label = catch_unwind(AssertUnwindSafe(|| A::label(&msg))).unwrap_or("");
+        let label =
+            if parent.is_sampled() { catch_unwind(AssertUnwindSafe(|| A::label(&msg))).unwrap_or("") } else { "" };
         let open = OpenSpan::begin(&self.mailbox, parent, label, None);
         let outcome = call_actor(&mut self.actor, &self.mailbox, &mut self.core, |a, cx| a.on_message(msg, cx));
         open.finish(&self.mailbox, std::any::type_name::<A>(), failure(&outcome));
