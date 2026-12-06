@@ -1432,6 +1432,85 @@ impl Admitted {
     }
 }
 
+pub(crate) enum TryTellFast {
+    Done(Result<(), CallError>),
+    NeedAsync(Bytes),
+    WaitLocal(Waiting),
+}
+
+pub(crate) enum StartRequestFast<'a> {
+    Done(Result<Option<Bytes>, CallError>),
+    NeedAsync(Bytes),
+    InFlight(FastRequest<'a>),
+}
+
+enum FastRequestKind {
+    Remote(RemoteSlotGuard),
+    Local(oneshot::Receiver<Outcome>),
+    LocalWait { wait: Waiting, core: Arc<ReplyCore>, rx: oneshot::Receiver<Outcome> },
+}
+
+pub(crate) struct FastRequest<'a> {
+    engine: &'a Engine,
+    _permit: BudgetGuard<'a>,
+    kind: FastRequestKind,
+    ended: bool,
+}
+
+impl FastRequest<'_> {
+    #[inline]
+    pub(crate) fn is_local(&self) -> bool {
+        !matches!(self.kind, FastRequestKind::Remote(_))
+    }
+
+    #[inline]
+    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, CallError>> {
+        let res = match &mut self.kind {
+            FastRequestKind::Remote(guard) => match guard.poll(self.engine, cx) {
+                Poll::Ready(out) => out.and_then(Outcome::body),
+                Poll::Pending => return Poll::Pending,
+            },
+            FastRequestKind::Local(rx) => match Pin::new(rx).poll(cx) {
+                Poll::Ready(Ok(outcome)) => outcome.body(),
+                Poll::Ready(Err(_)) => Err(CallError::OutcomeUnknown),
+                Poll::Pending => return Poll::Pending,
+            },
+            FastRequestKind::LocalWait { wait, core, rx } => match wait.as_mut().poll(cx) {
+                Poll::Ready(admitted) => {
+                    core.settle(admitted);
+                    let rx = std::mem::replace(rx, oneshot::channel().1);
+                    self.kind = FastRequestKind::Local(rx);
+                    return self.poll(cx);
+                }
+                Poll::Pending => return Poll::Pending,
+            },
+        };
+        self.ended = true;
+        self.engine.record_call_result(&res);
+        Poll::Ready(res)
+    }
+
+    pub(crate) fn finish_timeout(&mut self) -> CallError {
+        self.ended = true;
+        let err = if matches!(self.kind, FastRequestKind::LocalWait { .. }) {
+            CallError::NotSent(SubmitReason::Deadline)
+        } else {
+            CallError::Timeout
+        };
+        let res: Result<Option<Bytes>, CallError> = Err(err.clone());
+        self.engine.record_call_result(&res);
+        err
+    }
+}
+
+impl Drop for FastRequest<'_> {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.engine.counters.abandoned.fetch_add(1, Relaxed);
+        }
+    }
+}
+
 /// A node's address and incarnation.
 type Boot = (SocketAddr, u128);
 
@@ -3631,6 +3710,219 @@ impl Engine {
         guard.ended = true;
         self.record_call_result(&res);
         res
+    }
+
+    /// Synchronous fast path for untraced `TELL` on a warm link or live local endpoint.
+    pub(crate) fn try_tell_fast(&self, target: &Target, cached: &LinkCache, local: bool, body: Bytes) -> TryTellFast {
+        if TraceContext::current().is_some() {
+            return TryTellFast::NeedAsync(body);
+        }
+        if self.is_closed() {
+            return TryTellFast::Done(Err(CallError::Closed));
+        }
+        if local {
+            if target.incarnation != self.local.identity.incarnation {
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(CallError::StaleNode);
+                self.record_call_result(&res);
+                return TryTellFast::Done(res);
+            }
+            let Some(_permit) = self.pending.acquire_guard() else {
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(CallError::Busy);
+                self.record_call_result(&res);
+                return TryTellFast::Done(res);
+            };
+            self.counters.calls.fetch_add(1, Relaxed);
+            let to = (target.endpoint, target.protocol, target.schema);
+            match self.dispatch(TELL, &self.local, to, body, None) {
+                Ok(None) => {
+                    self.record_call_result(&Ok(()));
+                    return TryTellFast::Done(Ok(()));
+                }
+                Ok(Some(wait)) => return TryTellFast::WaitLocal(wait),
+                Err(r) => {
+                    let res = Err(CallError::Rejected(r));
+                    self.record_call_result(&res);
+                    return TryTellFast::Done(res);
+                }
+            }
+        }
+        let Some(link) = cached.get().filter(|l| l.is_usable()) else {
+            return TryTellFast::NeedAsync(body);
+        };
+        let Some(_permit) = self.pending.acquire_guard() else {
+            self.counters.calls.fetch_add(1, Relaxed);
+            let res = Err(CallError::Busy);
+            self.record_call_result(&res);
+            return TryTellFast::Done(res);
+        };
+        if let Err(e) = Self::check_link(&link, target) {
+            self.counters.calls.fetch_add(1, Relaxed);
+            let res = Err(e);
+            self.record_call_result(&res);
+            return TryTellFast::Done(res);
+        }
+        let mut prefix = axon_net::Prefix::default();
+        prefix.put(&target.protocol.to_be_bytes());
+        let id = link.next_seq() << 1;
+        let frame = Frame {
+            kind: TELL,
+            schema: target.schema,
+            protocol: target.endpoint,
+            id,
+            payload: body,
+            compress: false,
+            prefix,
+            ..Frame::default()
+        };
+        match link.meters.try_submit(target.protocol, &link.sender, frame) {
+            Ok(()) => {
+                self.counters.calls.fetch_add(1, Relaxed);
+                self.record_call_result(&Ok(()));
+                TryTellFast::Done(Ok(()))
+            }
+            Err(e) if e.reason == SubmitReason::Full => TryTellFast::NeedAsync(e.frame.payload),
+            Err(e) => {
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(self.not_sent(target, e.reason));
+                self.record_call_result(&res);
+                TryTellFast::Done(res)
+            }
+        }
+    }
+
+    /// Starts an untraced `REQUEST` synchronously on a warm link or live local endpoint for scatter fan-out,
+    /// avoiding a per-peer `Box::pin` state machine.
+    pub(crate) fn try_start_request_fast<'a>(
+        self: &'a Arc<Self>,
+        target: &Target,
+        cached: &LinkCache,
+        local: bool,
+        body: Bytes,
+        (within, deadline): (Duration, Instant),
+        waker: &Waker,
+    ) -> StartRequestFast<'a> {
+        if TraceContext::current().is_some() {
+            return StartRequestFast::NeedAsync(body);
+        }
+        if self.is_closed() {
+            return StartRequestFast::Done(Err(CallError::Closed));
+        }
+        if local {
+            if target.incarnation != self.local.identity.incarnation {
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(CallError::StaleNode);
+                self.record_call_result(&res);
+                return StartRequestFast::Done(res);
+            }
+            let Some(permit) = self.pending.acquire_guard() else {
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(CallError::Busy);
+                self.record_call_result(&res);
+                return StartRequestFast::Done(res);
+            };
+            let (tx, rx) = oneshot::channel();
+            let core = ReplyCore::new(Sink::Local(Mutex::new(Some(tx))), Some(deadline), usize::MAX, None);
+            let to = (target.endpoint, target.protocol, target.schema);
+            match self.dispatch(REQUEST, &self.local, to, body, Some(&core)) {
+                Ok(None) => {
+                    core.settle(Ok(()));
+                    self.counters.calls.fetch_add(1, Relaxed);
+                    return StartRequestFast::InFlight(FastRequest {
+                        engine: self,
+                        _permit: permit,
+                        kind: FastRequestKind::Local(rx),
+                        ended: false,
+                    });
+                }
+                Ok(Some(wait)) => {
+                    self.counters.calls.fetch_add(1, Relaxed);
+                    return StartRequestFast::InFlight(FastRequest {
+                        engine: self,
+                        _permit: permit,
+                        kind: FastRequestKind::LocalWait { wait, core, rx },
+                        ended: false,
+                    });
+                }
+                Err(r) => {
+                    core.settle(Err(r));
+                    self.counters.calls.fetch_add(1, Relaxed);
+                    let res = Err(CallError::Rejected(r));
+                    self.record_call_result(&res);
+                    return StartRequestFast::Done(res);
+                }
+            }
+        }
+        let Some(link) = cached.get().filter(|l| l.is_usable()) else {
+            return StartRequestFast::NeedAsync(body);
+        };
+        let Some(permit) = self.pending.acquire_guard() else {
+            self.counters.calls.fetch_add(1, Relaxed);
+            let res = Err(CallError::Busy);
+            self.record_call_result(&res);
+            return StartRequestFast::Done(res);
+        };
+        if let Err(e) = Self::check_link(&link, target) {
+            self.counters.calls.fetch_add(1, Relaxed);
+            let res = Err(e);
+            self.record_call_result(&res);
+            return StartRequestFast::Done(res);
+        }
+        let seq = link.next_seq();
+        let deadline_ns = self.deadline_ns(deadline);
+        let Some((slot_idx, id)) =
+            link.pending_table().arm_with_waker(seq, target.protocol, deadline_ns, waker.clone())
+        else {
+            self.counters.calls.fetch_add(1, Relaxed);
+            let res = Err(CallError::Busy);
+            self.record_call_result(&res);
+            return StartRequestFast::Done(res);
+        };
+        let mut prefix = axon_net::Prefix::default();
+        prefix.put(&target.protocol.to_be_bytes());
+        prefix.put(&(within.as_micros() as u64).to_be_bytes());
+        let frame = Frame {
+            kind: REQUEST | DEADLINE,
+            schema: target.schema,
+            protocol: target.endpoint,
+            id,
+            payload: body,
+            compress: false,
+            prefix,
+            ..Frame::default()
+        };
+        let every = self.cfg.transport.timing_sample_every as u64;
+        let timed = every != 0 && seq.is_multiple_of(every) && target.endpoint != WATCH;
+        let started = timed.then(Instant::now);
+        let slot_guard = RemoteSlotGuard { link, slot_idx, id, started, done: false, waker_fresh: true };
+        match slot_guard.link.meters.try_submit(target.protocol, &slot_guard.link.sender, frame) {
+            Ok(()) => {
+                self.counters.calls.fetch_add(1, Relaxed);
+                self.arm_deadline(deadline_ns);
+                StartRequestFast::InFlight(FastRequest {
+                    engine: self,
+                    _permit: permit,
+                    kind: FastRequestKind::Remote(slot_guard),
+                    ended: false,
+                })
+            }
+            Err(e) if e.reason == SubmitReason::Full => {
+                drop(slot_guard);
+                StartRequestFast::NeedAsync(e.frame.payload)
+            }
+            Err(e) => {
+                drop(slot_guard);
+                self.counters.calls.fetch_add(1, Relaxed);
+                let res = Err(self.not_sent(target, e.reason));
+                self.record_call_result(&res);
+                StartRequestFast::Done(res)
+            }
+        }
+    }
+
+    pub(crate) fn record_wait_local_result(&self, res: &Result<(), CallError>) {
+        self.record_call_result(res);
     }
 
     /// A request answered in parts, counted and traced as one call by its first answer, at which it returns. It holds

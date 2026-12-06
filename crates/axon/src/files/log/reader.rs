@@ -1,6 +1,7 @@
 //! Concurrent durable reader ([`LogReader`]) and async durability watcher ([`DurableWatch`]) for [`super::Log`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -8,7 +9,7 @@ use bytes::Bytes;
 use parking_lot::RwLock;
 
 use super::super::{FileFuture, Files};
-use super::format::{CHECKPOINT, RECORD, execute_read_plan};
+use super::format::{CHECKPOINT, PlanBuf, RECORD, execute_read_plan, execute_read_plan_sync};
 use super::{Address, Copied, Entry, Loc, Lsn, Slot};
 
 /// One page of durable entries returned by [`LogReader::read_page`].
@@ -20,6 +21,18 @@ pub struct LogPage {
     pub durable: Lsn,
     /// The next address to resume from if more durable entries remain within `max_lsn`, or `None` if exhausted.
     pub next: Option<Address>,
+}
+
+impl LogPage {
+    /// Whether this page contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether more durable entries remain within the requested `max_lsn` cursor.
+    pub fn has_more(&self) -> bool {
+        self.next.is_some()
+    }
 }
 
 /// Lightweight async watcher for [`super::Log::durable`] progress.
@@ -166,13 +179,42 @@ impl DurableOp {
 #[derive(Default)]
 pub(super) struct DurableIndex {
     pub(super) durable: Lsn,
-    /// Segment `first_lsn -> last_lsn` for segments currently on disk.
-    pub(super) segments: BTreeMap<u64, u64>,
-    pub(super) keys: BTreeMap<Bytes, DurableKey>,
-    pub(super) meta: BTreeMap<Bytes, Bytes>,
+    /// Sorted `(first_lsn, last_lsn)` entries for segments currently on disk.
+    pub(super) segments: Vec<(u64, u64)>,
+    pub(super) keys: HashMap<Bytes, DurableKey>,
+    pub(super) meta: HashMap<Bytes, Bytes>,
 }
 
 impl DurableIndex {
+    pub(super) fn upsert_segment(&mut self, first: u64, last: u64) {
+        if let Some((prev_first, prev_last)) = self.segments.last_mut() {
+            if *prev_first == first {
+                *prev_last = (*prev_last).max(last);
+                return;
+            }
+            if *prev_first < first {
+                self.segments.push((first, last));
+                return;
+            }
+        }
+        match self.segments.binary_search_by_key(&first, |&(f, _)| f) {
+            Ok(i) => self.segments[i].1 = self.segments[i].1.max(last),
+            Err(i) => self.segments.insert(i, (first, last)),
+        }
+    }
+
+    pub(super) fn remove_segment(&mut self, first: u64) {
+        if let Some(&(front_first, _)) = self.segments.first()
+            && front_first == first
+        {
+            self.segments.remove(0);
+            return;
+        }
+        if let Ok(i) = self.segments.binary_search_by_key(&first, |&(f, _)| f) {
+            self.segments.remove(i);
+        }
+    }
+
     pub(super) fn apply_op(&mut self, op: DurableOp) {
         match op {
             DurableOp::Record { key, at, loc, .. } => {
@@ -236,19 +278,19 @@ impl DurableIndex {
         {
             return first;
         }
-        match self.segments.range(..=loc.lsn).next_back() {
-            Some((&first, &last)) => {
-                *cached = Some((first, last));
-                first
-            }
-            None => 0,
+        let i = self.segments.partition_point(|&(first, _)| first <= loc.lsn);
+        if let Some(&(first, last)) = i.checked_sub(1).and_then(|idx| self.segments.get(idx)) {
+            *cached = Some((first, last));
+            first
+        } else {
+            0
         }
     }
 }
 
 pub(super) struct ReaderShared {
     pub(super) files: Arc<dyn Files>,
-    pub(super) log_name: String,
+    pub(super) log_name: Arc<str>,
     pub(super) durable: AtomicU64,
     pub(super) index: RwLock<DurableIndex>,
     #[cfg(feature = "system")]
@@ -262,6 +304,12 @@ pub(super) struct ReaderShared {
 #[derive(Clone)]
 pub struct LogReader {
     shared: Arc<ReaderShared>,
+}
+
+impl fmt::Debug for LogReader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogReader").field("name", &self.shared.log_name).field("durable", &self.durable()).finish()
+    }
 }
 
 impl LogReader {
@@ -283,6 +331,10 @@ impl LogReader {
     /// Waits until [`durable`](Self::durable) reaches at least `target` (or the log closes).
     #[cfg(feature = "system")]
     pub async fn wait_durable(&self, target: Lsn) -> Lsn {
+        let cur = self.durable();
+        if cur >= target {
+            return cur;
+        }
         let mut watch = self.durable_watch();
         watch.wait(target).await
     }
@@ -302,7 +354,7 @@ impl LogReader {
             let Some((key_bytes, k)) = idx.keys.get_key_value(key) else {
                 return Box::pin(std::future::ready(Ok(LogPage { entries: Vec::new(), durable, next: None })));
             };
-            let mut plan: Vec<(u64, Loc, u8, Address)> = Vec::new();
+            let mut plan = PlanBuf::new();
             let mut used = 0usize;
             let mut cached_seg = None;
             let mut next = None;
@@ -330,10 +382,15 @@ impl LogReader {
         if plan.is_empty() {
             return Box::pin(std::future::ready(Ok(LogPage { entries: Vec::new(), durable, next: None })));
         }
-        let files = self.shared.files.clone();
-        let log_name = self.shared.log_name.clone();
+        if let Some(res) =
+            execute_read_plan_sync(&*self.shared.files, &self.shared.log_name, &key_bytes, plan.as_slice())
+        {
+            return Box::pin(std::future::ready(res.map(|entries| LogPage { entries, durable, next })));
+        }
+        let shared = self.shared.clone();
+        let plan = plan.into_vec();
         Box::pin(async move {
-            let entries = execute_read_plan(&*files, &log_name, &key_bytes, &plan).await?;
+            let entries = execute_read_plan(&*shared.files, &shared.log_name, &key_bytes, &plan).await?;
             Ok(LogPage { entries, durable, next })
         })
     }
@@ -348,7 +405,7 @@ impl LogReader {
             let Some((key_bytes, k)) = idx.keys.get_key_value(key) else {
                 return Box::pin(std::future::ready(Ok(Vec::new())));
             };
-            let mut plan: Vec<(u64, Loc, u8, Address)> = Vec::new();
+            let mut plan = PlanBuf::new();
             let mut used = 0usize;
             let mut cached_seg = None;
             if let Some((cp_at, dloc)) = k.checkpoint
@@ -374,9 +431,14 @@ impl LogReader {
         if plan.is_empty() {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         }
-        let files = self.shared.files.clone();
-        let log_name = self.shared.log_name.clone();
-        Box::pin(async move { execute_read_plan(&*files, &log_name, &key_bytes, &plan).await })
+        if let Some(res) =
+            execute_read_plan_sync(&*self.shared.files, &self.shared.log_name, &key_bytes, plan.as_slice())
+        {
+            return Box::pin(std::future::ready(res));
+        }
+        let shared = self.shared.clone();
+        let plan = plan.into_vec();
+        Box::pin(async move { execute_read_plan(&*shared.files, &shared.log_name, &key_bytes, &plan).await })
     }
 
     /// Reads durable entries of `key` from `from` onward, up to `max_bytes` (at least one entry).

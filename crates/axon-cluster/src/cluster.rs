@@ -525,8 +525,9 @@ pub(crate) struct Inner {
     pub counters: Counters,
     pub operation_timeout: Duration,
     pub max_spawned: usize,
-    routes: Mutex<Routes>,
-    route_ttl: Duration,
+    routes: RwLock<Routes>,
+    pub(crate) route_gen: AtomicU64,
+    pub(crate) route_ttl: Duration,
     max_nodes: usize,
     lookup_parallelism: usize,
     control_slots: Arc<Semaphore>,
@@ -730,7 +731,8 @@ impl Cluster {
             counters: Counters::default(),
             operation_timeout: cfg.operation_timeout,
             max_spawned: cfg.max_spawned,
-            routes: Mutex::default(),
+            routes: RwLock::default(),
+            route_gen: AtomicU64::new(0),
             route_ttl: cfg.route_ttl,
             max_nodes: cfg.max_nodes,
             lookup_parallelism: cfg.lookup_parallelism.max(1),
@@ -957,20 +959,34 @@ impl Cluster {
         name: &str,
         placement: &Placement,
     ) -> (Vec<RemoteRef<P>>, Vec<(String, ClusterError)>) {
-        let nodes: Vec<Arc<str>> = self.view().admitted(placement).map(|m| m.record.id.as_str().into()).collect();
+        let nodes = self.view().admitted_cached(placement);
         let (mut found, mut failed) = (Vec::new(), Vec::new());
-        for chunk in nodes.chunks(self.0.lookup_parallelism) {
-            let (mut lookups, mut asked) = (tokio::task::JoinSet::new(), Vec::new());
-            for node in chunk {
-                let (inner, at, name) = (self.0.clone(), node.clone(), name.to_owned());
-                let lookup = async move { inner.route_on_epoch(&at, &name, P::ID, P::SCHEMA).await };
-                asked.push((lookups.spawn(lookup).id(), node));
+        let mut misses: Vec<Arc<str>> = Vec::new();
+        for node in nodes.iter() {
+            match self.0.route_cached_epoch(node, name, P::ID, P::SCHEMA) {
+                Some(Ok((target, epoch))) => {
+                    found.push(RemoteRef::new(self.0.engine.clone(), target, (epoch > 0).then_some(epoch)));
+                }
+                Some(Err(ClusterError::NotFound)) => {}
+                Some(Err(error)) => failed.push((node.to_string(), error)),
+                None => misses.push(node.clone()),
             }
-            while let Some(done) = lookups.join_next_with_id().await {
-                // A lookup that panicked, or was aborted with its runtime, did not ask its node.
-                let (id, target) = done.unwrap_or_else(|e| (e.id(), Err(ClusterError::Closed)));
-                let node = asked.iter().find(|&&(i, _)| i == id).map(|&(_, n)| n.clone()).expect("spawned above");
-                match target {
+        }
+        if !misses.is_empty() {
+            let inner = &self.0;
+            let futures: Vec<_> = misses
+                .into_iter()
+                .map(|node| {
+                    Box::pin(async move {
+                        let res = inner.route_on_epoch(&node, name, P::ID, P::SCHEMA).await;
+                        (node, res)
+                    })
+                        as crate::remote::ScopedFut<'_, (Arc<str>, Result<(Target, u64), ClusterError>)>
+                })
+                .collect();
+            let results = crate::remote::BoundedConcurrent::new(futures, self.0.lookup_parallelism).await;
+            for (node, res) in results {
+                match res {
                     Ok((target, epoch)) => {
                         found.push(RemoteRef::new(self.0.engine.clone(), target, (epoch > 0).then_some(epoch)));
                     }
@@ -997,15 +1013,29 @@ impl Cluster {
         if let Some((_, error)) = failed.into_iter().next() {
             return Err(error);
         }
-        if found.is_empty() {
-            return Err(ClusterError::NotFound);
+        let mut best: Option<(u64, RemoteRef<P>)> = None;
+        let mut ties = 0usize;
+        for candidate in found {
+            let epoch = candidate.epoch().unwrap_or(0);
+            match &best {
+                None => {
+                    best = Some((epoch, candidate));
+                    ties = 1;
+                }
+                Some((best_epoch, _)) if epoch > *best_epoch => {
+                    best = Some((epoch, candidate));
+                    ties = 1;
+                }
+                Some((best_epoch, _)) if epoch == *best_epoch => {
+                    ties += 1;
+                }
+                Some(_) => {}
+            }
         }
-        let max_epoch = found.iter().map(|r| r.epoch().unwrap_or(0)).max().unwrap_or(0);
-        let mut winners: Vec<RemoteRef<P>> =
-            found.into_iter().filter(|r| r.epoch().unwrap_or(0) == max_epoch).collect();
-        match winners.len() {
-            1 => Ok(winners.remove(0)),
-            n => Err(ClusterError::Ambiguous(n)),
+        match (best, ties) {
+            (None, _) => Err(ClusterError::NotFound),
+            (Some((_, winner)), 1) => Ok(winner),
+            (Some(_), n) => Err(ClusterError::Ambiguous(n)),
         }
     }
 
@@ -1674,7 +1704,7 @@ impl Inner {
 
     /// Evicts cached directory routes for `name` (on `node`, or across all nodes when `node` is `None`).
     pub(crate) fn invalidate_route(&self, node: Option<&str>, name: &str) {
-        let mut routes = self.routes.lock();
+        let mut routes = self.routes.write();
         match node {
             Some(node) => {
                 if let Some(per_node) = routes.by_node.get_mut(node)
@@ -1698,17 +1728,41 @@ impl Inner {
                 routes.total = routes.total.saturating_sub(removed);
             }
         }
+        self.route_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Synchronous zero-allocation route cache lookup; returns `None` on miss or schema mismatch.
-    pub(crate) fn route_cached(
+    pub(crate) fn route_cached_with_expiry(
         &self,
         node: &Arc<str>,
         name: &str,
         protocol: u64,
         schema: u16,
-    ) -> Option<Result<Target, ClusterError>> {
-        self.route_cached_epoch(node, name, protocol, schema).map(|res| res.map(|(target, _)| target))
+        now: Instant,
+    ) -> Option<(Result<Target, ClusterError>, Instant)> {
+        let mark = self.engine.stale_routes.load(Relaxed);
+        {
+            let routes = self.routes.read();
+            if routes.stale_mark == mark {
+                let &(expires, ref route) = routes.by_node.get(node.as_ref())?.get(name)?;
+                if expires <= now {
+                    return None;
+                }
+                return match route.target(node.clone(), protocol, schema) {
+                    Err(ClusterError::SchemaMismatch { .. }) => None,
+                    target => {
+                        self.counters.route_hits.fetch_add(1, Relaxed);
+                        Some((target, expires))
+                    }
+                };
+            }
+        }
+        let mut routes = self.routes.write();
+        if std::mem::replace(&mut routes.stale_mark, mark) != mark {
+            routes.by_node.clear();
+            routes.total = 0;
+        }
+        None
     }
 
     pub(crate) fn route_cached_epoch(
@@ -1718,20 +1772,29 @@ impl Inner {
         protocol: u64,
         schema: u16,
     ) -> Option<Result<(Target, u64), ClusterError>> {
-        let mut routes = self.routes.lock();
         let mark = self.engine.stale_routes.load(Relaxed);
+        {
+            let routes = self.routes.read();
+            if routes.stale_mark == mark {
+                let cached =
+                    routes.by_node.get(node.as_ref())?.get(name).filter(|(expires, _)| *expires > Instant::now());
+                return match cached
+                    .map(|(_, route)| route.target(node.clone(), protocol, schema).map(|t| (t, route.epoch)))
+                {
+                    None | Some(Err(ClusterError::SchemaMismatch { .. })) => None,
+                    Some(target) => {
+                        self.counters.route_hits.fetch_add(1, Relaxed);
+                        Some(target)
+                    }
+                };
+            }
+        }
+        let mut routes = self.routes.write();
         if std::mem::replace(&mut routes.stale_mark, mark) != mark {
             routes.by_node.clear();
             routes.total = 0;
         }
-        let cached = routes.by_node.get(node.as_ref())?.get(name).filter(|(expires, _)| *expires > Instant::now());
-        match cached.map(|(_, route)| route.target(node.clone(), protocol, schema).map(|t| (t, route.epoch))) {
-            None | Some(Err(ClusterError::SchemaMismatch { .. })) => None,
-            Some(target) => {
-                self.counters.route_hits.fetch_add(1, Relaxed);
-                Some(target)
-            }
-        }
+        None
     }
 
     /// Where `name` on `node` takes `schema` of `protocol`, from the route cache or the node's directory.
@@ -1762,7 +1825,7 @@ impl Inner {
         let route = Route::decode_answer(incarnation, answer).ok_or(ClusterError::NotFound)?;
         let epoch = route.epoch;
         let target = route.target(node.clone(), protocol, schema).map(|t| (t, epoch));
-        let mut routes = self.routes.lock();
+        let mut routes = self.routes.write();
         // Read under the lock `apply` clears the routes under, after it has taken the new view: an answer from a boot
         // the view has replaced meanwhile is not kept past that clear.
         let current = self.engine.membership.view().get(node).is_some_and(|m| m.record.incarnation == incarnation);
@@ -1918,12 +1981,13 @@ impl Inner {
             }
         }
         if !invalidate_peers.is_empty() {
-            let mut routes = self.routes.lock();
+            let mut routes = self.routes.write();
             for peer in invalidate_peers {
                 if let Some(removed) = routes.by_node.remove(peer) {
                     routes.total = routes.total.saturating_sub(removed.len());
                 }
             }
+            self.route_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         self.rebalance.notify_one();
         true

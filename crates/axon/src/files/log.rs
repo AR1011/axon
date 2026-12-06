@@ -438,7 +438,7 @@ impl Log {
             let (durable_tx, durable_rx) = tokio::sync::watch::channel(Lsn(0));
             let reader = Arc::new(ReaderShared {
                 files: files.clone(),
-                log_name: cfg.name.clone(),
+                log_name: Arc::from(cfg.name.as_str()),
                 durable: AtomicU64::new(0),
                 index: RwLock::new(DurableIndex::default()),
                 #[cfg(feature = "system")]
@@ -517,10 +517,12 @@ impl Log {
         let mut idx = self.reader.index.write();
         idx.durable = Lsn(self.durable);
         idx.segments.clear();
+        idx.segments.reserve(self.segments.len());
         for (&first, s) in &self.segments {
-            idx.segments.insert(first, s.last);
+            idx.segments.push((first, s.last));
         }
         idx.keys.clear();
+        idx.keys.reserve(self.keys.len());
         for (key, k) in &self.keys {
             if k.gone() {
                 continue;
@@ -533,6 +535,7 @@ impl Log {
             idx.keys.insert(key.clone(), dk);
         }
         idx.meta.clear();
+        idx.meta.reserve(self.meta.len());
         for (slot, entry) in &self.meta {
             idx.meta.insert(slot.clone(), entry.value.clone());
         }
@@ -627,7 +630,8 @@ impl Log {
         if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
             return Err(LogError::Behind);
         }
-        let k = self.keys.get(key);
+        let kv = self.keys.get_key_value(key);
+        let k = kv.map(|(_, k)| k);
         if k.is_none() && self.keys.len() >= self.cfg.max_keys {
             return Err(LogError::Keys);
         }
@@ -639,14 +643,16 @@ impl Log {
             return Err(LogError::Fenced { fence });
         }
         let at = Address { epoch, seq: k.map_or(0, |k| k.length(epoch)) + 1 };
-        Ok(Appended { lsn: Lsn(self.push(key, RECORD, at, &body, 0)), at })
+        let key_bytes = kv.map(|(kb, _)| kb.clone());
+        Ok(Appended { lsn: Lsn(self.push(key, key_bytes, RECORD, at, body, 0)), at })
     }
 
     /// A replica's write of a record another log appended: refused `Gap { have }` unless `at` is the next of its epoch,
     /// and `Fenced` below the key's fence.
     pub fn append_at(&mut self, key: &[u8], at: Address, body: Bytes) -> Result<Lsn, LogError> {
         self.admit(key, body.len(), true)?;
-        let k = self.keys.get(key);
+        let kv = self.keys.get_key_value(key);
+        let k = kv.map(|(_, k)| k);
         let fence = k.map_or(0, |k| k.fence);
         if at.epoch < fence {
             return Err(LogError::Fenced { fence });
@@ -655,7 +661,8 @@ impl Log {
         if at.seq != have + 1 {
             return Err(LogError::Gap { have });
         }
-        Ok(Lsn(self.push(key, RECORD, at, &body, 0)))
+        let key_bytes = kv.map(|(kb, _)| kb.clone());
+        Ok(Lsn(self.push(key, key_bytes, RECORD, at, body, 0)))
     }
 
     /// Raises the key's fence to `epoch` at once: every later write from an older epoch is refused, and so is a fence
@@ -664,41 +671,47 @@ impl Log {
     /// the LSN.
     pub fn fence(&mut self, key: &[u8], epoch: u64) -> Result<(Lsn, Vec<(u64, u64)>), LogError> {
         self.admit(key, 0, false)?;
-        let k = self.keys.get(key);
+        let kv = self.keys.get_key_value(key);
+        let k = kv.map(|(_, k)| k);
         let fence = k.map_or(0, |k| k.fence);
         if epoch <= fence {
             return Err(LogError::Fenced { fence });
         }
         let epochs = k.map(Key::epochs).unwrap_or_default();
-        Ok((Lsn(self.push(key, FENCE, Address { epoch, seq: 0 }, &[], 0)), epochs))
+        let key_bytes = kv.map(|(kb, _)| kb.clone());
+        Ok((Lsn(self.push(key, key_bytes, FENCE, Address { epoch, seq: 0 }, Bytes::new(), 0)), epochs))
     }
 
     /// `state` stands for every record of the key at or before `through`, and those records go. `Gap` past the key's
     /// last record; a position below its checkpoint or trim changes nothing, and returns the newest LSN.
     pub fn checkpoint(&mut self, key: &[u8], through: Address, state: Bytes) -> Result<Lsn, LogError> {
         self.admit(key, state.len(), false)?;
-        let k = self.keys.get(key).filter(|k| !k.gone());
+        let kv = self.keys.get_key_value(key).filter(|(_, k)| !k.gone());
+        let k = kv.map(|(_, k)| k);
         if through > k.map(Key::last).unwrap_or_default() || k.is_none() {
             return Err(LogError::Gap { have: k.map_or(0, |k| k.length(through.epoch)) });
         }
         if k.and_then(Key::low).is_some_and(|low| through < low) {
             return Ok(self.newest());
         }
-        Ok(Lsn(self.push(key, CHECKPOINT, through, &state, 0)))
+        let key_bytes = kv.map(|(kb, _)| kb.clone());
+        Ok(Lsn(self.push(key, key_bytes, CHECKPOINT, through, state, 0)))
     }
 
     /// The key's records at or before `through` go. `Gap` past its last record; a position at or below its
     /// checkpoint or trim changes nothing, and returns the newest LSN.
     pub fn trim(&mut self, key: &[u8], through: Address) -> Result<Lsn, LogError> {
         self.admit(key, 0, false)?;
-        let k = self.keys.get(key).filter(|k| !k.gone());
+        let kv = self.keys.get_key_value(key).filter(|(_, k)| !k.gone());
+        let k = kv.map(|(_, k)| k);
         if through > k.map(Key::last).unwrap_or_default() {
             return Err(LogError::Gap { have: k.map_or(0, |k| k.length(through.epoch)) });
         }
         if k.is_none() || k.and_then(Key::low).is_some_and(|low| through <= low) {
             return Ok(self.newest());
         }
-        Ok(Lsn(self.push(key, TRIM, through, &[], 0)))
+        let key_bytes = kv.map(|(kb, _)| kb.clone());
+        Ok(Lsn(self.push(key, key_bytes, TRIM, through, Bytes::new(), 0)))
     }
 
     /// Appends a crash-safe truncate frame rewinding records of `key` strictly above `after`, without lowering the
@@ -706,7 +719,7 @@ impl Log {
     /// above it changes nothing and returns the newest LSN.
     pub fn truncate_after(&mut self, key: &[u8], after: Address) -> Result<Lsn, LogError> {
         self.admit(key, 0, false)?;
-        let Some(k) = self.keys.get(key).filter(|k| !k.gone()) else {
+        let Some((kb, k)) = self.keys.get_key_value(key).filter(|(_, k)| !k.gone()) else {
             return Ok(self.newest());
         };
         if k.low().is_some_and(|low| after < low) {
@@ -715,17 +728,20 @@ impl Log {
         if k.records.back().is_none_or(|(last, _)| *last <= after) {
             return Ok(self.newest());
         }
-        Ok(Lsn(self.push(key, TRUNCATE, after, &[], 0)))
+        let key_bytes = Some(kb.clone());
+        Ok(Lsn(self.push(key, key_bytes, TRUNCATE, after, Bytes::new(), 0)))
     }
 
     /// The key's records, checkpoint and fence go. The log keeps its fence and numbers until the segments holding its
     /// frames are gone, so a key written again goes on from them. An unknown key changes nothing, and returns the
     /// newest LSN.
     pub fn remove(&mut self, key: &[u8]) -> Result<Lsn, LogError> {
-        let Some(k) = self.keys.get(key).filter(|k| !k.gone()) else { return Ok(self.newest()) };
-        let (at, fence) = (k.last(), k.fence);
+        let Some((kb, k)) = self.keys.get_key_value(key).filter(|(_, k)| !k.gone()) else {
+            return Ok(self.newest());
+        };
+        let (at, fence, key_bytes) = (k.last(), k.fence, Some(kb.clone()));
         self.admit(key, 8, false)?;
-        Ok(Lsn(self.push(key, REMOVE, at, &fence.to_le_bytes(), fence)))
+        Ok(Lsn(self.push(key, key_bytes, REMOVE, at, Bytes::copy_from_slice(&fence.to_le_bytes()), fence)))
     }
 
     /// Stores a small atomic metadata slot in the WAL, group-committed with regular records, replayed on open, and
@@ -738,19 +754,21 @@ impl Log {
         if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
             return Err(LogError::Behind);
         }
-        let replaced = self.meta.get(slot).map_or(0, |m| u64::from(m.loc.len));
+        let existing = self.meta.get_key_value(slot);
+        let replaced = existing.map_or(0, |(_, m)| u64::from(m.loc.len));
         if self.live.saturating_sub(replaced) + len as u64 > self.cfg.max_bytes {
             return Err(LogError::Full);
         }
-        Ok(Lsn(self.push(slot, META, Address { epoch: 0, seq: META_SET }, &value, 0)))
+        let slot_bytes = existing.map(|(k, _)| k.clone());
+        Ok(Lsn(self.push(slot, slot_bytes, META, Address { epoch: 0, seq: META_SET }, value, 0)))
     }
 
     /// Deletes a metadata slot stored via [`put_meta`](Self::put_meta). An absent slot changes nothing and returns
     /// the newest LSN.
     pub fn delete_meta(&mut self, slot: &[u8]) -> Result<Lsn, LogError> {
-        if !self.meta.contains_key(slot) {
+        let Some((sb, _)) = self.meta.get_key_value(slot) else {
             return Ok(self.newest());
-        }
+        };
         let len = FRAME + slot.len();
         if slot.len() > MAX_KEY {
             return Err(LogError::TooLarge);
@@ -758,7 +776,8 @@ impl Log {
         if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
             return Err(LogError::Behind);
         }
-        Ok(Lsn(self.push(slot, META, Address { epoch: 0, seq: META_DELETE }, &[], 0)))
+        let slot_bytes = Some(sb.clone());
+        Ok(Lsn(self.push(slot, slot_bytes, META, Address { epoch: 0, seq: META_DELETE }, Bytes::new(), 0)))
     }
 
     /// Reads the latest value of a metadata slot (including uncommitted writes queued on this [`Log`]).
@@ -795,7 +814,7 @@ impl Log {
     }
 
     /// Frames, places and indexes a change.
-    fn push(&mut self, key: &[u8], kind: u8, at: Address, body: &[u8], fence: u64) -> u64 {
+    fn push(&mut self, key: &[u8], known_key: Option<Bytes>, kind: u8, at: Address, body: Bytes, fence: u64) -> u64 {
         let frame_len = FRAME + key.len() + body.len();
         let (lsn, len) = (self.next, frame_len as u64);
         self.next += 1;
@@ -831,13 +850,13 @@ impl Log {
             && back.len + frame_len <= self.cfg.max_write_bytes
             && let Queued::Buf(buf) = &mut back.frame
         {
-            encode_into(buf, lsn, kind, key, at, body);
+            encode_into(buf, lsn, kind, key, at, &body);
             back.last_lsn = lsn;
             back.len += frame_len;
         } else {
             let cap = frame_len.max(4096).min(self.cfg.max_write_bytes);
             let mut buf = BytesMut::with_capacity(cap);
-            encode_into(&mut buf, lsn, kind, key, at, body);
+            encode_into(&mut buf, lsn, kind, key, at, &body);
             self.unwritten.push_back(Unwritten {
                 last_lsn: lsn,
                 segment,
@@ -848,26 +867,55 @@ impl Log {
         }
         self.unwritten_bytes += frame_len;
         let loc = Loc { lsn, offset, len: len as u32 };
-        self.apply_tail(key, Applied { kind, at, fence, body, loc });
-        self.queue_durable_op(key, kind, at, body, loc);
+        if kind == META {
+            let slot_bytes = known_key.unwrap_or_else(|| self.meta_slot_bytes(key));
+            self.apply_meta_tail(slot_bytes.clone(), at, body.clone(), loc);
+            let op = if at.seq == META_SET {
+                DurableOp::MetaSet { lsn, slot: slot_bytes, value: body }
+            } else {
+                DurableOp::MetaDelete { lsn, slot: slot_bytes }
+            };
+            self.pending_durable.push_back(op);
+            return lsn;
+        }
+        self.apply_tail(key, Applied { kind, at, fence, body: &body, loc });
+        self.queue_durable_op(key, known_key, kind, at, loc);
         lsn
     }
 
-    fn queue_durable_op(&mut self, key: &[u8], kind: u8, at: Address, body: &[u8], loc: Loc) {
+    fn queue_durable_op(&mut self, key: &[u8], known_key: Option<Bytes>, kind: u8, at: Address, loc: Loc) {
         let lsn = loc.lsn;
+        let key_bytes = || known_key.unwrap_or_else(|| self.key_bytes(key));
         let op = match kind {
-            RECORD => DurableOp::Record { lsn, key: self.key_bytes(key), at, loc },
-            CHECKPOINT => DurableOp::Checkpoint { lsn, key: self.key_bytes(key), at, loc },
-            TRIM => DurableOp::Trim { lsn, key: self.key_bytes(key), at },
-            REMOVE => DurableOp::Remove { lsn, key: self.key_bytes(key), at },
-            TRUNCATE => DurableOp::Truncate { lsn, key: self.key_bytes(key), after: at },
-            META if at.seq == META_SET => {
-                DurableOp::MetaSet { lsn, slot: self.meta_slot_bytes(key), value: Bytes::copy_from_slice(body) }
-            }
-            META => DurableOp::MetaDelete { lsn, slot: Bytes::copy_from_slice(key) },
+            RECORD => DurableOp::Record { lsn, key: key_bytes(), at, loc },
+            CHECKPOINT => DurableOp::Checkpoint { lsn, key: key_bytes(), at, loc },
+            TRIM => DurableOp::Trim { lsn, key: key_bytes(), at },
+            REMOVE => DurableOp::Remove { lsn, key: key_bytes(), at },
+            TRUNCATE => DurableOp::Truncate { lsn, key: key_bytes(), after: at },
             _ => return,
         };
         self.pending_durable.push_back(op);
+    }
+
+    fn apply_meta_tail(&mut self, slot_bytes: Bytes, at: Address, value: Bytes, loc: Loc) {
+        let lsn = loc.lsn;
+        let len = u64::from(loc.len);
+        if let Some((_, s)) = self.segments.iter_mut().next_back()
+            && !s.meta_slots.contains_key(&slot_bytes)
+        {
+            s.meta_slots.insert(slot_bytes.clone(), 0);
+        }
+        if at.seq == META_SET {
+            if let Some(old) = self.meta.insert(slot_bytes.clone(), MetaSlot { value, loc }) {
+                mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
+            }
+            mark_meta_live_tail(&mut self.segments, &mut self.live, &slot_bytes, len);
+        } else {
+            if let Some(old) = self.meta.remove(&slot_bytes) {
+                mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
+            }
+            self.meta_tombs.insert(slot_bytes, loc);
+        }
     }
 
     /// Takes a frame belonging to the tail segment into the index, in LSN order: as it is appended, and on open.
@@ -876,22 +924,8 @@ impl Log {
         let len = u64::from(f.loc.len);
         if f.kind == META {
             let slot_bytes = self.meta_slot_bytes(key);
-            if let Some((_, s)) = self.segments.iter_mut().next_back() {
-                s.meta_slots.entry(slot_bytes.clone()).or_insert(0);
-            }
-            if f.at.seq == META_SET {
-                if let Some(old) =
-                    self.meta.insert(slot_bytes.clone(), MetaSlot { value: Bytes::copy_from_slice(f.body), loc: f.loc })
-                {
-                    mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
-                }
-                mark_meta_live_tail(&mut self.segments, &mut self.live, &slot_bytes, len);
-            } else {
-                if let Some(old) = self.meta.remove(&slot_bytes) {
-                    mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
-                }
-                self.meta_tombs.insert(slot_bytes, f.loc);
-            }
+            let value = if f.at.seq == META_SET { Bytes::copy_from_slice(f.body) } else { Bytes::new() };
+            self.apply_meta_tail(slot_bytes, f.at, value, f.loc);
             return;
         }
         // Fast path for the common case: a RECORD appended in order to a key already indexed in the tail segment.
@@ -1149,14 +1183,14 @@ impl Log {
             return None;
         }
         self.pending = Some(Pending { since_ms: now_ms, frames: taken, removes, cuts });
-        let (files, log) = (self.files.clone(), self.cfg.name.clone());
+        let shared = self.reader.clone();
         Some(Box::pin(async move {
             let mut ops = before;
             if let Some((name, start, over, payload)) = frames {
                 let data = match payload {
                     WritePayload::Ready(data) => data,
                     WritePayload::WithCopies(mut buf, reads) => {
-                        copy_forward(&*files, &log, &mut buf, &reads).await?;
+                        copy_forward(&*shared.files, &shared.log_name, &mut buf, &reads).await?;
                         buf.freeze()
                     }
                 };
@@ -1168,7 +1202,7 @@ impl Log {
                 }
             }
             ops.extend(after);
-            files.apply(ops).await
+            shared.files.apply(ops).await
         }))
     }
 
@@ -1301,7 +1335,7 @@ impl Log {
                 {
                     let mut idx = self.reader.index.write();
                     if let Some((last, segment, ..)) = pending.frames {
-                        idx.segments.entry(segment).and_modify(|l| *l = (*l).max(last)).or_insert(last);
+                        idx.upsert_segment(segment, last);
                     }
                     while let Some(front) = self.pending_durable.front()
                         && front.lsn() <= durable
@@ -1314,13 +1348,21 @@ impl Log {
                         idx.apply_copy(copy);
                     }
                     for first in pending.removes {
-                        idx.segments.remove(&first);
+                        idx.remove_segment(first);
                     }
                     idx.durable = Lsn(durable);
                 }
                 self.reader.durable.store(durable, Ordering::Release);
                 #[cfg(feature = "system")]
-                let _ = self.durable_tx.send(Lsn(durable));
+                self.durable_tx.send_if_modified(|cur| {
+                    let next = Lsn(durable);
+                    if *cur != next {
+                        *cur = next;
+                        true
+                    } else {
+                        false
+                    }
+                });
             }
             Err(e) => {
                 (self.failing, self.stats.failed_writes) = (Some(e.kind()), self.stats.failed_writes + 1);
@@ -1441,7 +1483,7 @@ impl Log {
         let Some((key_bytes, k)) = self.keys.get_key_value(key) else {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         };
-        let mut plan: Vec<(u64, Loc, u8, Address)> = Vec::new();
+        let mut plan = PlanBuf::new();
         let mut used = 0usize;
         let mut cached_seg: Option<(u64, u64)> = None;
         let mut segment_of = |loc: &Loc| -> u64 {
@@ -1477,8 +1519,11 @@ impl Log {
         if plan.is_empty() {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         }
-        let (files, key, log) = (self.files.clone(), key_bytes.clone(), self.cfg.name.clone());
-        Box::pin(async move { execute_read_plan(&*files, &log, &key, &plan).await })
+        if let Some(res) = execute_read_plan_sync(&*self.files, &self.cfg.name, key_bytes, plan.as_slice()) {
+            return Box::pin(std::future::ready(res));
+        }
+        let (shared, key, plan) = (self.reader.clone(), key_bytes.clone(), plan.into_vec());
+        Box::pin(async move { execute_read_plan(&*shared.files, &shared.log_name, &key, &plan).await })
     }
 
     /// Up to `limit` keys whose live frames hold the oldest segments, oldest segment first and the most bytes first in

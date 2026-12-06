@@ -225,6 +225,15 @@ impl AdmittedSet {
         Self { nodes, packed: packed.into_boxed_slice(), spans: spans.into_boxed_slice(), packed_u64: Box::new([]) }
     }
 
+    /// Ranks all admitted nodes into `dst` (which must have length `self.nodes.len() <= 40`), storing
+    /// `(!score, !(idx as u32))` sorted highest rendezvous rank first without heap allocation.
+    #[inline]
+    pub(crate) fn order_indices_inline(&self, prefix: u64, dst: &mut [(u64, u32)]) {
+        debug_assert_eq!(dst.len(), self.nodes.len());
+        self.fill_scores(prefix, dst);
+        dst.sort_unstable();
+    }
+
     /// Ranks all admitted nodes for a precomputed `(scope, key)` FNV prefix, highest rendezvous rank first.
     pub(crate) fn order_with_prefix(&self, prefix: u64) -> Vec<Arc<str>> {
         let n = self.nodes.len();

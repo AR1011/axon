@@ -1,13 +1,15 @@
 //! TLS certificate bundle loading ([`Tls`], [`TlsFiles`]), self-check validation, and feature-selected crypto provider.
 
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio_rustls::rustls::crypto::CryptoProvider;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
+use tokio_rustls::rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio_rustls::rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection};
 
 use crate::{Config, Error, PeerContext, PeerPrincipal, WorkloadServerVerifier};
@@ -27,12 +29,18 @@ pub(crate) mod crypto {
 pub fn default_crypto_provider() -> CryptoProvider {
     #[cfg(feature = "ring")]
     {
+        #[allow(deprecated)]
         tokio_rustls::rustls::crypto::ring::default_provider()
     }
     #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
     {
         tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
     }
+}
+
+fn default_provider_arc() -> Arc<CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+    PROVIDER.get_or_init(|| Arc::new(default_crypto_provider())).clone()
 }
 
 /// PEM file paths and verification options for building a mutual-TLS [`Tls`] pair.
@@ -51,11 +59,42 @@ pub struct TlsFiles {
     pub crypto_provider: Option<Arc<CryptoProvider>>,
 }
 
+impl TlsFiles {
+    /// Creates a [`TlsFiles`] descriptor for the given certificate chain, private key, and CA bundle paths.
+    pub fn new(cert_chain: impl Into<PathBuf>, private_key: impl Into<PathBuf>, ca_bundle: impl Into<PathBuf>) -> Self {
+        Self {
+            cert_chain: cert_chain.into(),
+            private_key: private_key.into(),
+            ca_bundle: ca_bundle.into(),
+            trust_domain: None,
+            crypto_provider: None,
+        }
+    }
+
+    /// Configures SPIFFE workload verification under `trust_domain` (e.g. `"cluster.local"`).
+    pub fn with_trust_domain(mut self, trust_domain: impl Into<String>) -> Self {
+        self.trust_domain = Some(trust_domain.into());
+        self
+    }
+
+    /// Overrides the rustls [`CryptoProvider`] used to build the [`Tls`] pair.
+    pub fn with_crypto_provider(mut self, provider: Arc<CryptoProvider>) -> Self {
+        self.crypto_provider = Some(provider);
+        self
+    }
+}
+
 /// A matched server and client rustls configuration pair for mutual TLS.
 #[derive(Clone)]
 pub struct Tls {
     pub server: Arc<ServerConfig>,
     pub client: Arc<ClientConfig>,
+}
+
+impl fmt::Debug for Tls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tls").finish_non_exhaustive()
+    }
 }
 
 impl Tls {
@@ -96,7 +135,11 @@ impl Tls {
             return Err(Error::Config("CA bundle PEM is empty"));
         }
         let roots = Arc::new(roots);
-        let provider = crypto_provider.unwrap_or_else(|| Arc::new(default_crypto_provider()));
+        let provider = crypto_provider.unwrap_or_else(default_provider_arc);
+        // `CertifiedKey::from_der` validates key/cert match; share one resolver across server and client configs.
+        let certified = CertifiedKey::from_der(certs, key, &provider)
+            .map_err(|_| Error::Config("certificate chain does not match private key"))?;
+        let resolver = Arc::new(SingleCertAndKey::from(certified));
 
         let client_verifier = WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
             .build()
@@ -105,8 +148,7 @@ impl Tls {
             .with_safe_default_protocol_versions()
             .map_err(|_| Error::Config("invalid TLS protocol versions"))?
             .with_client_cert_verifier(client_verifier)
-            .with_single_cert(certs.clone(), key.clone_key())
-            .map_err(|_| Error::Config("certificate chain does not match private key"))?;
+            .with_cert_resolver(resolver.clone());
 
         let client_builder = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
@@ -121,13 +163,9 @@ impl Tls {
             client_builder
                 .dangerous()
                 .with_custom_certificate_verifier(server_verifier)
-                .with_client_auth_cert(certs, key)
-                .map_err(|_| Error::Config("client certificate does not match private key"))?
+                .with_client_cert_resolver(resolver)
         } else {
-            client_builder
-                .with_root_certificates(roots)
-                .with_client_auth_cert(certs, key)
-                .map_err(|_| Error::Config("client certificate does not match private key"))?
+            client_builder.with_root_certificates(roots).with_client_cert_resolver(resolver)
         };
 
         Ok(Self { server: Arc::new(server), client: Arc::new(client) })
@@ -141,12 +179,16 @@ impl Tls {
         let client = ClientConnection::new(self.client.clone(), name).map(Connection::from);
         let server = ServerConnection::new(self.server.clone()).map(Connection::from);
         let (Ok(mut client), Ok(mut server)) = (client, server) else { return refused };
+        let mut scratch = Vec::with_capacity(4096);
         // TLS 1.2 with a client certificate takes two round trips, TLS 1.3 after a HelloRetryRequest three.
         for _ in 0..4 {
             if !client.is_handshaking() && !server.is_handshaking() {
                 break;
             }
-            if shuttle(&mut client, &mut server).and_then(|()| shuttle(&mut server, &mut client)).is_none() {
+            if shuttle(&mut client, &mut server, &mut scratch)
+                .and_then(|()| shuttle(&mut server, &mut client, &mut scratch))
+                .is_none()
+            {
                 return refused;
             }
         }
@@ -171,12 +213,12 @@ impl Tls {
     }
 }
 
-fn shuttle(from: &mut Connection, to: &mut Connection) -> Option<()> {
-    let mut bytes = Vec::new();
+fn shuttle(from: &mut Connection, to: &mut Connection, scratch: &mut Vec<u8>) -> Option<()> {
+    scratch.clear();
     while from.wants_write() {
-        from.write_tls(&mut bytes).ok()?;
+        from.write_tls(scratch).ok()?;
     }
-    let mut rest = &bytes[..];
+    let mut rest = &scratch[..];
     while !rest.is_empty() {
         to.read_tls(&mut rest).ok()?;
         to.process_new_packets().ok()?;

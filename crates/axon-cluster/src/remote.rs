@@ -1,42 +1,48 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axon::trace::random_u64;
 use axon_net::{Backoff, SubmitReason};
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use crate::engine::{Engine, LONGEST, LinkCache, Parts, Target};
+use crate::engine::{Engine, FastRequest, LONGEST, LinkCache, Parts, StartRequestFast, Target, TryTellFast};
 use crate::placement::Strategy;
 use crate::wire::{REQUEST, SEND, WireProtocol};
 use crate::{CallError, Cluster, ClusterError, Placement, Rejection, Retry, WeakCluster};
 
-type BoxedFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+pub(crate) type ScopedFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type SlowTellFut<'a> = ScopedFut<'a, (Arc<str>, Result<(), ClusterError>)>;
+type SlowScatterFut<'a, R> = ScopedFut<'a, (usize, Result<R, ClusterError>)>;
 
 /// Polls up to `concurrency` boxed futures at a time in one task and returns results in exact input order.
-struct BoundedConcurrent<T> {
-    pending: Vec<(usize, BoxedFut<T>)>,
-    active: Vec<(usize, BoxedFut<T>)>,
+pub(crate) struct BoundedConcurrent<'a, T> {
+    pending: Vec<(usize, ScopedFut<'a, T>)>,
+    active: Vec<(usize, ScopedFut<'a, T>)>,
     results: Vec<Option<T>>,
     concurrency: usize,
 }
 
-impl<T> BoundedConcurrent<T> {
-    fn new(futures: Vec<BoxedFut<T>>, concurrency: usize) -> Self {
+impl<'a, T> BoundedConcurrent<'a, T> {
+    pub(crate) fn new(futures: Vec<ScopedFut<'a, T>>, concurrency: usize) -> Self {
         let len = futures.len();
         let concurrency = concurrency.max(1);
         let mut results = Vec::with_capacity(len);
         results.resize_with(len, || None);
+        if len <= concurrency {
+            let active = futures.into_iter().enumerate().collect();
+            return Self { pending: Vec::new(), active, results, concurrency };
+        }
         let mut pending: Vec<_> = futures.into_iter().enumerate().collect();
         pending.reverse();
-        let mut this = Self { pending, active: Vec::with_capacity(concurrency.min(len)), results, concurrency };
+        let mut this = Self { pending, active: Vec::with_capacity(concurrency), results, concurrency };
         this.fill();
         this
     }
@@ -49,7 +55,7 @@ impl<T> BoundedConcurrent<T> {
     }
 }
 
-impl<T: Unpin> Future for BoundedConcurrent<T> {
+impl<T: Unpin> Future for BoundedConcurrent<'_, T> {
     type Output = Vec<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -346,7 +352,7 @@ impl<P: WireProtocol> KeyedRefs<P> {
             }
         };
         let deadline = Instant::now() + within.min(LONGEST);
-        let futures: Vec<BoxedFut<_>> = items
+        let futures: Vec<ScopedFut<'_, _>> = items
             .into_iter()
             .map(|(key, init)| {
                 let target = self.get(&key, init);
@@ -354,7 +360,7 @@ impl<P: WireProtocol> KeyedRefs<P> {
                 Box::pin(async move {
                     let res = target.0.request_encoded_by(body, deadline).await;
                     (key, res)
-                }) as BoxedFut<_>
+                }) as ScopedFut<'_, _>
             })
             .collect();
         BoundedConcurrent::new(futures, 64).await
@@ -390,7 +396,7 @@ struct Follow<P> {
     cluster: WeakCluster,
     lookup: Lookup,
     answer_margin: Duration,
-    current: Mutex<Option<RemoteRef<P>>>,
+    current: Mutex<Option<Arc<RemoteRef<P>>>>,
 }
 
 enum Lookup {
@@ -480,7 +486,7 @@ impl<P: WireProtocol> Follow<P> {
         self.settle(&remote, res)
     }
 
-    async fn remote(&self) -> Result<RemoteRef<P>, ClusterError> {
+    async fn remote(&self) -> Result<Arc<RemoteRef<P>>, ClusterError> {
         if let Some(remote) = self.current.lock().clone() {
             return Ok(remote);
         }
@@ -495,12 +501,16 @@ impl<P: WireProtocol> Follow<P> {
             }
             Lookup::Name(name, among) => cluster.resolve_among(name, among).await,
         }?;
+        let remote = Arc::new(remote);
         *self.current.lock() = Some(remote.clone());
         Ok(remote)
     }
 
     /// The reference, found by `deadline`, and what is left of it; else `NotSent(Deadline)`.
-    async fn remote_by(&self, deadline: Instant) -> Result<(RemoteRef<P>, Duration), ClusterError> {
+    async fn remote_by(&self, deadline: Instant) -> Result<(Arc<RemoteRef<P>>, Duration), ClusterError> {
+        if let Some(remote) = self.current.lock().clone() {
+            return Ok((remote, deadline.saturating_duration_since(Instant::now())));
+        }
         let remote = timeout_at(deadline, self.remote())
             .await
             .map_err(|_| ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)))??;
@@ -547,7 +557,7 @@ macro_rules! follows {
 
             /// The fencing epoch of the reference it keeps, when published with `publish_epoch` or strictly owned.
             pub fn epoch(&self) -> Option<u64> {
-                self.0.current.lock().as_ref().and_then(RemoteRef::epoch)
+                self.0.current.lock().as_ref().and_then(|r| r.epoch())
             }
 
             /// Drops the cached target (if `failed_node` is `None` or matches the cached node) and evicts its
@@ -638,37 +648,65 @@ macro_rules! follows {
                 let follow = &self.0;
                 let margin = follow.answer_margin;
                 let (mut failures, mut last) = (0u32, None);
+                let mut msg = Some(message);
+                let mut encoded: Option<Bytes> = None;
                 loop {
                     let now = Instant::now();
                     if deadline.saturating_duration_since(now) <= margin {
                         return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
                     }
-                    let remote = match timeout_at(deadline, follow.remote()).await {
-                        Ok(Ok(remote)) => remote,
-                        Ok(Err(err)) => {
-                            match retry_policy(&err) {
-                                RetryAction::Stop => return Err(err),
-                                RetryAction::ReResolve => follow.invalidate(None),
-                                RetryAction::Retry => {}
+                    let (remote, cached_hit) = if let Some(remote) = follow.current.lock().clone() {
+                        (remote, true)
+                    } else {
+                        match timeout_at(deadline, follow.remote()).await {
+                            Ok(Ok(remote)) => (remote, false),
+                            Ok(Err(err)) => {
+                                match retry_policy(&err) {
+                                    RetryAction::Stop => return Err(err),
+                                    RetryAction::ReResolve => follow.invalidate(None),
+                                    RetryAction::Retry => {}
+                                }
+                                failures += 1;
+                                let next = Instant::now() + REFUSED.delay(failures);
+                                if deadline.saturating_duration_since(next) <= margin {
+                                    return Err(err);
+                                }
+                                last = Some(err);
+                                sleep_until(next).await;
+                                continue;
                             }
-                            failures += 1;
-                            let next = Instant::now() + REFUSED.delay(failures);
-                            if deadline.saturating_duration_since(next) <= margin {
-                                return Err(err);
+                            Err(_) => {
+                                return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
                             }
-                            last = Some(err);
-                            sleep_until(next).await;
-                            continue;
-                        }
-                        Err(_) => {
-                            return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
                         }
                     };
-                    let within = deadline.saturating_duration_since(Instant::now()).min(remote.engine.cfg.request_timeout);
+                    let within = if cached_hit {
+                        deadline.saturating_duration_since(now).min(remote.engine.cfg.request_timeout)
+                    } else {
+                        deadline.saturating_duration_since(Instant::now()).min(remote.engine.cfg.request_timeout)
+                    };
                     if within.is_zero() {
                         return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
                     }
-                    match follow.settle(&remote, remote.request_within(message.clone(), within).await) {
+                    let body = match &encoded {
+                        Some(b) => b.clone(),
+                        None => match P::encode(msg.take().expect("message available until encoded")) {
+                            Ok(b) => {
+                                encoded = Some(b.clone());
+                                b
+                            }
+                            Err(e) => return Err(ClusterError::Call(e)),
+                        },
+                    };
+                    let raw = remote
+                        .engine
+                        .call_fast(&remote.target, &remote.cached, remote.local, REQUEST, body, Some(within))
+                        .await;
+                    let decoded = match raw {
+                        Ok(b) => P::decode_reply(b.ok_or(CallError::NoReply)?),
+                        Err(e) => Err(e),
+                    };
+                    match follow.settle(&remote, decoded) {
                         Ok(reply) => return Ok(reply),
                         Err(err) => {
                             match retry_policy(&err) {
@@ -797,6 +835,37 @@ impl Default for BroadcastOptions {
     }
 }
 
+impl BroadcastOptions {
+    /// Creates [`BroadcastOptions`] with sensible defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum time allowed per peer for route lookup and tell admission.
+    pub fn with_per_peer_timeout(mut self, timeout: Duration) -> Self {
+        self.per_peer_timeout = timeout;
+        self
+    }
+
+    /// Sets how long a failing peer is skipped before being retried.
+    pub fn with_failure_cooldown(mut self, cooldown: Duration) -> Self {
+        self.failure_cooldown = cooldown;
+        self
+    }
+
+    /// Controls whether the local node is skipped during broadcast.
+    pub fn with_skip_self(mut self, skip: bool) -> Self {
+        self.skip_self = skip;
+        self
+    }
+
+    /// Sets the maximum number of peers called concurrently.
+    pub fn with_max_concurrency(mut self, max_concurrency: usize) -> Self {
+        self.max_concurrency = max_concurrency;
+        self
+    }
+}
+
 /// Outcome of [`ServiceRef::broadcast_tell`].
 #[derive(Debug, Default)]
 pub struct BroadcastReport {
@@ -822,9 +891,23 @@ pub struct BroadcastReport {
 /// [`resend_on_lost_reply(true)`](Self::resend_on_lost_reply) for idempotent operations.
 pub struct ServiceRef<P: WireProtocol>(Arc<ServiceInner<P>>);
 
+struct CachedServiceRoute {
+    target: Target,
+    link: LinkCache,
+    local: bool,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct ServiceRouteCache {
+    stale_mark: u64,
+    route_gen: u64,
+    by_node: HashMap<Arc<str>, Arc<CachedServiceRoute>>,
+}
+
 struct ServiceInner<P: WireProtocol> {
     cluster: WeakCluster,
-    name: String,
+    name: Arc<str>,
     name_prefix: u64,
     placement: Placement,
     policy: FailoverPolicy<P::Reply>,
@@ -832,8 +915,54 @@ struct ServiceInner<P: WireProtocol> {
     resend_unbounded: bool,
     spread: AtomicUsize,
     cached_admitted: Mutex<(u64, Option<Arc<crate::placement::AdmittedSet>>)>,
+    route_cache: RwLock<ServiceRouteCache>,
+    has_cooldowns: AtomicBool,
     peer_cooldowns: Mutex<BTreeMap<Arc<str>, Instant>>,
     protocol: PhantomData<fn() -> P>,
+}
+
+impl<P: WireProtocol> ServiceInner<P> {
+    fn get_route_cached(&self, cluster: &Cluster, node: &Arc<str>, now: Instant) -> Option<Arc<CachedServiceRoute>> {
+        let stale = cluster.0.engine.stale_routes.load(Relaxed);
+        let rgen = cluster.0.route_gen.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let cache = self.route_cache.read();
+            if cache.stale_mark == stale
+                && cache.route_gen == rgen
+                && let Some(entry) = cache.by_node.get(node.as_ref())
+                && entry.expires > now
+            {
+                return Some(entry.clone());
+            }
+        }
+        let (target_res, expires) = cluster.0.route_cached_with_expiry(node, &self.name, P::ID, P::SCHEMA, now)?;
+        let target = target_res.ok()?;
+        let entry = Arc::new(CachedServiceRoute {
+            local: cluster.0.engine.is_local(&target),
+            target,
+            link: LinkCache::default(),
+            expires,
+        });
+        self.insert_route(node, entry.clone(), stale, rgen);
+        Some(entry)
+    }
+
+    fn insert_route(&self, node: &Arc<str>, entry: Arc<CachedServiceRoute>, stale: u64, rgen: u64) {
+        let mut cache = self.route_cache.write();
+        if cache.stale_mark != stale || cache.route_gen != rgen {
+            cache.by_node.clear();
+            cache.stale_mark = stale;
+            cache.route_gen = rgen;
+        }
+        if cache.by_node.len() >= 1024 {
+            cache.by_node.clear();
+        }
+        cache.by_node.insert(node.clone(), entry);
+    }
+
+    fn evict_route(&self, node: &str) {
+        self.route_cache.write().by_node.remove(node);
+    }
 }
 
 impl<P: WireProtocol> Clone for ServiceRef<P> {
@@ -876,15 +1005,22 @@ fn can_failover_tell_send<R>(error: &ClusterError, policy: &FailoverPolicy<R>, r
 
 impl<P: WireProtocol> ServiceRef<P> {
     pub(crate) fn new(cluster: WeakCluster, name: &str, placement: &Placement) -> Self {
+        if !P::NAME.is_empty()
+            && let Some(c) = cluster.upgrade()
+        {
+            c.0.engine.meters.register_protocol_name(P::ID, P::NAME);
+        }
         Self(Arc::new(ServiceInner {
             cluster,
-            name: name.to_owned(),
+            name: Arc::from(name),
             name_prefix: crate::placement::scope_prefix(name),
             placement: placement.clone(),
             policy: FailoverPolicy::new(),
             resend_unbounded: false,
             spread: AtomicUsize::new(0),
             cached_admitted: Mutex::new((0, None)),
+            route_cache: RwLock::default(),
+            has_cooldowns: AtomicBool::new(false),
             peer_cooldowns: Mutex::new(BTreeMap::new()),
             protocol: PhantomData,
         }))
@@ -901,6 +1037,8 @@ impl<P: WireProtocol> ServiceRef<P> {
             resend_unbounded: false,
             spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
             cached_admitted: Mutex::new((0, None)),
+            route_cache: RwLock::default(),
+            has_cooldowns: AtomicBool::new(false),
             peer_cooldowns: Mutex::new(BTreeMap::new()),
             protocol: PhantomData,
         }))
@@ -921,6 +1059,8 @@ impl<P: WireProtocol> ServiceRef<P> {
             resend_unbounded: allow,
             spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
             cached_admitted: Mutex::new((0, None)),
+            route_cache: RwLock::default(),
+            has_cooldowns: AtomicBool::new(false),
             peer_cooldowns: Mutex::new(BTreeMap::new()),
             protocol: PhantomData,
         }))
@@ -929,6 +1069,9 @@ impl<P: WireProtocol> ServiceRef<P> {
     #[inline]
     fn admitted_for(&self, cluster: &Cluster) -> Arc<crate::placement::AdmittedSet> {
         let view = cluster.view();
+        if self.0.placement.required.is_empty() && self.0.placement.required_principals.is_empty() {
+            return view.admitted_set_cached(&self.0.placement);
+        }
         let seq = view.sequence;
         if seq != 0 {
             let guard = self.0.cached_admitted.lock();
@@ -1153,94 +1296,181 @@ impl<P: WireProtocol> ServiceRef<P> {
         let Some(cluster) = self.0.cluster.upgrade() else {
             return BroadcastReport::default();
         };
+        if !self.0.placement.required_principals.is_empty() {
+            cluster.verify_placement_principals(None, &self.0.placement).await;
+        }
+        let admitted = self.admitted_for(&cluster);
+        let local_id = cluster.identity().node_id.as_str();
         let encoded = match P::encode(message) {
             Ok(bytes) => bytes,
             Err(err) => {
                 let mut report = BroadcastReport::default();
-                let local_id = cluster.identity().node_id.as_str();
-                for node in self.route_candidates(&cluster, None).await {
+                for node in admitted.nodes.iter() {
                     if opts.skip_self && node.as_ref() == local_id {
                         continue;
                     }
-                    report.failed.push((node, ClusterError::Call(err.clone())));
+                    report.failed.push((node.clone(), ClusterError::Call(err.clone())));
                 }
                 return report;
             }
         };
-        let candidates = self.route_candidates(&cluster, None).await;
-        let local_id = cluster.identity().node_id.as_str();
         let now = Instant::now();
         let mut report = BroadcastReport::default();
-        let mut active_peers = Vec::with_capacity(candidates.len());
-        {
+        let had_cooldowns = self.0.has_cooldowns.load(std::sync::atomic::Ordering::Acquire);
+        let mut skipped_nodes: Vec<bool> = Vec::new();
+        if had_cooldowns {
             let mut cooldowns = self.0.peer_cooldowns.lock();
             if cooldowns.len() > 256 {
                 cooldowns.retain(|_, until| *until > now);
             }
-            for node in candidates {
-                if opts.skip_self && node.as_ref() == local_id {
-                    continue;
-                }
-                if cooldowns.get(&node).is_some_and(|&until| until > now) {
-                    report.skipped_cooldown += 1;
-                    continue;
-                }
-                active_peers.push(node);
-            }
-        }
-        if active_peers.is_empty() {
-            return report;
-        }
-        let name = self.0.name.clone();
-        let per_peer = opts.per_peer_timeout.min(LONGEST);
-        let futures: Vec<BoxedFut<_>> = active_peers
-            .into_iter()
-            .map(|node| {
-                let cluster = cluster.clone();
-                let name = name.clone();
-                let body = encoded.clone();
-                Box::pin(async move {
-                    let deadline = Instant::now() + per_peer;
-                    let target = match cluster.0.route_cached(&node, &name, P::ID, P::SCHEMA) {
-                        Some(res) => res,
-                        None => match timeout_at(deadline, cluster.0.route_on(&node, &name, P::ID, P::SCHEMA)).await {
-                            Ok(res) => res,
-                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
-                        },
-                    };
-                    let target = match target {
-                        Ok(t) => t,
-                        Err(e) => return (node, Err(e)),
-                    };
-                    let local = cluster.0.engine.is_local(&target);
-                    let cache = LinkCache::default();
-                    let outcome =
-                        match timeout_at(deadline, cluster.0.engine.tell_cached(&target, &cache, local, body)).await {
-                            Ok(Ok(())) => Ok(()),
-                            Ok(Err(e)) => Err(ClusterError::Call(e)),
-                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
-                        };
-                    (node, outcome)
-                }) as BoxedFut<_>
-            })
-            .collect();
-        let results: Vec<(Arc<str>, Result<(), ClusterError>)> =
-            BoundedConcurrent::new(futures, opts.max_concurrency.max(1)).await;
-        let finish = Instant::now();
-        let mut cooldowns = self.0.peer_cooldowns.lock();
-        for (node, outcome) in results {
-            match outcome {
-                Ok(()) => {
-                    cooldowns.remove(&node);
-                    report.delivered += 1;
-                }
-                Err(err) => {
-                    if !opts.failure_cooldown.is_zero() {
-                        cooldowns.insert(node.clone(), finish + opts.failure_cooldown);
+            if cooldowns.is_empty() {
+                self.0.has_cooldowns.store(false, std::sync::atomic::Ordering::Release);
+            } else {
+                skipped_nodes.resize(admitted.nodes.len(), false);
+                for (i, node) in admitted.nodes.iter().enumerate() {
+                    if opts.skip_self && node.as_ref() == local_id {
+                        continue;
                     }
-                    report.failed.push((node, err));
+                    if cooldowns.get(node).is_some_and(|&until| until > now) {
+                        skipped_nodes[i] = true;
+                        report.skipped_cooldown += 1;
+                    }
                 }
             }
+        }
+        let per_peer = opts.per_peer_timeout.min(LONGEST);
+        let mut slow: Vec<SlowTellFut<'_>> = Vec::new();
+        let mut succeeded_nodes: Vec<Arc<str>> = Vec::new();
+        for (i, node) in admitted.nodes.iter().enumerate() {
+            if opts.skip_self && node.as_ref() == local_id {
+                continue;
+            }
+            if skipped_nodes.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(route) = self.0.get_route_cached(&cluster, node, now) {
+                match cluster.0.engine.try_tell_fast(&route.target, &route.link, route.local, encoded.clone()) {
+                    TryTellFast::Done(Ok(())) => {
+                        report.delivered += 1;
+                        if had_cooldowns {
+                            succeeded_nodes.push(node.clone());
+                        }
+                        continue;
+                    }
+                    TryTellFast::Done(Err(e)) => {
+                        if e.retry() == Retry::Resolve {
+                            self.0.evict_route(node);
+                        }
+                        report.failed.push((node.clone(), ClusterError::Call(e)));
+                        continue;
+                    }
+                    TryTellFast::WaitLocal(wait) => {
+                        let node = node.clone();
+                        let engine = &cluster.0.engine;
+                        let deadline = now + per_peer;
+                        slow.push(Box::pin(async move {
+                            let res = match timeout_at(deadline, wait).await {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(r)) => Err(CallError::Rejected(r)),
+                                Err(_) => Err(CallError::NotSent(SubmitReason::Deadline)),
+                            };
+                            engine.record_wait_local_result(&res);
+                            (node, res.map_err(ClusterError::Call))
+                        }));
+                        continue;
+                    }
+                    TryTellFast::NeedAsync(body) => {
+                        let node = node.clone();
+                        let inner = &cluster.0;
+                        let svc = &self.0;
+                        let deadline = now + per_peer;
+                        slow.push(Box::pin(async move {
+                            let outcome = match timeout_at(
+                                deadline,
+                                inner.engine.tell_cached(&route.target, &route.link, route.local, body),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(e)) => {
+                                    if e.retry() == Retry::Resolve {
+                                        svc.evict_route(&node);
+                                    }
+                                    Err(ClusterError::Call(e))
+                                }
+                                Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                            };
+                            (node, outcome)
+                        }));
+                        continue;
+                    }
+                }
+            }
+            let node = node.clone();
+            let cluster_ref = &cluster;
+            let svc = &self.0;
+            let body = encoded.clone();
+            let deadline = now + per_peer;
+            slow.push(Box::pin(async move {
+                let stale = cluster_ref.0.engine.stale_routes.load(Relaxed);
+                let rgen = cluster_ref.0.route_gen.load(Relaxed);
+                let target =
+                    match timeout_at(deadline, cluster_ref.0.route_on(&node, &svc.name, P::ID, P::SCHEMA)).await {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => return (node, Err(e)),
+                        Err(_) => return (node, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)))),
+                    };
+                let route = Arc::new(CachedServiceRoute {
+                    local: cluster_ref.0.engine.is_local(&target),
+                    target,
+                    link: LinkCache::default(),
+                    expires: Instant::now() + cluster_ref.0.route_ttl,
+                });
+                svc.insert_route(&node, route.clone(), stale, rgen);
+                let outcome = match timeout_at(
+                    deadline,
+                    cluster_ref.0.engine.tell_cached(&route.target, &route.link, route.local, body),
+                )
+                .await
+                {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        if e.retry() == Retry::Resolve {
+                            svc.evict_route(&node);
+                        }
+                        Err(ClusterError::Call(e))
+                    }
+                    Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                };
+                (node, outcome)
+            }));
+        }
+        if !slow.is_empty() {
+            let results = BoundedConcurrent::new(slow, opts.max_concurrency.max(1)).await;
+            for (node, outcome) in results {
+                match outcome {
+                    Ok(()) => {
+                        report.delivered += 1;
+                        if had_cooldowns {
+                            succeeded_nodes.push(node);
+                        }
+                    }
+                    Err(err) => report.failed.push((node, err)),
+                }
+            }
+        }
+        if !report.failed.is_empty() || !succeeded_nodes.is_empty() {
+            let finish = Instant::now();
+            let mut cooldowns = self.0.peer_cooldowns.lock();
+            for node in succeeded_nodes {
+                cooldowns.remove(&node);
+            }
+            if !opts.failure_cooldown.is_zero() {
+                for (node, _) in &report.failed {
+                    cooldowns.insert(node.clone(), finish + opts.failure_cooldown);
+                }
+            }
+            self.0.has_cooldowns.store(!cooldowns.is_empty(), std::sync::atomic::Ordering::Release);
         }
         report
     }
@@ -1258,7 +1488,8 @@ impl<P: WireProtocol> ServiceRef<P> {
         let Some(cluster) = self.0.cluster.upgrade() else {
             return Vec::new();
         };
-        let deadline = Instant::now() + within.min(LONGEST);
+        let now = Instant::now();
+        let deadline = now + within.min(LONGEST);
         if !self.0.placement.required_principals.is_empty()
             && timeout_at(deadline, cluster.verify_placement_principals(None, &self.0.placement)).await.is_err()
         {
@@ -1274,46 +1505,190 @@ impl<P: WireProtocol> ServiceRef<P> {
                 return candidates.into_iter().map(|n| (n, Err(ClusterError::Call(err.clone())))).collect();
             }
         };
-        let name = self.0.name.clone();
-        let futures: Vec<BoxedFut<_>> = candidates
-            .into_iter()
-            .map(|node| {
-                let cluster = cluster.clone();
-                let name = name.clone();
-                let body = encoded.clone();
-                Box::pin(async move {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return (node, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+        let req_within = deadline.saturating_duration_since(now).min(cluster.request_timeout());
+        if req_within.is_zero() {
+            return candidates
+                .into_iter()
+                .map(|n| (n, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)))))
+                .collect();
+        }
+        let req_deadline = now + req_within;
+        let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
+        let len = candidates.len();
+        let mut results: Vec<Option<Result<P::Reply, ClusterError>>> = Vec::with_capacity(len);
+        results.resize_with(len, || None);
+        let mut fast_slots: Vec<(usize, FastRequest<'_>)> = Vec::with_capacity(len);
+        let mut slow_futs: Vec<SlowScatterFut<'_, P::Reply>> = Vec::new();
+
+        for (idx, node) in candidates.iter().enumerate() {
+            if let Some(route) = self.0.get_route_cached(&cluster, node, now) {
+                match cluster.0.engine.try_start_request_fast(
+                    &route.target,
+                    &route.link,
+                    route.local,
+                    encoded.clone(),
+                    (req_within, req_deadline),
+                    &waker,
+                ) {
+                    StartRequestFast::InFlight(call) => {
+                        fast_slots.push((idx, call));
+                        continue;
                     }
-                    let target = match cluster.0.route_cached(&node, &name, P::ID, P::SCHEMA) {
-                        Some(res) => res,
-                        None => match timeout_at(deadline, cluster.0.route_on(&node, &name, P::ID, P::SCHEMA)).await {
-                            Ok(res) => res,
-                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
-                        },
-                    };
-                    let target = match target {
-                        Ok(t) => t,
-                        Err(e) => return (node, Err(e)),
-                    };
-                    let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
-                    if within.is_zero() {
-                        return (node, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
-                    }
-                    let local = cluster.0.engine.is_local(&target);
-                    let cache = LinkCache::default();
-                    let reply =
-                        match cluster.0.engine.call_fast(&target, &cache, local, REQUEST, body, Some(within)).await {
-                            Ok(Some(raw)) => P::decode_reply(raw),
+                    StartRequestFast::Done(raw) => {
+                        let decoded = match raw {
+                            Ok(Some(b)) => P::decode_reply(b),
                             Ok(None) => Err(CallError::NoReply),
-                            Err(e) => Err(e),
+                            Err(e) => {
+                                if e.retry() == Retry::Resolve {
+                                    self.0.evict_route(node);
+                                }
+                                Err(e)
+                            }
                         };
-                    (node, reply.map_err(ClusterError::Call))
-                }) as BoxedFut<_>
+                        results[idx] = Some(decoded.map_err(ClusterError::Call));
+                        continue;
+                    }
+                    StartRequestFast::NeedAsync(body) => {
+                        let inner = &cluster.0;
+                        let svc = &self.0;
+                        let node_ref = node.clone();
+                        slow_futs.push(Box::pin(async move {
+                            let w = deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(inner.engine.cfg.request_timeout);
+                            if w.is_zero() {
+                                return (idx, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                            }
+                            let reply = match inner
+                                .engine
+                                .call_fast(&route.target, &route.link, route.local, REQUEST, body, Some(w))
+                                .await
+                            {
+                                Ok(Some(raw)) => P::decode_reply(raw),
+                                Ok(None) => Err(CallError::NoReply),
+                                Err(e) => {
+                                    if e.retry() == Retry::Resolve {
+                                        svc.evict_route(&node_ref);
+                                    }
+                                    Err(e)
+                                }
+                            };
+                            (idx, reply.map_err(ClusterError::Call))
+                        }));
+                        continue;
+                    }
+                }
+            }
+            let cluster_ref = &cluster;
+            let svc = &self.0;
+            let node_ref = node.clone();
+            let body = encoded.clone();
+            slow_futs.push(Box::pin(async move {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return (idx, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                }
+                let stale = cluster_ref.0.engine.stale_routes.load(Relaxed);
+                let rgen = cluster_ref.0.route_gen.load(Relaxed);
+                let target =
+                    match timeout_at(deadline, cluster_ref.0.route_on(&node_ref, &svc.name, P::ID, P::SCHEMA)).await {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => return (idx, Err(e)),
+                        Err(_) => return (idx, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)))),
+                    };
+                let route = Arc::new(CachedServiceRoute {
+                    local: cluster_ref.0.engine.is_local(&target),
+                    target,
+                    link: LinkCache::default(),
+                    expires: Instant::now() + cluster_ref.0.route_ttl,
+                });
+                svc.insert_route(&node_ref, route.clone(), stale, rgen);
+                let w = deadline.saturating_duration_since(Instant::now()).min(cluster_ref.request_timeout());
+                if w.is_zero() {
+                    return (idx, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                }
+                let reply = match cluster_ref
+                    .0
+                    .engine
+                    .call_fast(&route.target, &route.link, route.local, REQUEST, body, Some(w))
+                    .await
+                {
+                    Ok(Some(raw)) => P::decode_reply(raw),
+                    Ok(None) => Err(CallError::NoReply),
+                    Err(e) => {
+                        if e.retry() == Retry::Resolve {
+                            svc.evict_route(&node_ref);
+                        }
+                        Err(e)
+                    }
+                };
+                (idx, reply.map_err(ClusterError::Call))
+            }));
+        }
+
+        if !fast_slots.is_empty() || !slow_futs.is_empty() {
+            let mut slow_batch = (!slow_futs.is_empty()).then(|| BoundedConcurrent::new(slow_futs, 64));
+            let mut local_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+            std::future::poll_fn(|cx| {
+                let mut i = 0;
+                let mut has_local = false;
+                while i < fast_slots.len() {
+                    match fast_slots[i].1.poll(cx) {
+                        Poll::Ready(raw) => {
+                            let (idx, _) = fast_slots.swap_remove(i);
+                            let decoded = match raw {
+                                Ok(Some(b)) => P::decode_reply(b),
+                                Ok(None) => Err(CallError::NoReply),
+                                Err(e) => {
+                                    if e.retry() == Retry::Resolve {
+                                        self.0.evict_route(&candidates[idx]);
+                                    }
+                                    Err(e)
+                                }
+                            };
+                            results[idx] = Some(decoded.map_err(ClusterError::Call));
+                        }
+                        Poll::Pending => {
+                            if fast_slots[i].1.is_local() {
+                                has_local = true;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if has_local {
+                    let sleep = local_sleep.get_or_insert_with(|| Box::pin(sleep_until(req_deadline)));
+                    if sleep.as_mut().poll(cx).is_ready() {
+                        let mut j = 0;
+                        while j < fast_slots.len() {
+                            if fast_slots[j].1.is_local() {
+                                let (idx, mut call) = fast_slots.swap_remove(j);
+                                let err = call.finish_timeout();
+                                results[idx] = Some(Err(ClusterError::Call(err)));
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(batch) = slow_batch.as_mut()
+                    && let Poll::Ready(done) = Pin::new(batch).poll(cx)
+                {
+                    for (idx, res) in done {
+                        results[idx] = Some(res);
+                    }
+                    slow_batch = None;
+                }
+                if fast_slots.is_empty() && slow_batch.is_none() { Poll::Ready(()) } else { Poll::Pending }
             })
-            .collect();
-        BoundedConcurrent::new(futures, 64).await
+            .await;
+        }
+
+        candidates
+            .into_iter()
+            .zip(results)
+            .map(|(node, res)| (node, res.expect("all scatter slots completed")))
+            .collect()
     }
 
     /// Sends a request to the highest-ranked healthy replica, failing over across replicas
@@ -1456,44 +1831,54 @@ impl<P: WireProtocol> ServiceRef<P> {
         {
             return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
         }
-        let view = cluster.view();
-        let admitted = view.admitted_set_cached(&self.0.placement);
-        if admitted.nodes.is_empty() {
+        let admitted = self.admitted_for(cluster);
+        let n = admitted.nodes.len();
+        if n == 0 {
             return Err(ClusterError::NotFound);
         }
+        let encoded = P::encode(message).map_err(ClusterError::Call)?;
         let policy = self.0.policy;
         let resend_unbounded = self.0.resend_unbounded;
-        // Fast path when only a single healthy replica is admitted and no response predicate is configured.
-        if admitted.nodes.len() == 1 && policy.try_next.is_none() && policy.distrust_resend.is_none() {
-            let node = &admitted.nodes[0];
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
+
+        // Rank candidates on the stack for keyed requests with <= 40 admitted nodes to avoid Vec allocation.
+        let mut inline_order = [(0u64, 0u32); 40];
+        let mut heap_candidates: Vec<Arc<str>> = Vec::new();
+        let use_inline = if let Some(key) = key
+            && n <= 40
+        {
+            if n == 1 {
+                inline_order[0] = (0, !0u32);
+            } else {
+                let prefix = crate::placement::key_prefix_from(self.0.name_prefix, key);
+                admitted.order_indices_inline(prefix, &mut inline_order[..n]);
+                if let Strategy::RendezvousTopK { k } = self.0.placement.strategy {
+                    let top = k.max(1).min(n);
+                    if top > 1 {
+                        let start = self.0.spread.fetch_add(1, Relaxed) % top;
+                        inline_order[..top].rotate_left(start);
+                    }
+                }
             }
-            let target = match cluster.0.route_cached(node, &self.0.name, P::ID, P::SCHEMA) {
-                Some(res) => res?,
-                None => match timeout_at(deadline, cluster.0.route_on(node, &self.0.name, P::ID, P::SCHEMA)).await {
-                    Ok(res) => res?,
-                    Err(_) => return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
-                },
-            };
-            let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
-            if within.is_zero() {
-                return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
+            true
+        } else {
+            heap_candidates = self.ranked(cluster, key);
+            if heap_candidates.is_empty() {
+                return Err(ClusterError::NotFound);
             }
-            let remote = RemoteRef::<P>::new(cluster.0.engine.clone(), target, None);
-            return remote.request_within(message, within).await.map_err(ClusterError::Call);
-        }
-        let candidates = self.ranked(cluster, key);
-        if candidates.is_empty() {
-            return Err(ClusterError::NotFound);
-        }
+            false
+        };
+        let count = if use_inline { n } else { heap_candidates.len() };
+        let req_timeout = cluster.request_timeout();
         let mut last: Option<ClusterError> = None;
         let mut held: Option<P::Reply> = None;
         let mut original_lost: Option<ClusterError> = None;
         let mut lost_resends: usize = 0;
-        for node in candidates {
-            let left = deadline.saturating_duration_since(Instant::now());
+
+        for pos in 0..count {
+            let node: &Arc<str> =
+                if use_inline { &admitted.nodes[(!inline_order[pos].1) as usize] } else { &heap_candidates[pos] };
+            let now = Instant::now();
+            let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 if let Some(reply) = held {
                     return Ok(reply);
@@ -1502,20 +1887,22 @@ impl<P: WireProtocol> ServiceRef<P> {
                     .or(last)
                     .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
             }
-            let target = match cluster.0.route_cached(&node, &self.0.name, P::ID, P::SCHEMA) {
-                Some(Ok(target)) => target,
-                Some(Err(e)) if is_pre_delivery_refusal(&e) => {
-                    last = Some(e);
-                    continue;
-                }
-                Some(Err(e)) => {
-                    if let Some(reply) = held {
-                        return Ok(reply);
+            let (route, cached_hit) = if let Some(route) = self.0.get_route_cached(cluster, node, now) {
+                (route, true)
+            } else {
+                let stale = cluster.0.engine.stale_routes.load(Relaxed);
+                let rgen = cluster.0.route_gen.load(Relaxed);
+                match timeout_at(deadline, cluster.0.route_on(node, &self.0.name, P::ID, P::SCHEMA)).await {
+                    Ok(Ok(target)) => {
+                        let route = Arc::new(CachedServiceRoute {
+                            local: cluster.0.engine.is_local(&target),
+                            target,
+                            link: LinkCache::default(),
+                            expires: Instant::now() + cluster.0.route_ttl,
+                        });
+                        self.0.insert_route(node, route.clone(), stale, rgen);
+                        (route, false)
                     }
-                    return Err(original_lost.unwrap_or(e));
-                }
-                None => match timeout_at(deadline, cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA)).await {
-                    Ok(Ok(target)) => target,
                     Ok(Err(e)) if is_pre_delivery_refusal(&e) => {
                         last = Some(e);
                         continue;
@@ -1534,9 +1921,13 @@ impl<P: WireProtocol> ServiceRef<P> {
                             .or(last)
                             .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
                     }
-                },
+                }
             };
-            let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
+            let within = if cached_hit {
+                left.min(req_timeout)
+            } else {
+                deadline.saturating_duration_since(Instant::now()).min(req_timeout)
+            };
             if within.is_zero() {
                 if let Some(reply) = held {
                     return Ok(reply);
@@ -1545,9 +1936,17 @@ impl<P: WireProtocol> ServiceRef<P> {
                     .or(last)
                     .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
             }
-            let remote = RemoteRef::<P>::new(cluster.0.engine.clone(), target, None);
             let is_resend = original_lost.is_some();
-            match remote.request_within(message.clone(), within).await {
+            let raw = cluster
+                .0
+                .engine
+                .call_fast(&route.target, &route.link, route.local, REQUEST, encoded.clone(), Some(within))
+                .await;
+            let outcome = match raw {
+                Ok(b) => P::decode_reply(b.ok_or(CallError::NoReply)?),
+                Err(e) => Err(e),
+            };
+            match outcome {
                 Ok(reply) => {
                     if is_resend && policy.distrust_resend.is_some_and(|pred| pred(&reply)) {
                         return Err(original_lost.expect("checked is_resend"));
@@ -1566,6 +1965,9 @@ impl<P: WireProtocol> ServiceRef<P> {
                     return Ok(reply);
                 }
                 Err(e) => {
+                    if e.retry() == Retry::Resolve {
+                        self.0.evict_route(node);
+                    }
                     let err = ClusterError::Call(e);
                     if is_pre_delivery_refusal(&err) {
                         last = Some(err);

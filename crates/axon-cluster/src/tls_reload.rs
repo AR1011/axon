@@ -1,8 +1,11 @@
 //! Background TLS certificate file reloader ([`TlsReloader`]) registered as an [`axon::SystemExtension`].
 
+use std::fmt;
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axon::{ActorSystem, ExtensionFuture, SystemExtension};
 use axon_net::{Tls, TlsFiles};
@@ -21,31 +24,92 @@ pub struct TlsReloaderStats {
     pub last_error: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Guard window for same-tick filesystem timestamp granularity (racy-mtime check).
+const RACY_SUBSEC_WINDOW: Duration = Duration::from_millis(20);
+const RACY_WHOLE_SEC_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStat {
+    mtime: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileStat {
+    fn of(path: &Path) -> Result<Self, String> {
+        let meta = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self { mtime: meta.modified().ok(), len: meta.len() })
+        }
+    }
+
+    fn safe_after(&self) -> Option<SystemTime> {
+        let mtime = self.mtime?;
+        let subsec = mtime.duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let window = if subsec == 0 { RACY_WHOLE_SEC_WINDOW } else { RACY_SUBSEC_WINDOW };
+        mtime.checked_add(window)
+    }
+}
+
+#[derive(Clone)]
 struct FileFingerprint {
-    mtimes: [Option<SystemTime>; 3],
+    stats: [FileStat; 3],
+    past_racy: bool,
     digests: [(usize, u32); 3],
     bytes: [Vec<u8>; 3],
 }
 
-impl FileFingerprint {
-    fn read(files: &TlsFiles) -> Result<Self, String> {
-        let paths = [&files.cert_chain, &files.private_key, &files.ca_bundle];
-        let mut mtimes = [None, None, None];
-        let mut digests = [(0usize, 0u32); 3];
-        let mut bytes: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (i, path) in paths.iter().enumerate() {
-            mtimes[i] = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            digests[i] = (data.len(), axon::files::crc32(&data));
-            bytes[i] = data;
-        }
-        Ok(Self { mtimes, digests, bytes })
-    }
+fn wall_clock_now() -> SystemTime {
+    UNIX_EPOCH + Duration::from_micros(axon::trace::unix_micros())
+}
 
-    fn content_eq(&self, other: &Self) -> bool {
-        self.digests == other.digests && self.bytes == other.bytes
+fn combined_safe_after(stats: &[FileStat; 3]) -> Option<SystemTime> {
+    let mut latest = stats[0].safe_after()?;
+    for s in &stats[1..] {
+        let t = s.safe_after()?;
+        if t > latest {
+            latest = t;
+        }
     }
+    Some(latest)
+}
+
+fn stat_all(files: &TlsFiles) -> Result<[FileStat; 3], String> {
+    Ok([FileStat::of(&files.cert_chain)?, FileStat::of(&files.private_key)?, FileStat::of(&files.ca_bundle)?])
+}
+
+fn read_into_scratch(files: &TlsFiles, scratch: &mut [Vec<u8>; 3]) -> Result<[(usize, u32); 3], String> {
+    let paths = [&files.cert_chain, &files.private_key, &files.ca_bundle];
+    let mut digests = [(0usize, 0u32); 3];
+    for (i, path) in paths.iter().enumerate() {
+        scratch[i].clear();
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        f.read_to_end(&mut scratch[i]).map_err(|e| format!("{}: {e}", path.display()))?;
+        digests[i] = (scratch[i].len(), axon::files::crc32(&scratch[i]));
+    }
+    Ok(digests)
+}
+
+struct ReloaderState {
+    last: Option<FileFingerprint>,
+    scratch: [Vec<u8>; 3],
 }
 
 struct ReloaderInner {
@@ -53,7 +117,7 @@ struct ReloaderInner {
     seed: Option<SeedDiscovery>,
     seed_servers: Mutex<Vec<SeedServer>>,
     files: TlsFiles,
-    last: Mutex<Option<FileFingerprint>>,
+    state: Mutex<ReloaderState>,
     reloads: AtomicU64,
     failures: AtomicU64,
     last_error: Mutex<Option<String>>,
@@ -64,56 +128,76 @@ struct ReloaderInner {
 
 impl ReloaderInner {
     fn reload_once(&self) -> Result<bool, ClusterError> {
-        let fp = match FileFingerprint::read(&self.files) {
-            Ok(fp) => fp,
+        let stats = match stat_all(&self.files) {
+            Ok(s) => s,
             Err(err) => {
                 self.record_failure(err);
                 return Err(ClusterError::Config("failed to read TLS PEM files"));
             }
         };
-        if let Some(prev) = self.last.lock().as_ref()
-            && prev.mtimes == fp.mtimes
-            && prev.content_eq(&fp)
+        let mut st = self.state.lock();
+        let ReloaderState { last, scratch } = &mut *st;
+        if let Some(prev) = last.as_ref()
+            && prev.stats == stats
+            && prev.past_racy
         {
             return Ok(false);
         }
-        if let Some(prev) = self.last.lock().as_ref()
-            && prev.content_eq(&fp)
+        let digests = match read_into_scratch(&self.files, scratch) {
+            Ok(d) => d,
+            Err(err) => {
+                drop(st);
+                self.record_failure(err);
+                return Err(ClusterError::Config("failed to read TLS PEM files"));
+            }
+        };
+        if let Some(prev) = last.as_mut()
+            && prev.digests == digests
+            && prev.bytes == *scratch
         {
-            *self.last.lock() = Some(fp);
+            prev.stats = stats;
+            prev.past_racy = combined_safe_after(&stats).is_some_and(|t| wall_clock_now() >= t);
             return Ok(false);
         }
         let tls = match Tls::from_pem_bytes(
-            &fp.bytes[0],
-            &fp.bytes[1],
-            &fp.bytes[2],
+            &scratch[0],
+            &scratch[1],
+            &scratch[2],
             self.files.trust_domain.as_deref(),
             self.files.crypto_provider.clone(),
         ) {
             Ok(tls) => tls,
             Err(err) => {
+                drop(st);
                 self.record_failure(err.to_string());
                 return Err(err.into());
             }
         };
         // `cluster.set_tls` validates via `Tls::check` before swapping both server and client configs atomically.
         if let Err(err) = self.cluster.set_tls(tls.clone()) {
+            drop(st);
             self.record_failure(err.to_string());
             return Err(err);
         }
         if let Some(seed) = &self.seed
             && let Err(err) = seed.set_tls(tls.clone())
         {
+            drop(st);
             self.record_failure(err.to_string());
             return Err(err.into());
         }
         for server in self.seed_servers.lock().iter() {
             if let Err(err) = server.set_tls(tls.clone()) {
+                drop(st);
                 self.record_failure(err.to_string());
                 return Err(err.into());
             }
         }
-        *self.last.lock() = Some(fp);
+        let mut next_bytes = last.take().map_or_else(|| [Vec::new(), Vec::new(), Vec::new()], |prev| prev.bytes);
+        std::mem::swap(scratch, &mut next_bytes);
+        let past_racy = combined_safe_after(&stats).is_some_and(|t| wall_clock_now() >= t);
+        *last = Some(FileFingerprint { stats, past_racy, digests, bytes: next_bytes });
+        drop(st);
         *self.last_error.lock() = None;
         self.reloads.fetch_add(1, Ordering::Relaxed);
         Ok(true)
@@ -138,6 +222,16 @@ impl ReloaderInner {
 #[derive(Clone)]
 pub struct TlsReloaderHandle {
     inner: Arc<ReloaderInner>,
+}
+
+impl fmt::Debug for TlsReloaderHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsReloaderHandle")
+            .field("reloads", &self.inner.reloads.load(Ordering::Relaxed))
+            .field("failures", &self.inner.failures.load(Ordering::Relaxed))
+            .field("stopped", &self.inner.stopped.load(Ordering::Acquire))
+            .finish()
+    }
 }
 
 impl TlsReloaderHandle {
@@ -207,13 +301,19 @@ impl TlsReloader {
         if interval.is_zero() {
             return Err(ClusterError::Config("tls reload interval must be non-zero"));
         }
-        let initial = FileFingerprint::read(&files).ok();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let initial = stat_all(&files).ok().and_then(|stats| {
+            let digests = read_into_scratch(&files, &mut scratch).ok()?;
+            let bytes = std::mem::take(&mut scratch);
+            let past_racy = combined_safe_after(&stats).is_some_and(|t| wall_clock_now() >= t);
+            Some(FileFingerprint { stats, past_racy, digests, bytes })
+        });
         let inner = Arc::new(ReloaderInner {
             cluster: cluster.clone(),
             seed,
             seed_servers: Mutex::new(Vec::new()),
             files,
-            last: Mutex::new(initial),
+            state: Mutex::new(ReloaderState { last: initial, scratch }),
             reloads: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             last_error: Mutex::new(None),

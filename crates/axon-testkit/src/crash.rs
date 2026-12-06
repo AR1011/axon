@@ -55,11 +55,10 @@ pub fn crashed(ops: &[FileOp], n: u64) -> Vec<FileOp> {
 /// Every crash inside a write of `ops` to `files`, each on a copy of them, with the `n` that [`crashed`] takes for
 /// it: `files` stays as it is.
 pub fn crashes(files: &MemoryFiles, ops: &[FileOp]) -> impl Iterator<Item = (u64, MemoryFiles)> + use<> {
-    let held: Vec<FileOp> = snapshot_ops(files);
+    let base = files.fork();
     let ops = ops.to_vec();
     (0..crash_points(&ops)).map(move |n| {
-        let copy = MemoryFiles::new();
-        ready(copy.apply(held.clone()));
+        let copy = base.fork();
         ready(copy.apply(crashed(&ops, n)));
         (n, copy)
     })
@@ -75,7 +74,6 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
     if sample_budget == 0 {
         return Vec::new();
     }
-    let held = snapshot_ops(files);
 
     #[derive(Clone, Copy)]
     enum Tear {
@@ -88,8 +86,16 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
         },
     }
 
-    let mut priority = Vec::new();
-    let mut interior = Vec::new();
+    struct InteriorSegment {
+        idx: usize,
+        start_pos: usize,
+        count: usize,
+        key_cuts: Vec<usize>,
+    }
+
+    let mut priority = Vec::with_capacity(ops.len() * 25 + 2);
+    let mut interior_segs: Vec<InteriorSegment> = Vec::with_capacity(ops.len());
+    let mut total_interior = 0usize;
 
     // Always include untouched base state and every op boundary.
     priority.push(Tear::WholePrefix(0));
@@ -110,17 +116,34 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
                 priority.push(Tear::Partial { idx, bytes: k, tail_first: false });
                 priority.push(Tear::Partial { idx, bytes: k, tail_first: true });
             }
-            for k in 1..len {
-                if key_cuts.binary_search(&k).is_err() {
-                    interior.push(Tear::Partial { idx, bytes: k, tail_first: false });
-                    interior.push(Tear::Partial { idx, bytes: k, tail_first: true });
-                }
+            let non_key_offsets = (len - 1).saturating_sub(key_cuts.len());
+            if non_key_offsets > 0 {
+                let count = non_key_offsets * 2;
+                interior_segs.push(InteriorSegment { idx, start_pos: total_interior, count, key_cuts });
+                total_interior += count;
             }
         }
         priority.push(Tear::WholePrefix(idx + 1));
     }
 
-    let mut chosen: Vec<(u64, Tear)> = Vec::with_capacity(sample_budget.min(priority.len() + interior.len()));
+    let interior_at = |pos: usize| -> Tear {
+        let seg_idx = interior_segs.partition_point(|s| s.start_pos + s.count <= pos);
+        let seg = &interior_segs[seg_idx];
+        let local = pos - seg.start_pos;
+        let offset_rank = local / 2;
+        let tail_first = (local & 1) == 1;
+        let mut k = 1 + offset_rank;
+        for &cut in &seg.key_cuts {
+            if cut <= k {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+        Tear::Partial { idx: seg.idx, bytes: k, tail_first }
+    };
+
+    let mut chosen: Vec<(u64, Tear)> = Vec::with_capacity(sample_budget.min(priority.len() + total_interior));
     let mut next_id = 0u64;
     if priority.len() <= sample_budget {
         for tear in priority {
@@ -128,18 +151,17 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
             next_id += 1;
         }
         let rem = sample_budget - chosen.len();
-        if rem > 0 && !interior.is_empty() {
-            if interior.len() <= rem {
-                for tear in interior {
-                    chosen.push((next_id, tear));
+        if rem > 0 && total_interior > 0 {
+            if total_interior <= rem {
+                for pos in 0..total_interior {
+                    chosen.push((next_id, interior_at(pos)));
                     next_id += 1;
                 }
             } else {
                 // Deterministic uniform stride across remaining interior points.
-                let total = interior.len();
                 for s in 0..rem {
-                    let pos = (s * total) / rem;
-                    chosen.push((next_id + pos as u64, interior[pos]));
+                    let pos = (s * total_interior) / rem;
+                    chosen.push((next_id + pos as u64, interior_at(pos)));
                 }
             }
         }
@@ -157,24 +179,32 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
         }
     }
 
+    // Precompute each prefix state once via copy-on-write forks so every tear forks from its op boundary.
+    // Flatten intermediate prefixes once so child partial tears layer as zero-copy overlays instead of re-materializing.
+    let mut prefixes = Vec::with_capacity(ops.len() + 1);
+    let base = files.fork();
+    base.flatten();
+    prefixes.push(base);
+    for (i, op) in ops.iter().enumerate() {
+        let next = prefixes.last().expect("base prefix").fork();
+        ready(next.apply(vec![op.clone()]));
+        if i + 1 < ops.len() {
+            next.flatten();
+        }
+        prefixes.push(next);
+    }
+
     chosen
         .into_iter()
         .map(|(id, tear)| {
-            let copy = MemoryFiles::new();
-            ready(copy.apply(held.clone()));
-            match tear {
-                Tear::WholePrefix(count) => {
-                    if count > 0 {
-                        ready(copy.apply(ops[..count].to_vec()));
-                    }
-                }
+            let copy = match tear {
+                Tear::WholePrefix(count) => prefixes[count].fork(),
                 Tear::Partial { idx, bytes, tail_first } => {
-                    if idx > 0 {
-                        ready(copy.apply(ops[..idx].to_vec()));
-                    }
+                    let copy = prefixes[idx].fork();
                     let partial = match &ops[idx] {
                         FileOp::Append(name, b) if tail_first => {
-                            let mut data = vec![0u8; bytes];
+                            let mut data = Vec::with_capacity(b.len());
+                            data.resize(bytes, 0);
                             data.extend_from_slice(&b[bytes..]);
                             Some(FileOp::Append(name.clone(), data.into()))
                         }
@@ -188,19 +218,10 @@ pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: u
                     if let Some(op) = partial {
                         ready(copy.apply(vec![op]));
                     }
+                    copy
                 }
-            }
+            };
             (id, copy)
-        })
-        .collect()
-}
-
-fn snapshot_ops(files: &MemoryFiles) -> Vec<FileOp> {
-    ready(files.list())
-        .into_iter()
-        .map(|(name, _)| {
-            let data = ready(files.read(&name));
-            FileOp::Replace(name, data.into())
         })
         .collect()
 }

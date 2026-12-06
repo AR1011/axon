@@ -9,8 +9,10 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+#[cfg(feature = "system")]
 use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 mod log;
 #[cfg(feature = "system")]
@@ -57,6 +59,20 @@ pub trait Files: Send + Sync {
             }
             Ok(out)
         })
+    }
+
+    /// Fast synchronous batch read into one contiguous buffer for in-memory backends that never block.
+    ///
+    /// Returns `None` for async or blocking backends (such as `OsFiles`). When `Some(Ok(()))` is returned, each
+    /// `(name, offset, len)` slice has been appended to `out` in order and its actual length written to `lens[i]`.
+    #[doc(hidden)]
+    fn read_ranges_sync(
+        &self,
+        _ranges: &[(&str, u64, usize)],
+        _out: &mut BytesMut,
+        _lens: &mut [usize],
+    ) -> Option<io::Result<()>> {
+        None
     }
 
     /// The ops in order, all durable once it returns `Ok`.
@@ -174,14 +190,110 @@ pub fn written_range(file_len: u64, offset: u64, len: usize) -> io::Result<std::
     }
 }
 
+/// In-memory file buffer with copy-on-write single-range overlay so forked snapshots avoid copying
+/// untouched bytes on `Write`, `Append`, or `Truncate`.
+#[derive(Clone)]
+enum MemFile {
+    Flat(Arc<Vec<u8>>),
+    Patched { base: Arc<Vec<u8>>, offset: usize, patch: Bytes, len: usize },
+}
+
+impl MemFile {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(data) => data.len(),
+            Self::Patched { len, .. } => *len,
+        }
+    }
+
+    fn read_slice_into_vec(&self, start: usize, end: usize) -> Vec<u8> {
+        let count = end.saturating_sub(start);
+        match self {
+            Self::Flat(data) => data[start..end].to_vec(),
+            Self::Patched { base, offset, patch, .. } => {
+                let mut out = Vec::with_capacity(count);
+                let patch_start = *offset;
+                let patch_end = patch_start + patch.len();
+                let p1 = end.min(patch_start);
+                if start < p1 {
+                    out.extend_from_slice(&base[start..p1]);
+                }
+                let q0 = start.max(patch_start);
+                let q1 = end.min(patch_end);
+                if q0 < q1 {
+                    out.extend_from_slice(&patch[q0 - patch_start..q1 - patch_start]);
+                }
+                let r0 = start.max(patch_end);
+                if r0 < end {
+                    out.extend_from_slice(&base[r0..end]);
+                }
+                out
+            }
+        }
+    }
+
+    fn extend_range_into(&self, start: usize, end: usize, out: &mut BytesMut) {
+        match self {
+            Self::Flat(data) => out.extend_from_slice(&data[start..end]),
+            Self::Patched { base, offset, patch, .. } => {
+                let patch_start = *offset;
+                let patch_end = patch_start + patch.len();
+                let p1 = end.min(patch_start);
+                if start < p1 {
+                    out.extend_from_slice(&base[start..p1]);
+                }
+                let q0 = start.max(patch_start);
+                let q1 = end.min(patch_end);
+                if q0 < q1 {
+                    out.extend_from_slice(&patch[q0 - patch_start..q1 - patch_start]);
+                }
+                let r0 = start.max(patch_end);
+                if r0 < end {
+                    out.extend_from_slice(&base[r0..end]);
+                }
+            }
+        }
+    }
+
+    fn materialize(&mut self) -> &mut Vec<u8> {
+        if let Self::Patched { .. } = self {
+            let full = self.read_slice_into_vec(0, self.len());
+            *self = Self::Flat(Arc::new(full));
+        }
+        match self {
+            Self::Flat(data) => Arc::make_mut(data),
+            Self::Patched { .. } => unreachable!("materialized above"),
+        }
+    }
+}
+
 /// Files in memory, shared by every clone and gone with the last: for tests, and for a store whose node never
 /// restarts. Every write is durable at once.
 #[derive(Clone, Default)]
-pub struct MemoryFiles(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+pub struct MemoryFiles(Arc<RwLock<BTreeMap<String, MemFile>>>);
 
 impl MemoryFiles {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns an independent copy-on-write snapshot of the files currently stored.
+    /// Mutations to the returned handle do not affect `self` and vice versa.
+    pub fn fork(&self) -> Self {
+        Self(Arc::new(RwLock::new(self.0.read().clone())))
+    }
+
+    /// Materializes any single-range overlays into flat buffers so subsequent forks can overlay cheaply.
+    #[doc(hidden)]
+    pub fn flatten(&self) {
+        let mut files = self.0.write();
+        for file in files.values_mut() {
+            if let MemFile::Patched { .. } = file {
+                let full = file.read_slice_into_vec(0, file.len());
+                *file = MemFile::Flat(Arc::new(full));
+            }
+        }
     }
 }
 
@@ -189,28 +301,151 @@ impl Files for MemoryFiles {
     fn list(&self) -> FileFuture<Vec<(String, u64)>> {
         Box::pin(std::future::ready(Ok(self
             .0
-            .lock()
+            .read()
             .iter()
             .map(|(name, data)| (name.clone(), data.len() as u64))
             .collect())))
     }
 
     fn read(&self, name: &str) -> FileFuture<Vec<u8>> {
-        Box::pin(std::future::ready(self.0.lock().get(name).cloned().ok_or_else(|| io::ErrorKind::NotFound.into())))
+        Box::pin(std::future::ready(
+            self.0
+                .read()
+                .get(name)
+                .map(|d| d.read_slice_into_vec(0, d.len()))
+                .ok_or_else(|| io::ErrorKind::NotFound.into()),
+        ))
+    }
+
+    fn read_range(&self, name: &str, offset: u64, len: usize) -> FileFuture<Vec<u8>> {
+        let res = {
+            let files = self.0.read();
+            files
+                .get(name)
+                .map(|data| {
+                    let file_len = data.len();
+                    let start = offset.min(file_len as u64) as usize;
+                    let end = start.saturating_add(len).min(file_len);
+                    data.read_slice_into_vec(start, end)
+                })
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        };
+        Box::pin(std::future::ready(res))
+    }
+
+    fn read_ranges(&self, ranges: Vec<(String, u64, usize)>) -> FileFuture<Vec<Vec<u8>>> {
+        let res = (|| {
+            let files = self.0.read();
+            let mut out = Vec::with_capacity(ranges.len());
+            let mut last: Option<(&str, &MemFile)> = None;
+            for (name, offset, len) in &ranges {
+                let data = if let Some((prev, data)) = last
+                    && prev == name.as_str()
+                {
+                    data
+                } else {
+                    let data = files.get(name.as_str()).ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    last = Some((name.as_str(), data));
+                    data
+                };
+                let file_len = data.len();
+                let start = (*offset).min(file_len as u64) as usize;
+                let end = start.saturating_add(*len).min(file_len);
+                out.push(data.read_slice_into_vec(start, end));
+            }
+            Ok(out)
+        })();
+        Box::pin(std::future::ready(res))
+    }
+
+    fn read_ranges_sync(
+        &self,
+        ranges: &[(&str, u64, usize)],
+        out: &mut BytesMut,
+        lens: &mut [usize],
+    ) -> Option<io::Result<()>> {
+        debug_assert_eq!(ranges.len(), lens.len());
+        let files = self.0.read();
+        let total: usize = ranges.iter().map(|(_, _, l)| *l).sum();
+        out.reserve(total);
+        let mut last: Option<(&str, &MemFile)> = None;
+        for (idx, &(name, offset, len)) in ranges.iter().enumerate() {
+            let data = if let Some((prev, data)) = last
+                && prev == name
+            {
+                data
+            } else {
+                let Some(entry) = files.get(name) else {
+                    return Some(Err(io::ErrorKind::NotFound.into()));
+                };
+                last = Some((name, entry));
+                entry
+            };
+            let file_len = data.len();
+            let start = offset.min(file_len as u64) as usize;
+            let end = start.saturating_add(len).min(file_len);
+            data.extend_range_into(start, end, out);
+            lens[idx] = end - start;
+        }
+        Some(Ok(()))
     }
 
     fn apply(&self, ops: Vec<FileOp>) -> FileFuture<()> {
-        let mut files = self.0.lock();
+        let mut files = self.0.write();
         let applied = ops.into_iter().try_for_each(|op| {
             match op {
-                FileOp::Append(name, bytes) => files.entry(name).or_default().extend_from_slice(&bytes),
-                FileOp::Truncate(name, len) => files.get_mut(&name).into_iter().for_each(|d| d.truncate(len as usize)),
+                FileOp::Append(name, bytes) => {
+                    if let Some(existing) = files.get_mut(&name) {
+                        if !bytes.is_empty() {
+                            if let MemFile::Flat(base) = existing
+                                && Arc::strong_count(base) > 1
+                            {
+                                let offset = base.len();
+                                let len = offset + bytes.len();
+                                *existing = MemFile::Patched { base: Arc::clone(base), offset, patch: bytes, len };
+                            } else {
+                                existing.materialize().extend_from_slice(&bytes);
+                            }
+                        }
+                    } else {
+                        files.insert(name, MemFile::Flat(Arc::new(bytes.into())));
+                    }
+                }
+                FileOp::Truncate(name, len) => {
+                    if let Some(existing) = files.get_mut(&name)
+                        && (existing.len() as u64) > len
+                    {
+                        let target = len as usize;
+                        if let MemFile::Flat(base) = existing
+                            && Arc::strong_count(base) > 1
+                        {
+                            *existing = MemFile::Patched {
+                                base: Arc::clone(base),
+                                offset: 0,
+                                patch: Bytes::new(),
+                                len: target,
+                            };
+                        } else {
+                            existing.materialize().truncate(target);
+                        }
+                    }
+                }
                 FileOp::Remove(name) => drop(files.remove(&name)),
-                FileOp::Replace(name, bytes) => drop(files.insert(name, bytes.into())),
+                FileOp::Replace(name, bytes) => drop(files.insert(name, MemFile::Flat(Arc::new(bytes.into())))),
                 FileOp::Write(name, offset, bytes) => {
-                    let data = files.get_mut(&name).ok_or(io::ErrorKind::NotFound)?;
-                    let range = written_range(data.len() as u64, offset, bytes.len())?;
-                    data[range].copy_from_slice(&bytes);
+                    let existing = files.get_mut(&name).ok_or(io::ErrorKind::NotFound)?;
+                    let range = written_range(existing.len() as u64, offset, bytes.len())?;
+                    if !range.is_empty() {
+                        if let MemFile::Flat(base) = existing
+                            && Arc::strong_count(base) > 1
+                        {
+                            let len = base.len();
+                            *existing =
+                                MemFile::Patched { base: Arc::clone(base), offset: range.start, patch: bytes, len };
+                        } else {
+                            existing.materialize()[range].copy_from_slice(&bytes);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1568,5 +1803,49 @@ mod tests {
         assert_eq!(after, vec![b"replaced".to_vec(), b"abcd".to_vec()]);
         drop(files);
         std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    #[test]
+    fn memory_files_fork_overlays_write_append_truncate_independently() {
+        let now = |mut fut: FileFuture<Vec<u8>>| match fut
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(out) => out.expect("memory read"),
+            std::task::Poll::Pending => panic!("memory files waited"),
+        };
+        let apply = |mf: &MemoryFiles, ops: Vec<FileOp>| match mf
+            .apply(ops)
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(out) => out.expect("memory apply"),
+            std::task::Poll::Pending => panic!("memory files waited"),
+        };
+
+        let base = MemoryFiles::new();
+        apply(&base, vec![FileOp::Replace("seg".into(), Bytes::from_static(b"0123456789"))]);
+
+        let written = base.fork();
+        apply(&written, vec![FileOp::Write("seg".into(), 2, Bytes::from_static(b"ABCD"))]);
+        assert_eq!(now(written.read("seg")), b"01ABCD6789");
+        assert_eq!(now(written.read_range("seg", 1, 6)), b"1ABCD6");
+        assert_eq!(now(written.read_range("seg", 3, 2)), b"BC");
+        // Second write materializes cleanly and keeps base untouched.
+        apply(&written, vec![FileOp::Write("seg".into(), 8, Bytes::from_static(b"XY"))]);
+        assert_eq!(now(written.read("seg")), b"01ABCD67XY");
+
+        let appended = base.fork();
+        apply(&appended, vec![FileOp::Append("seg".into(), Bytes::from_static(b"++"))]);
+        assert_eq!(now(appended.read("seg")), b"0123456789++");
+        assert_eq!(now(appended.read_range("seg", 8, 10)), b"89++");
+
+        let truncated = base.fork();
+        apply(&truncated, vec![FileOp::Truncate("seg".into(), 4)]);
+        assert_eq!(now(truncated.read("seg")), b"0123");
+        assert_eq!(now(truncated.read_range("seg", 2, 10)), b"23");
+
+        // Original base remains completely untouched.
+        assert_eq!(now(base.read("seg")), b"0123456789");
     }
 }

@@ -4,15 +4,21 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use axon::files::{FileFuture, FileOp, Files, MemoryFiles};
 use tokio::sync::watch;
 
+#[derive(Default)]
+struct FaultQueues {
+    fail_writes: VecDeque<io::ErrorKind>,
+    fail_syncs: VecDeque<io::ErrorKind>,
+    capacity: Option<u64>,
+}
+
 struct FaultState {
-    fail_writes: std::sync::Mutex<VecDeque<io::ErrorKind>>,
-    fail_syncs: std::sync::Mutex<VecDeque<io::ErrorKind>>,
-    capacity: std::sync::Mutex<Option<u64>>,
+    queues: std::sync::Mutex<FaultQueues>,
+    stalled_flag: AtomicBool,
     stalled: watch::Sender<bool>,
     stalled_count: AtomicUsize,
     writes: AtomicU64,
@@ -38,9 +44,8 @@ impl FaultyFiles {
         Self {
             inner,
             state: Arc::new(FaultState {
-                fail_writes: std::sync::Mutex::new(VecDeque::new()),
-                fail_syncs: std::sync::Mutex::new(VecDeque::new()),
-                capacity: std::sync::Mutex::new(None),
+                queues: std::sync::Mutex::new(FaultQueues::default()),
+                stalled_flag: AtomicBool::new(false),
                 stalled,
                 stalled_count: AtomicUsize::new(0),
                 writes: AtomicU64::new(0),
@@ -56,16 +61,17 @@ impl FaultyFiles {
 
     /// Queues a pre-write failure of `kind` for the next `apply` call (FIFO if called multiple times).
     pub fn fail_next_write(&self, kind: io::ErrorKind) {
-        crate::world::lock(&self.state.fail_writes).push_back(kind);
+        crate::world::lock(&self.state.queues).fail_writes.push_back(kind);
     }
 
     /// Queues a post-write sync failure of `kind` for the next `apply` call (FIFO if called multiple times).
     pub fn fail_next_sync(&self, kind: io::ErrorKind) {
-        crate::world::lock(&self.state.fail_syncs).push_back(kind);
+        crate::world::lock(&self.state.queues).fail_syncs.push_back(kind);
     }
 
     /// Engages or releases the async write stall gate. While `true`, every `apply` future waits until set to `false`.
     pub fn stall_writes(&self, stalled: bool) {
+        self.state.stalled_flag.store(stalled, Ordering::Release);
         self.state.stalled.send_replace(stalled);
     }
 
@@ -77,7 +83,7 @@ impl FaultyFiles {
     /// Sets an optional byte capacity across all files in the directory. Writes that would push total bytes
     /// above `max_bytes` fail with [`io::ErrorKind::StorageFull`] without mutating the inner store.
     pub fn set_capacity(&self, max_bytes: Option<u64>) {
-        *crate::world::lock(&self.state.capacity) = max_bytes;
+        crate::world::lock(&self.state.queues).capacity = max_bytes;
     }
 
     /// Total number of `apply` calls observed.
@@ -95,6 +101,31 @@ impl Drop for StallGuard {
 }
 
 fn projected_bytes(existing: Vec<(String, u64)>, ops: &[FileOp]) -> u64 {
+    if let [op] = ops {
+        let base: u64 = existing.iter().map(|(_, len)| *len).fold(0u64, u64::saturating_add);
+        return match op {
+            FileOp::Append(_, bytes) => base.saturating_add(bytes.len() as u64),
+            FileOp::Write(..) => base,
+            FileOp::Truncate(name, len) => {
+                if let Some((_, cur)) = existing.iter().find(|(n, _)| n == name) {
+                    base.saturating_sub(cur.saturating_sub(*len))
+                } else {
+                    base
+                }
+            }
+            FileOp::Remove(name) => {
+                if let Some((_, cur)) = existing.iter().find(|(n, _)| n == name) {
+                    base.saturating_sub(*cur)
+                } else {
+                    base
+                }
+            }
+            FileOp::Replace(name, bytes) => {
+                let prev = existing.iter().find(|(n, _)| n == name).map_or(0, |(_, cur)| *cur);
+                base.saturating_sub(prev).saturating_add(bytes.len() as u64)
+            }
+        };
+    }
     let mut sizes: BTreeMap<String, u64> = existing.into_iter().collect();
     for op in ops {
         match op {
@@ -141,7 +172,7 @@ impl Files for FaultyFiles {
         let state = self.state.clone();
         Box::pin(async move {
             state.writes.fetch_add(1, Ordering::Relaxed);
-            if *state.stalled.borrow() {
+            if state.stalled_flag.load(Ordering::Acquire) {
                 let mut rx = state.stalled.subscribe();
                 state.stalled_count.fetch_add(1, Ordering::AcqRel);
                 let _guard = StallGuard(state.clone());
@@ -151,17 +182,20 @@ impl Files for FaultyFiles {
                     }
                 }
             }
-            if let Some(kind) = crate::world::lock(&state.fail_writes).pop_front() {
+            let (write_err, cap) = {
+                let mut q = crate::world::lock(&state.queues);
+                if let Some(kind) = q.fail_writes.pop_front() { (Some(kind), None) } else { (None, q.capacity) }
+            };
+            if let Some(kind) = write_err {
                 return Err(io::Error::new(kind, "injected write failure"));
             }
-            let cap = *crate::world::lock(&state.capacity);
             if let Some(limit) = cap {
                 let current = inner.list().await?;
                 if projected_bytes(current, &ops) > limit {
                     return Err(io::Error::new(io::ErrorKind::StorageFull, "injected capacity limit exceeded"));
                 }
             }
-            let sync_err = crate::world::lock(&state.fail_syncs).pop_front();
+            let sync_err = crate::world::lock(&state.queues).fail_syncs.pop_front();
             inner.apply(ops).await?;
             if let Some(kind) = sync_err {
                 return Err(io::Error::new(kind, "injected sync failure"));

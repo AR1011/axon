@@ -20,6 +20,7 @@ struct FallbackInner<New, Old> {
     cluster: WeakCluster,
     name: String,
     probe_every: Duration,
+    probe_us: u64,
     epoch: Instant,
     /// `0` = not downgraded (try `New`); `> 0` = downgraded until `epoch + micros`.
     downgraded_until_us: AtomicU64,
@@ -48,6 +49,16 @@ fn is_schema_mismatch(err: &ClusterError) -> bool {
 }
 
 impl<New, Old> FallbackRef<New, Old> {
+    /// The published endpoint name this reference targets.
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// How often `New` is probed while cached in downgraded (`Old`) mode.
+    pub fn probe_every(&self) -> Duration {
+        self.0.probe_every
+    }
+
     /// Whether this reference is currently cached in downgraded (`Old`) mode.
     pub fn is_downgraded(&self) -> bool {
         self.0.downgraded_until_us.load(Ordering::Acquire) != 0
@@ -60,7 +71,7 @@ impl<New, Old> FallbackRef<New, Old> {
 
     #[inline]
     fn probe_us(&self) -> u64 {
-        self.0.probe_every.as_micros().clamp(1, u64::MAX as u128) as u64
+        self.0.probe_us
     }
 
     /// Returns `true` if the caller should attempt `New` (either not downgraded, or this caller won the single-probe
@@ -92,10 +103,12 @@ impl<New: WireProtocol, Old: WireProtocol> FallbackRef<New, Old> {
     pub(crate) fn new(cluster: WeakCluster, name: &str, among: &Placement, probe_every: Duration) -> Self {
         let new_ref = NamedRef::new(cluster.clone(), name, among);
         let old_ref = NamedRef::new(cluster.clone(), name, among);
+        let probe_us = probe_every.as_micros().clamp(1, u64::MAX as u128) as u64;
         Self(Arc::new(FallbackInner {
             cluster,
             name: name.to_owned(),
             probe_every,
+            probe_us,
             epoch: Instant::now(),
             downgraded_until_us: AtomicU64::new(0),
             new_ref,
