@@ -27,8 +27,8 @@ use crate::core::{
 };
 use crate::disk::{self, DiskConfig, DiskStore, RETAIN_EVERY, RETRY_WRITE};
 use crate::hub::{
-    Access, Authorizer, DeliveryPolicy, NamespaceLimit, NamespaceLimits, PeerId, PublishError, StreamError,
-    StreamEvent, SubscribeOptions,
+    Access, Authorizer, BranchLimits, DeliveryPolicy, NamespaceLimit, NamespaceLimits, PeerId, PublishError,
+    QueueUsage, StreamError, StreamEvent, SubscribeOptions,
 };
 use crate::recovery::{Cursor, Payload, RecoverySource, StreamKey};
 use crate::wire;
@@ -76,6 +76,22 @@ impl Authorizer for axon_cluster::Rules {
     }
 }
 
+/// Custom per-key parent ranker receiving the stream key and eligible tier members.
+pub type ParentRanker = Arc<dyn Fn(&StreamKey, &[Member]) -> Vec<PeerId> + Send + Sync>;
+
+/// How a node ranks eligible upstream parents within each tier for a stream key.
+#[derive(Clone, Default)]
+pub enum ParentRouting {
+    /// Stable per-subscriber ordering (`rendezvous("axon.stream", me, tier)`). Default.
+    #[default]
+    BySubscriber,
+    /// Consistent per-key ordering (`rendezvous("axon.stream", key, tier)`), routing sharded
+    /// keys directly to their owning origin on the first attempt.
+    ByKey,
+    /// Custom per-key parent ranker receiving the stream key and eligible tier members.
+    Custom(ParentRanker),
+}
+
 #[derive(Clone)]
 pub struct StreamNodeConfig {
     pub core: CoreConfig,
@@ -86,6 +102,8 @@ pub struct StreamNodeConfig {
     pub upstream: Vec<BTreeMap<String, String>>,
     /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks.
     pub upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    /// Per-namespace parent ranking strategy overriding [`ParentRouting::BySubscriber`].
+    pub parent_routing: BTreeMap<String, ParentRouting>,
     /// Optional verified TLS principal patterns (`axon_net::PeerPrincipal::matches`) required on default upstream parents.
     /// Empty imposes no principal restriction.
     pub upstream_principals: Vec<String>,
@@ -115,6 +133,7 @@ impl StreamNodeConfig {
             core: CoreConfig::default(),
             upstream,
             upstream_by_namespace: BTreeMap::new(),
+            parent_routing: BTreeMap::new(),
             upstream_principals: Vec::new(),
             upstream_principals_by_namespace: BTreeMap::new(),
             authorizer: Arc::new(crate::hub::AllowAll),
@@ -201,6 +220,24 @@ impl StreamNodeConfig {
         self.upstream_principals_by_namespace.entry(namespace.into()).or_default().push(pattern.into());
         self
     }
+
+    /// Sets the parent ranking strategy for `namespace` (for example [`ParentRouting::ByKey`]
+    /// to route sharded keys directly to their owning origin).
+    pub fn parent_routing_for(mut self, namespace: impl Into<String>, routing: ParentRouting) -> Self {
+        self.parent_routing.insert(namespace.into(), routing);
+        self
+    }
+
+    /// Overrides the downstream branch queue bounds for `namespace`.
+    pub fn branch_limits_for(mut self, namespace: impl Into<String>, limits: BranchLimits) -> Self {
+        self.core.branch_by_namespace.insert(namespace.into(), limits);
+        self
+    }
+}
+
+enum LocalTarget {
+    Single(Arc<Mutex<Inbox>>),
+    Mux(Arc<Mutex<MuxState>>),
 }
 
 type Ranked = (u64, u64, Vec<PeerId>, BTreeMap<String, Vec<PeerId>>);
@@ -213,6 +250,7 @@ struct Inner {
     core: Mutex<RelayCore<SharedAuthorizer>>,
     upstream: Vec<BTreeMap<String, String>>,
     upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    parent_routing: BTreeMap<String, ParentRouting>,
     upstream_principals: Vec<String>,
     upstream_principals_by_namespace: BTreeMap<String, Vec<String>>,
     tick: Duration,
@@ -225,7 +263,7 @@ struct Inner {
     /// The view the parents were last ranked from, and the parents: the default list and one per namespace.
     ranked: Mutex<Ranked>,
     endpoints: Mutex<Vec<u64>>,
-    locals: Mutex<HashMap<u64, Arc<Mutex<Inbox>>, IdHash>>,
+    locals: Mutex<HashMap<u64, LocalTarget, IdHash>>,
     /// The on-demand namespaces a `DemandFeed` takes, each with the waker of its next poll. Locked after `core`.
     demand: Mutex<BTreeMap<String, Option<Waker>>>,
     pumps: Mutex<Pumps>,
@@ -280,6 +318,16 @@ fn take_spans(push: &mut Push, from: &str) -> Vec<(u16, Span)> {
 /// Parents for `me`, most preferred first. When `principals` is non-empty, only members holding a verified
 /// TLS principal in `view` matching at least one pattern are eligible.
 fn candidates(view: &View, me: &str, tiers: &[BTreeMap<String, String>], principals: &[String]) -> Vec<PeerId> {
+    candidates_with_hash_key(view, me, me, tiers, principals)
+}
+
+fn candidates_with_hash_key(
+    view: &View,
+    me: &str,
+    hash_key: &str,
+    tiers: &[BTreeMap<String, String>],
+    principals: &[String],
+) -> Vec<PeerId> {
     let mut ranked: Vec<PeerId> = Vec::new();
     for tier in tiers {
         let fits = |m: &&Member| {
@@ -291,12 +339,62 @@ fn candidates(view: &View, me: &str, tiers: &[BTreeMap<String, String>], princip
         };
         let mut members: Vec<&Member> = view.members.iter().filter(fits).collect();
         members.retain(|m| !ranked.iter().any(|p| *p.node == *m.record.id));
-        while let Some(winner) = rendezvous("axon.stream", me, &members) {
+        while let Some(winner) = rendezvous("axon.stream", hash_key, &members) {
             ranked.push(PeerId::new(&winner.record.id, winner.record.incarnation));
             members.retain(|m| m.record.id != winner.record.id);
         }
     }
     ranked
+}
+
+fn candidates_for_key(
+    view: &View,
+    me: &str,
+    key: &StreamKey,
+    routing: &ParentRouting,
+    tiers: &[BTreeMap<String, String>],
+    principals: &[String],
+) -> Option<Vec<PeerId>> {
+    match routing {
+        ParentRouting::BySubscriber => None,
+        ParentRouting::ByKey => {
+            let hash_key = key.to_string();
+            Some(candidates_with_hash_key(view, me, &hash_key, tiers, principals))
+        }
+        ParentRouting::Custom(ranker) => {
+            let mut ranked: Vec<PeerId> = Vec::new();
+            for tier in tiers {
+                let fits = |m: &&Member| {
+                    m.available()
+                        && m.record.id != me
+                        && m.record.has_labels(tier)
+                        && (principals.is_empty()
+                            || view
+                                .principal(&m.record.id)
+                                .is_some_and(|p| principals.iter().any(|pat| p.matches(pat))))
+                };
+                let eligible: Vec<Member> = view
+                    .members
+                    .iter()
+                    .filter(fits)
+                    .filter(|m| !ranked.iter().any(|p| *p.node == *m.record.id))
+                    .cloned()
+                    .collect();
+                if eligible.is_empty() {
+                    continue;
+                }
+                for peer in ranker(key, &eligible) {
+                    if let Some(m) = eligible.iter().find(|m| *m.record.id == *peer.node) {
+                        let valid = PeerId::new(&m.record.id, m.record.incarnation);
+                        if !ranked.iter().any(|p| *p.node == *valid.node) {
+                            ranked.push(valid);
+                        }
+                    }
+                }
+            }
+            Some(ranked)
+        }
+    }
 }
 
 /// The nodes an event takes out of the view. A resync's changes are lost: any member it shows may have left.
@@ -400,8 +498,14 @@ impl Inner {
                         Wake::Local(id) => {
                             // Woken at once, not after the loop: measured, a subscriber that runs while the
                             // rest are filled beats a burst of wakes once the lock is free (726 vs 982 ns/record).
-                            if let Some(waker) = locals.get(&id).and_then(|i| i.lock().fill(&mut core, id)) {
-                                waker.wake();
+                            if let Some(target) = locals.get(&id) {
+                                let waker = match target {
+                                    LocalTarget::Single(inbox) => inbox.lock().fill(&mut core, id),
+                                    LocalTarget::Mux(mux) => mux.lock().on_wake(id),
+                                };
+                                if let Some(waker) = waker {
+                                    waker.wake();
+                                }
                             }
                         }
                         wake => wakes.push(wake),
@@ -586,7 +690,26 @@ impl Inner {
             }
             core.parents_left(left.iter().map(String::as_str), now);
             core.expire_unheard(now, self.downstream_expiry);
-            (core.reconcile(parents, now), core.take_timeline())
+            let interests = if self.parent_routing.is_empty() {
+                core.reconcile(parents, now)
+            } else {
+                let me = &self.cluster.identity().node_id;
+                core.reconcile_with_routing(
+                    parents,
+                    |key| {
+                        let routing = self.parent_routing.get(key.namespace())?;
+                        let tiers =
+                            self.upstream_by_namespace.get(key.namespace()).map_or(&self.upstream[..], Vec::as_slice);
+                        let principals = self
+                            .upstream_principals_by_namespace
+                            .get(key.namespace())
+                            .map_or(&self.upstream_principals[..], Vec::as_slice);
+                        candidates_for_key(&view, me, key, routing, tiers, principals)
+                    },
+                    now,
+                )
+            };
+            (interests, core.take_timeline())
         });
         for (kind, (stream, detail, streams)) in timeline {
             let subject = if streams == 1 { stream } else { format!("{stream} and {} more", streams - 1) };
@@ -721,6 +844,7 @@ impl StreamNode {
             core: Mutex::new(core),
             upstream: cfg.upstream,
             upstream_by_namespace: cfg.upstream_by_namespace,
+            parent_routing: cfg.parent_routing,
             upstream_principals: cfg.upstream_principals,
             upstream_principals_by_namespace: cfg.upstream_principals_by_namespace,
             tick: cfg.tick,
@@ -841,6 +965,37 @@ impl StreamNode {
         self.open(key, after.generation, policy, Some(after))
     }
 
+    /// Atomically opens a [`Compacted`](DeliveryPolicy::Compacted) stream with initial keyed
+    /// records already installed in its state before any subscriber or parked follower observes it.
+    /// Returns `InvalidOptions` for non-compacted streams or namespaces persisted on disk.
+    pub fn open_stream_seeded(
+        &self,
+        key: &StreamKey,
+        generation: u64,
+        policy: DeliveryPolicy,
+        seed: Vec<Payload>,
+    ) -> impl Future<Output = Result<(), StreamError>> + Send + 'static {
+        let (node, key) = (self.0.clone(), key.clone());
+        async move {
+            node.with(|core| {
+                let open = core.limits(&key).and_then(|l| l.open_streams).filter(|_| !core.originates(&key));
+                let permit = match (&node.quotas, open) {
+                    (Some(quotas), Some(max)) => {
+                        Some(quotas.acquire(key.namespace(), &OPEN.with_max(max)).map_err(|denied| {
+                            core.over_quota(&key, NamespaceLimit::OpenStreams, denied.retry_after())
+                        })?)
+                    }
+                    _ => None,
+                };
+                core.open_stream_seeded(&key, generation, policy, &seed)?;
+                if let Some(permit) = permit {
+                    node.permits.lock().insert(key.clone(), permit);
+                }
+                Ok(())
+            })
+        }
+    }
+
     fn open(
         &self,
         key: &StreamKey,
@@ -929,6 +1084,20 @@ impl StreamNode {
         restarted
     }
 
+    /// Starts a new sequence domain on a [`Compacted`](DeliveryPolicy::Compacted) stream with
+    /// initial keyed records atomically installed before resetting subscribers.
+    /// Returns `InvalidOptions` for non-compacted streams or namespaces persisted on disk.
+    pub fn restart_stream_seeded(
+        &self,
+        key: &StreamKey,
+        generation: u64,
+        seed: Vec<Payload>,
+    ) -> Result<(), StreamError> {
+        let restarted = self.0.with(|core| core.restart_stream_seeded(key, generation, &seed));
+        self.0.cursors.notify_waiters();
+        restarted
+    }
+
     pub fn close_stream(&self, key: &StreamKey) -> Result<(), StreamError> {
         let closed = self.0.with(|core| {
             self.0.permits.lock().remove(key);
@@ -990,8 +1159,21 @@ impl StreamNode {
     pub fn subscribe(&self, key: &StreamKey, options: SubscribeOptions) -> Result<Subscription, StreamError> {
         let inbox = Arc::new(Mutex::new(Inbox { events: VecDeque::new(), behind: true, open: true, waker: None }));
         let id = self.0.with(|core| core.subscribe(key, options))?;
-        self.0.locals.lock().insert(id, inbox.clone());
+        self.0.locals.lock().insert(id, LocalTarget::Single(inbox.clone()));
         Ok(Subscription { node: self.0.clone(), id, inbox })
+    }
+
+    /// Creates a multiplexed subscription set sharing one waker and draining ready keys in fair
+    /// round-robin order. [`StreamMux`] implements `axon::Stream<Item = (StreamKey, StreamEvent)>`
+    /// and can be attached directly to an actor via `cx.attach`.
+    pub fn mux(&self) -> (MuxHandle, StreamMux) {
+        let state = Arc::new(Mutex::new(MuxState::default()));
+        (MuxHandle { node: self.0.clone(), state: state.clone() }, StreamMux { node: self.0.clone(), state })
+    }
+
+    /// Current queued bytes, records, and events for local subscription `id`, or `None` if unknown.
+    pub fn subscription_usage(&self, id: u64) -> Option<QueueUsage> {
+        self.0.core.lock().subscription_usage(id)
     }
 
     /// The keys of an on-demand namespace ([`StreamNodeConfig::on_demand`]) wanted now, those in their linger among
@@ -1117,6 +1299,27 @@ impl Subscription {
     pub async fn next(&mut self) -> Option<StreamEvent> {
         std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
     }
+
+    /// Current queued bytes, records, and events across the hub branch and local inbox.
+    pub fn usage(&self) -> QueueUsage {
+        let mut usage = self.node.core.lock().subscription_usage(self.id).unwrap_or_default();
+        let inbox = self.inbox.lock();
+        for event in &inbox.events {
+            match event {
+                StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => {
+                    usage.bytes += b.bytes();
+                    usage.records += b.len();
+                    usage.events += 1;
+                }
+                StreamEvent::Snapshot(s) => {
+                    usage.bytes += s.bytes();
+                    usage.events += 1;
+                }
+                _ => {}
+            }
+        }
+        usage
+    }
 }
 
 /// A subscription is a stream of events, so an actor can own it: `cx.attach(subscription, map)`.
@@ -1194,6 +1397,203 @@ impl Stream for DemandFeed {
 impl Drop for DemandFeed {
     fn drop(&mut self) {
         self.node.demand.lock().remove(&self.namespace);
+    }
+}
+
+struct MuxEntry {
+    key: StreamKey,
+    in_ready: bool,
+}
+
+#[derive(Default)]
+struct MuxState {
+    subs: BTreeMap<u64, MuxEntry>,
+    ready: VecDeque<u64>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+impl MuxState {
+    fn on_wake(&mut self, id: u64) -> Option<Waker> {
+        let entry = self.subs.get_mut(&id)?;
+        if !entry.in_ready {
+            entry.in_ready = true;
+            self.ready.push_back(id);
+        }
+        self.waker.take()
+    }
+}
+
+/// Control handle for dynamically adding and removing subscriptions in a [`StreamMux`].
+#[derive(Clone)]
+pub struct MuxHandle {
+    node: Arc<Handle>,
+    state: Arc<Mutex<MuxState>>,
+}
+
+impl MuxHandle {
+    /// Adds a subscription for `key` to the multiplexed set and returns its subscription id.
+    /// Returns `UnknownSubscription` if the paired [`StreamMux`] has been dropped.
+    pub fn subscribe(&self, key: &StreamKey, options: SubscribeOptions) -> Result<u64, StreamError> {
+        if self.state.lock().closed {
+            return Err(StreamError::UnknownSubscription);
+        }
+        let id = self.node.with(|core| core.subscribe(key, options))?;
+        self.node.locals.lock().insert(id, LocalTarget::Mux(self.state.clone()));
+        let waker = {
+            let mut state = self.state.lock();
+            if state.closed {
+                drop(state);
+                self.node.locals.lock().remove(&id);
+                self.node.with(|core| core.unsubscribe(id));
+                return Err(StreamError::UnknownSubscription);
+            }
+            state.subs.insert(id, MuxEntry { key: key.clone(), in_ready: true });
+            state.ready.push_back(id);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Ok(id)
+    }
+
+    /// Removes subscription `id` from the multiplexed set. Returns `true` if it was present.
+    pub fn unsubscribe(&self, id: u64) -> bool {
+        let removed = self.state.lock().subs.remove(&id).is_some();
+        if removed {
+            self.node.locals.lock().remove(&id);
+            self.node.with(|core| core.unsubscribe(id));
+        }
+        removed
+    }
+
+    /// Removes all subscriptions in this multiplexed set matching `key`. Returns how many were removed.
+    pub fn unsubscribe_key(&self, key: &StreamKey) -> usize {
+        let ids: Vec<u64> = {
+            let mut state = self.state.lock();
+            let ids: Vec<u64> = state.subs.iter().filter(|(_, e)| e.key == *key).map(|(&id, _)| id).collect();
+            for &id in &ids {
+                state.subs.remove(&id);
+            }
+            ids
+        };
+        if !ids.is_empty() {
+            {
+                let mut locals = self.node.locals.lock();
+                for &id in &ids {
+                    locals.remove(&id);
+                }
+            }
+            self.node.with(|core| {
+                for &id in &ids {
+                    core.unsubscribe(id);
+                }
+            });
+        }
+        ids.len()
+    }
+
+    /// Current queued bytes, records, and events for subscription `id`, if owned by this set.
+    pub fn usage(&self, id: u64) -> Option<QueueUsage> {
+        if !self.state.lock().subs.contains_key(&id) {
+            return None;
+        }
+        self.node.core.lock().subscription_usage(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().subs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().subs.is_empty()
+    }
+}
+
+/// Multiplexed stream of `(StreamKey, StreamEvent)` across a dynamic set of subscriptions,
+/// sharing one waker and draining ready keys in fair round-robin order.
+pub struct StreamMux {
+    node: Arc<Handle>,
+    state: Arc<Mutex<MuxState>>,
+}
+
+impl StreamMux {
+    /// Returns the next `(StreamKey, StreamEvent)` from any ready subscription in the set.
+    pub async fn next(&mut self) -> Option<(StreamKey, StreamEvent)> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+}
+
+impl Stream for StreamMux {
+    type Item = (StreamKey, StreamEvent);
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            let (id, key) = {
+                let mut state = this.state.lock();
+                let mut picked = None;
+                while let Some(id) = state.ready.pop_front() {
+                    if let Some(entry) = state.subs.get_mut(&id) {
+                        entry.in_ready = false;
+                        picked = Some((id, entry.key.clone()));
+                        break;
+                    }
+                }
+                match picked {
+                    Some(pair) => pair,
+                    None => {
+                        if !state.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                            state.waker = Some(cx.waker().clone());
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            };
+            let (event, has_more, open) =
+                this.node.with(|core| (core.poll(id), core.is_pollable(id), core.is_subscribed(id)));
+            if !open {
+                this.node.locals.lock().remove(&id);
+                this.state.lock().subs.remove(&id);
+            } else if has_more {
+                let mut state = this.state.lock();
+                if let Some(entry) = state.subs.get_mut(&id)
+                    && !entry.in_ready
+                {
+                    entry.in_ready = true;
+                    state.ready.push_back(id);
+                }
+            }
+            if let Some(event) = event {
+                return Poll::Ready(Some((key, event)));
+            }
+        }
+    }
+}
+
+impl Drop for StreamMux {
+    fn drop(&mut self) {
+        let ids: Vec<u64> = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            state.ready.clear();
+            state.waker = None;
+            std::mem::take(&mut state.subs).into_keys().collect()
+        };
+        if !ids.is_empty() {
+            {
+                let mut locals = self.node.locals.lock();
+                for &id in &ids {
+                    locals.remove(&id);
+                }
+            }
+            self.node.with(|core| {
+                for &id in &ids {
+                    core.unsubscribe(id);
+                }
+            });
+        }
     }
 }
 

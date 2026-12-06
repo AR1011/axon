@@ -13,7 +13,7 @@ use axon::IdHash;
 use crate::disk::DiskError;
 use crate::recovery::{
     CompactLimits, Cursor, MemoryState, Payload, ReadBounds, RecoveryError, RecoverySource, SequencedBatch, Snapshot,
-    StreamKey, compacted,
+    StreamKey, compacted, keyed_key_slice,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +190,21 @@ pub enum SlowConsumerPolicy {
     Reset,
     /// Only on a `ReplaceableState` stream.
     CoalesceLatest,
+    /// Only on a `Compacted` stream: folds queued keyed batches in place keeping the latest
+    /// record per key as a `StreamEvent::Snapshot` when branch limits are hit, falling back to
+    /// `ResetRequired(SlowConsumer)` only if distinct keys alone exceed the branch limits.
+    CoalesceByKey,
+}
+
+impl SlowConsumerPolicy {
+    #[inline]
+    pub(crate) fn compatible_with(self, policy: DeliveryPolicy) -> bool {
+        match self {
+            Self::Detach | Self::Reset => true,
+            Self::CoalesceLatest => policy == DeliveryPolicy::ReplaceableState,
+            Self::CoalesceByKey => matches!(policy, DeliveryPolicy::Compacted(_)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1196,6 +1211,52 @@ impl SubMut<'_> {
                 self.queue_push_back(StreamEvent::Replacement { batch: batch.clone() });
                 Ok(())
             }
+            SlowConsumerPolicy::CoalesceByKey => {
+                let old_front = self.hot.front.take();
+                let old_rest = std::mem::take(&mut self.cold.rest);
+                self.hot.flags &= !FLAG_HAS_REST;
+                let mut folded: BTreeMap<Payload, Payload> = BTreeMap::new();
+                let mut fold_record = |record: &Payload| {
+                    if let Some(key) = keyed_key_slice(record) {
+                        let klen = key.len();
+                        folded.insert(record.slice(2..2 + klen), record.clone());
+                    }
+                };
+                for event in old_front.into_iter().chain(old_rest) {
+                    if event.charge().is_some() {
+                        self.release(&event, total);
+                        match &event {
+                            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => {
+                                b.records().iter().for_each(&mut fold_record);
+                            }
+                            StreamEvent::Snapshot(s) => {
+                                s.records().iter().for_each(&mut fold_record);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.queue_push_back(event);
+                    }
+                }
+                batch.records().iter().for_each(&mut fold_record);
+                self.hot.tail = 0;
+                self.set_phase(Phase::Live);
+                let records: Vec<Payload> = folded.into_values().collect();
+                let snapshot = Snapshot::new(batch.cursor(), records);
+                let snap_bytes = snapshot.bytes();
+                match self.fits(snap_bytes, 0, total, hub) {
+                    (true, true) => {
+                        *coalesced += 1;
+                        self.hot.usage.bytes += snap_bytes;
+                        self.hot.usage.events += 1;
+                        total.bytes += snap_bytes;
+                        self.queue_push_back(StreamEvent::Snapshot(snapshot));
+                        Ok(())
+                    }
+                    (false, _) => Err(StreamEvent::ResetRequired(ResetReason::SlowConsumer)),
+                    (true, false) => Err(StreamEvent::ResetRequired(ResetReason::GlobalCapacity)),
+                }
+            }
         }
     }
 
@@ -1668,7 +1729,44 @@ impl<A: Authorizer> StreamHub<A> {
         generation: u64,
         policy: DeliveryPolicy,
     ) -> Result<(), StreamError> {
-        self.insert_stream(publisher, key, Some(Cursor { generation, sequence: 0 }), policy, None)
+        self.insert_stream(publisher, key, Some(Cursor { generation, sequence: 0 }), policy, None, None)
+    }
+
+    /// Atomically opens a [`Compacted`](DeliveryPolicy::Compacted) stream with initial keyed
+    /// records already installed in its state before any subscriber or parked follower observes it.
+    pub fn open_stream_seeded(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        generation: u64,
+        policy: DeliveryPolicy,
+        seed: &[Payload],
+    ) -> Result<(), StreamError> {
+        self.open_stream_seeded_admitted(publisher, key, generation, policy, seed, |_| Ok(())).map(drop)
+    }
+
+    pub(crate) fn open_stream_seeded_admitted(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        generation: u64,
+        policy: DeliveryPolicy,
+        seed: &[Payload],
+        admit: impl FnOnce(usize) -> Result<(), StreamError>,
+    ) -> Result<usize, StreamError> {
+        let Some(limits) = compacted(policy) else {
+            return Err(StreamError::InvalidOptions);
+        };
+        let empty = |l: CompactLimits| l.max_keys == 0 || l.max_bytes == 0;
+        if empty(limits) {
+            return Err(StreamError::InvalidOptions);
+        }
+        let mut state = MemoryState::new(limits);
+        let mut admit = Some(admit);
+        state.apply(seed, &mut |bytes| admit.take().expect("asked once")(bytes))?;
+        let bytes = state.bytes();
+        self.insert_stream(publisher, key, Some(Cursor { generation, sequence: 0 }), policy, None, Some(state))?;
+        Ok(bytes)
     }
 
     /// An origin stream that goes on after `cursor`, from history kept elsewhere, with `latest` as a compacted stream's
@@ -1682,7 +1780,7 @@ impl<A: Authorizer> StreamHub<A> {
         latest: &[Payload],
         source: Arc<dyn RecoverySource>,
     ) -> Result<(), StreamError> {
-        self.insert_stream(publisher, key, Some(cursor), policy, Some(source))?;
+        self.insert_stream(publisher, key, Some(cursor), policy, Some(source), None)?;
         if let Some(state) = self.streams.get_mut(key).and_then(|s| s.state.as_mut()) {
             // Rebuilt under the same limits, so it fits.
             let _ = state.apply(latest, &mut |_| Ok(()));
@@ -1698,7 +1796,7 @@ impl<A: Authorizer> StreamHub<A> {
         key: &StreamKey,
         policy: DeliveryPolicy,
     ) -> Result<(), StreamError> {
-        self.insert_stream(publisher, key, None, policy, None)
+        self.insert_stream(publisher, key, None, policy, None, None)
     }
 
     /// The replay of a follower behind its key's open at `cut`, in its generation, that may replay: from `at`, when the
@@ -1728,6 +1826,7 @@ impl<A: Authorizer> StreamHub<A> {
         cursor: Option<Cursor>,
         policy: DeliveryPolicy,
         source: Option<Arc<dyn RecoverySource>>,
+        seeded: Option<MemoryState>,
     ) -> Result<(), StreamError> {
         self.allowed(publisher, key, Access::Publish)?;
         let empty = |l: CompactLimits| l.max_keys == 0 || l.max_bytes == 0;
@@ -1746,7 +1845,7 @@ impl<A: Authorizer> StreamHub<A> {
             let Some(slot) = self.subs.slot_of(id) else { continue };
             let replay = self.subs.slot(slot).and_then(|(h, c)| self.behind(c, h.at(), cursor, source.as_ref()));
             let Some(mut sub) = self.subs.slot_mut(slot) else { continue };
-            if sub.cold.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
+            if !sub.cold.policy.compatible_with(policy) {
                 self.terminate(id, StreamEvent::End(EndReason::Unsubscribed));
             } else if let Some((at, cut, source)) = replay {
                 sub.catch_up(at, cut, source);
@@ -1758,7 +1857,7 @@ impl<A: Authorizer> StreamHub<A> {
             }
         }
         let ns_idx = self.namespace_slot(key.namespace());
-        let state = cursor.and(compacted(policy).map(MemoryState::new));
+        let state = seeded.or_else(|| cursor.and(compacted(policy).map(MemoryState::new)));
         self.streams
             .insert(key.clone(), Stream { cursor, policy, subscribers, relay: cursor.is_none(), ns_idx, state });
         Ok(())
@@ -1775,6 +1874,45 @@ impl<A: Authorizer> StreamHub<A> {
         stream.state = compacted(stream.policy).map(MemoryState::new);
         self.terminate_key(key, StreamEvent::ResetRequired(ResetReason::GenerationChanged));
         Ok(())
+    }
+
+    /// Starts a new sequence domain on a [`Compacted`](DeliveryPolicy::Compacted) stream with
+    /// initial keyed records atomically installed before resetting subscribers.
+    pub fn restart_stream_seeded(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        generation: u64,
+        seed: &[Payload],
+    ) -> Result<(), StreamError> {
+        self.restart_stream_seeded_admitted(publisher, key, generation, seed, |_| Ok(())).map(drop)
+    }
+
+    pub(crate) fn restart_stream_seeded_admitted(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        generation: u64,
+        seed: &[Payload],
+        admit: impl FnOnce(usize) -> Result<(), StreamError>,
+    ) -> Result<usize, StreamError> {
+        self.allowed(publisher, key, Access::Publish)?;
+        let stream = self.streams.get(key).ok_or(StreamError::UnknownStream)?;
+        let Some(limits) = compacted(stream.policy) else {
+            return Err(StreamError::InvalidOptions);
+        };
+        if stream.cursor.is_some_and(|c| c.generation >= generation) {
+            return Err(RecoveryError::GenerationMismatch.into());
+        }
+        let mut state = MemoryState::new(limits);
+        let mut admit = Some(admit);
+        state.apply(seed, &mut |bytes| admit.take().expect("asked once")(bytes))?;
+        let bytes = state.bytes();
+        let stream = self.streams.get_mut(key).expect("checked above");
+        stream.cursor = Some(Cursor { generation, sequence: 0 });
+        stream.state = Some(state);
+        self.terminate_key(key, StreamEvent::ResetRequired(ResetReason::GenerationChanged));
+        Ok(bytes)
     }
 
     /// Gives a relay stream that has no position yet the one its parent reported.
@@ -1832,7 +1970,7 @@ impl<A: Authorizer> StreamHub<A> {
             if let (Phase::Snapshot(held), Some(source)) = (&mut sub.cold.phase, &source) {
                 *held = Some(source.clone());
             }
-            if sub.cold.policy == SlowConsumerPolicy::CoalesceLatest && policy != DeliveryPolicy::ReplaceableState {
+            if !sub.cold.policy.compatible_with(policy) {
                 self.terminate(id, StreamEvent::End(EndReason::Unsubscribed));
             } else if let Some((at, cut, source)) = replay {
                 if waiting {
@@ -1927,6 +2065,17 @@ impl<A: Authorizer> StreamHub<A> {
 
     pub fn has_stream(&self, key: &StreamKey) -> bool {
         self.streams.contains_key(key)
+    }
+
+    /// Current queued bytes, records, and events for subscription `id`, or `None` if unknown.
+    pub fn subscription_usage(&self, id: u64) -> Option<QueueUsage> {
+        let (hot, _) = self.subs.get(id)?;
+        Some(hot.usage)
+    }
+
+    /// Whether subscription `id` currently has an event ready to poll.
+    pub(crate) fn is_pollable(&self, id: u64) -> bool {
+        self.subs.get(id).is_some_and(|(h, c)| sub_pollable(h, c))
     }
 
     /// Assigns the next positions. Admission is neither delivery nor durability.
@@ -2141,9 +2290,7 @@ impl<A: Authorizer> StreamHub<A> {
             return Err(StreamError::InvalidOptions);
         }
         let stream = self.streams.get(key).ok_or(StreamError::UnknownStream)?;
-        if options.slow_consumer == SlowConsumerPolicy::CoalesceLatest
-            && stream.policy != DeliveryPolicy::ReplaceableState
-        {
+        if !options.slow_consumer.compatible_with(stream.policy) {
             return Err(StreamError::InvalidOptions);
         }
         if self.subs.len() >= self.limits.max_subscriptions

@@ -383,7 +383,7 @@ pub fn split_keyed(record: &Payload) -> Option<(Payload, Payload)> {
 }
 
 #[inline]
-fn keyed_key_slice(record: &[u8]) -> Option<&[u8]> {
+pub(crate) fn keyed_key_slice(record: &[u8]) -> Option<&[u8]> {
     let (&[hi, lo], rest) = record.split_first_chunk::<2>()?;
     let len = u16::from_be_bytes([hi, lo]) as usize;
     rest.get(..len)

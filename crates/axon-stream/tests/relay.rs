@@ -750,3 +750,128 @@ async fn stream_node_set_authorizer_revokes_live_downstream_immediately() {
     .expect("leaf resumes after access restored");
     assert_eq!(&resumed[..], b"blocked");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_node_seeded_open_mux_usage_and_by_key_routing() {
+    let discovery = MemoryDiscovery::new();
+    let origin_a = node("origin-a", "origin", &discovery).await;
+    let origin_b = node("origin-b", "origin", &discovery).await;
+
+    // Build a leaf with ParentRouting::ByKey for namespace "sharded" so each key dials its owner first.
+    let mut transport = axon_net::Config::new("leaf-routed", SharedSecret::new(*b"0123456789abcdef0123").unwrap());
+    transport.allow_plaintext = true;
+    let mut ccfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport, discovery.clone());
+    common::short_cluster(&mut ccfg);
+    ccfg.labels = labels(&[("role", "leaf"), ("region", "eu")]);
+    let leaf_sys = ActorSystem::builder().build().unwrap();
+    let leaf_cluster = Cluster::start(&leaf_sys, ccfg).await.unwrap();
+    let mut scfg = StreamNodeConfig::new(vec![labels(&[("role", "origin")])])
+        .parent_routing_for("sharded", ParentRouting::ByKey)
+        .branch_limits_for("sharded", BranchLimits::BRANCH);
+    common::short_stream(&mut scfg);
+    let leaf = StreamNode::start(&leaf_cluster, scfg).await.unwrap();
+
+    eventually("leaf sees both origins", || async {
+        leaf_cluster.view().members.iter().filter(|m| m.record.label("role") == Some("origin")).count() == 2
+    })
+    .await;
+
+    // Find one key routed to origin-a and one routed to origin-b by rendezvous("axon.stream", key, origins).
+    let view = leaf_cluster.view();
+    let origins: Vec<_> = view.members.iter().filter(|m| m.record.label("role") == Some("origin")).collect();
+    let mut key_a = None;
+    let mut key_b = None;
+    for i in 0..256 {
+        let candidate = StreamKey::new("sharded", format!("k{i}"));
+        let winner = axon_cluster::rendezvous("axon.stream", &candidate.to_string(), &origins).unwrap();
+        if winner.record.id == "origin-a" && key_a.is_none() {
+            key_a = Some(candidate);
+        } else if winner.record.id == "origin-b" && key_b.is_none() {
+            key_b = Some(candidate);
+        }
+        if key_a.is_some() && key_b.is_some() {
+            break;
+        }
+    }
+    let (key_a, key_b) = (key_a.expect("key for origin-a"), key_b.expect("key for origin-b"));
+
+    // Open both streams atomically with seeded Compacted state.
+    let policy = DeliveryPolicy::Compacted(CompactLimits { max_keys: 16, max_bytes: 1024 });
+    origin_a.stream.open_stream_seeded(&key_a, 1, policy, vec![keyed(b"owner", b"a")]).await.unwrap();
+    origin_b.stream.open_stream_seeded(&key_b, 1, policy, vec![keyed(b"owner", b"b")]).await.unwrap();
+
+    // Subscribe to both through a single StreamMux (one waker, fair round-robin).
+    let (handle, mut mux) = leaf.mux();
+    let id_a = handle
+        .subscribe(&key_a, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    let id_b = handle
+        .subscribe(&key_b, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    assert_eq!(handle.len(), 2);
+
+    let mut seen_snap_a = false;
+    let mut seen_snap_b = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(seen_snap_a && seen_snap_b) {
+            let (k, ev) = mux.next().await.expect("mux open");
+            if let StreamEvent::Snapshot(s) = ev {
+                if k == key_a {
+                    assert_eq!(s.records(), &[keyed(b"owner", b"a")]);
+                    seen_snap_a = true;
+                } else if k == key_b {
+                    assert_eq!(s.records(), &[keyed(b"owner", b"b")]);
+                    seen_snap_b = true;
+                }
+            }
+        }
+    })
+    .await
+    .expect("both seeded snapshots arrived through StreamMux");
+
+    // Verify ParentRouting::ByKey routed each key directly to its owner with ZERO UnknownStream refusals!
+    assert_eq!(leaf.parent_of(&key_a).as_deref(), Some("origin-a"));
+    assert_eq!(leaf.parent_of(&key_b).as_deref(), Some("origin-b"));
+    assert_eq!(leaf.stats().refusals[Status::UnknownStream as usize], 0);
+
+    // Verify Subscription::usage reflects queued records before polling and drains cleanly.
+    let mut direct_sub = origin_a.stream.subscribe(&key_a, SubscribeOptions::default()).unwrap();
+    assert!(matches!(direct_sub.next().await, Some(StreamEvent::Ready { .. })));
+    assert!(matches!(direct_sub.next().await, Some(StreamEvent::CaughtUp { .. })));
+    origin_a.stream.publish(&key_a, vec![keyed(b"k1", b"val1")]).unwrap();
+    let u = direct_sub.usage();
+    assert!(u.records >= 1 && u.bytes > 0, "expected non-zero queued usage, got {u:?}");
+    assert!(matches!(direct_sub.next().await, Some(StreamEvent::Batch(_))));
+    assert_eq!(direct_sub.usage(), QueueUsage::default());
+    drop(direct_sub);
+
+    // Test restart_stream_seeded on origin_a.
+    origin_a.stream.restart_stream_seeded(&key_a, 2, vec![keyed(b"owner", b"a-v2")]).unwrap();
+    let mut sub_v2 = origin_a
+        .stream
+        .subscribe(&key_a, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    assert_eq!(sub_v2.next().await, Some(StreamEvent::Ready { start: Some(Cursor { generation: 2, sequence: 0 }) }));
+    assert_eq!(
+        sub_v2.next().await,
+        Some(StreamEvent::Snapshot(Snapshot::new(
+            Cursor { generation: 2, sequence: 0 },
+            vec![keyed(b"owner", b"a-v2")],
+        )))
+    );
+
+    // Dynamic unsubscribe and drop cleanup.
+    assert!(handle.unsubscribe(id_a));
+    assert_eq!(handle.unsubscribe_key(&key_b), 1);
+    assert!(handle.is_empty());
+    let _ = id_b;
+    drop(mux);
+    assert_eq!(handle.subscribe(&key_a, SubscribeOptions::default()), Err(StreamError::UnknownSubscription));
+
+    drop((sub_v2, leaf, leaf_cluster));
+    leaf_sys.shutdown().await.unwrap();
+    drop((origin_a.stream, origin_a.cluster));
+    origin_a.system.shutdown().await.unwrap();
+    drop((origin_b.stream, origin_b.cluster));
+    origin_b.system.shutdown().await.unwrap();
+}

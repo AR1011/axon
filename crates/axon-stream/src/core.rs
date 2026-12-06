@@ -272,6 +272,8 @@ pub struct CoreConfig {
     pub namespaces: BTreeMap<String, NamespaceLimits>,
     /// Queue bounds of each downstream branch.
     pub branch: BranchLimits,
+    /// Per-namespace downstream branch queue bounds overriding [`branch`](Self::branch).
+    pub branch_by_namespace: BTreeMap<String, BranchLimits>,
     /// Whether this node pulls streams it does not originate from a parent. A `StreamNode` sets it from its tiers.
     pub relay: bool,
     /// The timings of every namespace without its own in `timings_by_namespace`.
@@ -329,6 +331,7 @@ impl Default for CoreConfig {
             rings: Vec::new(),
             namespaces: BTreeMap::new(),
             branch: BranchLimits::BRANCH,
+            branch_by_namespace: BTreeMap::new(),
             relay: true,
             timings: RelayTimings::default(),
             timings_by_namespace: BTreeMap::new(),
@@ -366,6 +369,15 @@ impl CoreConfig {
             return Lane::Live;
         }
         self.lanes.get(key.namespace()).copied().unwrap_or(Lane::Live)
+    }
+
+    /// The downstream branch queue limits for `key`.
+    #[inline]
+    pub fn branch_for(&self, key: &StreamKey) -> BranchLimits {
+        if self.branch_by_namespace.is_empty() {
+            return self.branch;
+        }
+        self.branch_by_namespace.get(key.namespace()).copied().unwrap_or(self.branch)
     }
 }
 
@@ -1399,6 +1411,11 @@ impl<A: Authorizer> RelayCore<A> {
             || cfg.max_push_inflight < cfg.max_push_window
             || !(1..=1 << 16).contains(&cfg.max_push_items)
             || cfg.branch.max_events < cfg.max_push_items
+            || cfg.branch_by_namespace.values().any(|b| {
+                b.max_records < h.max_batch_records
+                    || b.max_bytes < h.max_batch_bytes
+                    || b.max_events < cfg.max_push_items
+            })
             || cfg.max_keys_per_interest == 0
             || cfg.max_push_bytes.min(cfg.max_interest_bytes)
                 < wire::INTEREST_HEADER + 3 * (wire::WANT_HEADER + h.max_key_bytes)
@@ -1569,6 +1586,23 @@ impl<A: Authorizer> RelayCore<A> {
         self.open_read(key, generation, policy, None)
     }
 
+    /// Atomically opens a [`Compacted`](DeliveryPolicy::Compacted) stream with initial keyed
+    /// records already installed in its state before any subscriber or parked follower observes it.
+    /// Returns `InvalidOptions` for non-compacted streams or namespaces persisted on disk.
+    pub fn open_stream_seeded(
+        &mut self,
+        key: &StreamKey,
+        generation: u64,
+        policy: DeliveryPolicy,
+        seed: &[Payload],
+    ) -> Result<(), StreamError> {
+        let on_disk = self.disk.as_ref().is_some_and(|d| d.holds(key));
+        if on_disk || compacted(policy).is_none() {
+            return Err(StreamError::InvalidOptions);
+        }
+        self.open_seeded_inner(key, generation, policy, seed)
+    }
+
     /// Opens the key in `after.generation` from `after.sequence + 1`, with an empty ring and the namespace's
     /// [`history`](Self::set_history) behind it, which serves every position up to `after`. `InvalidOptions` without
     /// one, on a key the disk keeps (it numbers a generation from record 1), for a `Compacted` stream (the history
@@ -1656,7 +1690,7 @@ impl<A: Authorizer> RelayCore<A> {
         // The whole state goes to a child in one push item and waits in one branch. Refused before a key this node
         // pulls is let go, as the hub would refuse it after.
         if let DeliveryPolicy::Compacted(l) = policy {
-            let max = self.cfg.max_push_bytes.min(self.cfg.branch.max_bytes);
+            let max = self.cfg.max_push_bytes.min(self.cfg.branch_for(key).max_bytes);
             // Each bound alone first, so the sum cannot overflow.
             if l.max_keys == 0
                 || l.max_bytes == 0
@@ -1826,6 +1860,130 @@ impl<A: Authorizer> RelayCore<A> {
         }
         self.wake_key(key);
         Ok(())
+    }
+
+    /// Starts a new sequence domain on an originated [`Compacted`](DeliveryPolicy::Compacted)
+    /// stream with initial keyed records atomically installed before subscribers are reset.
+    /// Returns `InvalidOptions` for non-compacted streams or namespaces persisted on disk.
+    pub fn restart_stream_seeded(
+        &mut self,
+        key: &StreamKey,
+        generation: u64,
+        seed: &[Payload],
+    ) -> Result<(), StreamError> {
+        if !self.originated.contains(key) {
+            return Err(StreamError::UnknownStream);
+        }
+        if self.disk.as_ref().is_some_and(|d| d.holds(key)) {
+            return Err(StreamError::InvalidOptions);
+        }
+        let mut store = lock(&self.store);
+        let room = store.ring_room(key);
+        let mut state_bytes = 0usize;
+        let restarted = self.hub.restart_stream_seeded_admitted(&self.local, key, generation, seed, |bytes| {
+            if room.is_some_and(|r| bytes > r) {
+                return Err(StreamError::QuotaExceeded {
+                    namespace: key.namespace().into(),
+                    limit: NamespaceLimit::RingBytes,
+                    retry_after: None,
+                });
+            }
+            state_bytes = bytes;
+            Ok(())
+        });
+        if let Err(err) = restarted {
+            drop(store);
+            if matches!(err, StreamError::QuotaExceeded { .. }) {
+                let _ = self.hub.refuse(key, NamespaceLimit::RingBytes, None);
+            }
+            return Err(err);
+        }
+        store.restart(key, generation)?;
+        store.hold_state(key, state_bytes);
+        drop(store);
+        self.wake_key(key);
+        Ok(())
+    }
+
+    fn open_seeded_inner(
+        &mut self,
+        key: &StreamKey,
+        generation: u64,
+        policy: DeliveryPolicy,
+        seed: &[Payload],
+    ) -> Result<(), StreamError> {
+        self.hub.allowed(&self.local, key, Access::Publish)?;
+        let Some(limits) = compacted(policy) else {
+            return Err(StreamError::InvalidOptions);
+        };
+        let max = self.cfg.max_push_bytes.min(self.cfg.branch_for(key).max_bytes);
+        if limits.max_keys == 0
+            || limits.max_bytes == 0
+            || limits.max_keys > max
+            || limits.max_bytes > max
+            || wire::item_len(key, limits.max_bytes, limits.max_keys) + wire::PUSH_HEADER > max
+        {
+            return Err(StreamError::InvalidOptions);
+        }
+        self.may_open(key, generation)?;
+        // Validate seed records and limits before detaching any existing relay feed or mutating state.
+        let mut preview = MemoryState::new(limits);
+        preview.apply(seed, &mut |_| Ok(()))?;
+        let state_bytes = preview.bytes();
+        let latest = preview.latest();
+        let pulled = self.feeds.contains_key(key);
+        let last = self.cursor(key);
+        if pulled {
+            self.wake_key(key);
+            self.rebranch_children(key);
+            let _ = self.hub.close_stream(&self.local, key, EndReason::StreamClosed);
+            lock(&self.store).remove(key);
+            self.unfeed(key);
+        }
+        let opened = (|| {
+            let parked = self.parked.contains(key);
+            if self.hub.has_stream(key) && !parked {
+                return Err(StreamError::AlreadyExists);
+            }
+            let mut store = lock(&self.store);
+            store.remove(key);
+            store.open_origin(key, Cursor { generation, sequence: 0 })?;
+            if store.ring_room(key).is_some_and(|room| state_bytes > room) {
+                store.remove(key);
+                drop(store);
+                return Err(self.hub.refuse(key, NamespaceLimit::RingBytes, None));
+            }
+            store.hold_state(key, state_bytes);
+            drop(store);
+            let local = &self.local;
+            let res = if parked {
+                self.hub.adopt_origin(local, key, Cursor { generation, sequence: 0 }, policy, &latest, None)
+            } else {
+                self.hub.open_stream_seeded(local, key, generation, policy, &latest)
+            };
+            if let Err(error) = res {
+                lock(&self.store).remove(key);
+                return Err(error);
+            }
+            if self.parked.remove(key) {
+                self.wake_key(key);
+            }
+            self.originated.insert(key.clone());
+            Ok(())
+        })();
+        if opened.is_err() && pulled {
+            self.repull(key, last);
+        }
+        opened
+    }
+
+    /// Current queued bytes, records, and events for local subscription `id`, or `None` if unknown.
+    pub fn subscription_usage(&self, id: u64) -> Option<QueueUsage> {
+        self.hub.subscription_usage(id)
+    }
+
+    pub(crate) fn is_pollable(&self, id: u64) -> bool {
+        self.hub.is_pollable(id)
     }
 
     pub fn close_stream(&mut self, key: &StreamKey) -> Result<(), StreamError> {
@@ -2529,7 +2687,11 @@ impl<A: Authorizer> RelayCore<A> {
             (StartPosition::After(_) | StartPosition::First, None) if self.parked.contains(&want.key) => want.start,
             _ => StartPosition::Live,
         };
-        let options = SubscribeOptions { start, slow_consumer: SlowConsumerPolicy::Reset, limits: self.cfg.branch };
+        let options = SubscribeOptions {
+            start,
+            slow_consumer: SlowConsumerPolicy::Reset,
+            limits: self.cfg.branch_for(&want.key),
+        };
         let id = self.hub.subscribe(peer, &want.key, options, Some(self.history(&want.key))).map_err(|e| match e {
             // Subscribe and Snapshot passed above, and the start is `After` or `First`: only Replay was denied. A start
             // this node may not replay is one it cannot give, so the child takes the stream live, as from a parent
@@ -2610,8 +2772,8 @@ impl<A: Authorizer> RelayCore<A> {
         let Self { hub, downstream, cfg, stats, feeds, me, scratch_pass, .. } = self;
         let Downstream { branches, lanes, .. } = downstream.get_mut(node).expect("looked up above");
         let entry = lanes[lane as usize].as_mut().expect("looked up above");
-        let half = |f: QueueUsage| {
-            let b = cfg.branch;
+        let half = |key: &StreamKey, f: QueueUsage| {
+            let b = cfg.branch_for(key);
             f.bytes >= b.max_bytes / 2 || f.records >= b.max_records / 2 || f.events >= b.max_events / 2
         };
         let init_cap = (entry.ready.len() + entry.paths.len()).min(cfg.max_push_items);
@@ -2661,7 +2823,7 @@ impl<A: Authorizer> RelayCore<A> {
                 };
                 // Half its branch in flight: the rest waits in the branch, where a child that falls behind fills it. The
                 // answer that gives a charge back makes it ready again.
-                if !ended && !entry.unacked.is_empty() && half(inflight) {
+                if !ended && !entry.unacked.is_empty() && half(probe.key, inflight) {
                     entry.ready.remove(id);
                     continue;
                 }
@@ -3379,6 +3541,18 @@ impl<A: Authorizer> RelayCore<A> {
     /// only at the streams something happened to, or all of them when the parents changed.
     /// `upstream` are the reachable parents, most preferred first, never this node.
     pub fn reconcile<'a>(&mut self, upstream: impl Into<Parents<'a>>, now: Instant) -> Vec<(PeerId, Interest)> {
+        self.reconcile_with_routing(upstream, |_| None, now)
+    }
+
+    /// Like [`reconcile`](Self::reconcile), allowing per-key parent ordering overrides (for
+    /// example key-sharded consistent routing). Any peer returned by `rank_key` must also appear
+    /// in `upstream`.
+    pub fn reconcile_with_routing<'a>(
+        &mut self,
+        upstream: impl Into<Parents<'a>>,
+        rank_key: impl Fn(&StreamKey) -> Option<Vec<PeerId>>,
+        now: Instant,
+    ) -> Vec<(PeerId, Interest)> {
         self.settle_demand(now);
         let upstream = upstream.into();
         let all = upstream.all();
@@ -3401,7 +3575,9 @@ impl<A: Authorizer> RelayCore<A> {
         let mut epoch = self.next_epoch;
         for key in &keys {
             let Some(feed) = self.feeds.get_mut(key) else { continue };
-            let (candidates, timings) = (upstream.for_key(key), self.cfg.timings(key));
+            let routed = rank_key(key);
+            let candidates: &[PeerId] = routed.as_deref().unwrap_or_else(|| upstream.for_key(key));
+            let timings = self.cfg.timings(key);
             let mut again: Option<Instant> = None;
             let mut at = |when: Instant| again = Some(again.map_or(when, |a| a.min(when)));
             if self.hub.demand_count(key) == 0 {

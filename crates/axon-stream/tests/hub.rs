@@ -1498,3 +1498,138 @@ fn a_subscriber_denied_the_state_while_it_waits_for_it_ends() {
     assert!(std::iter::from_fn(|| hub.poll(live)).all(|e| !e.is_terminal()));
     assert!(hub.contains(live));
 }
+
+#[test]
+fn seeded_open_and_restart_install_compacted_state_atomically() {
+    let mut hub = StreamHub::new(AllowAll, HubLimits::default()).unwrap();
+    let alice = PeerId::new("alice", 1);
+    for s in [&me(), &alice] {
+        hub.open_session(s).unwrap();
+    }
+    let k = StreamKey::new("state", "cfg");
+    let limits = CompactLimits { max_keys: 4, max_bytes: 128 };
+    let policy = DeliveryPolicy::Compacted(limits);
+
+    // Non-compacted policy is refused.
+    assert_eq!(
+        hub.open_stream_seeded(&me(), &k, 1, DeliveryPolicy::ReplayRequired, &[keyed(b"a", b"1")]),
+        Err(StreamError::InvalidOptions)
+    );
+    // Malformed record is refused with no stream created.
+    assert_eq!(
+        hub.open_stream_seeded(&me(), &k, 1, policy, &[Bytes::from_static(b"\x00\x05ab")]),
+        Err(StreamError::Recovery(RecoveryError::InvalidBatch))
+    );
+    assert!(!hub.has_stream(&k));
+
+    // Seeded open installs initial keyed records atomically at sequence 0.
+    let seed = [keyed(b"b", b"2"), keyed(b"a", b"1")];
+    hub.open_stream_seeded(&me(), &k, 1, policy, &seed).unwrap();
+    let sub = hub
+        .subscribe(&alice, &k, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() }, None)
+        .unwrap();
+    assert_eq!(hub.poll(sub), Some(StreamEvent::Ready { start: Some(Cursor { generation: 1, sequence: 0 }) }));
+    assert_eq!(
+        hub.poll(sub),
+        Some(StreamEvent::Snapshot(Snapshot::new(
+            Cursor { generation: 1, sequence: 0 },
+            vec![keyed(b"a", b"1"), keyed(b"b", b"2")],
+        )))
+    );
+    assert_eq!(hub.poll(sub), Some(StreamEvent::CaughtUp { through: Cursor { generation: 1, sequence: 0 } }));
+
+    // Subsequent publish continues from sequence 1.
+    hub.publish(&me(), &k, vec![keyed(b"c", b"3")]).unwrap();
+    let Some(StreamEvent::Batch(batch)) = hub.poll(sub) else { panic!("expected batch") };
+    assert_eq!(batch.first(), 1);
+    assert_eq!(batch.records(), &[keyed(b"c", b"3")]);
+
+    // Seeded restart installs new state atomically and resets existing subscribers.
+    hub.restart_stream_seeded(&me(), &k, 2, &[keyed(b"x", b"9")]).unwrap();
+    assert_eq!(hub.poll(sub), Some(StreamEvent::ResetRequired(ResetReason::GenerationChanged)));
+
+    let sub2 = hub
+        .subscribe(&alice, &k, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() }, None)
+        .unwrap();
+    assert_eq!(hub.poll(sub2), Some(StreamEvent::Ready { start: Some(Cursor { generation: 2, sequence: 0 }) }));
+    assert_eq!(
+        hub.poll(sub2),
+        Some(StreamEvent::Snapshot(Snapshot::new(Cursor { generation: 2, sequence: 0 }, vec![keyed(b"x", b"9")],)))
+    );
+}
+
+#[test]
+fn coalesce_by_key_folds_compacted_batches_and_falls_back_on_too_many_keys() {
+    let mut hub = StreamHub::new(AllowAll, HubLimits::default()).unwrap();
+    let alice = PeerId::new("alice", 1);
+    for s in [&me(), &alice] {
+        hub.open_session(s).unwrap();
+    }
+    let k = StreamKey::new("state", "items");
+    let policy = DeliveryPolicy::Compacted(CompactLimits { max_keys: 16, max_bytes: 4096 });
+    hub.open_stream(&me(), &k, 1, policy).unwrap();
+
+    // Non-compacted streams reject CoalesceByKey.
+    let plain = StreamKey::new("events", "log");
+    hub.open_stream(&me(), &plain, 1, DeliveryPolicy::ReplayRequired).unwrap();
+    assert_eq!(
+        hub.subscribe(
+            &alice,
+            &plain,
+            SubscribeOptions { slow_consumer: SlowConsumerPolicy::CoalesceByKey, ..Default::default() },
+            None,
+        ),
+        Err(StreamError::InvalidOptions)
+    );
+
+    // Tight branch limits: fits 2 events or ~64 bytes so repeated updates to same keys coalesce in place.
+    let tight = BranchLimits { max_bytes: 64, max_records: 8, max_events: 2 };
+    let sub = hub
+        .subscribe(
+            &alice,
+            &k,
+            SubscribeOptions {
+                start: StartPosition::Live,
+                slow_consumer: SlowConsumerPolicy::CoalesceByKey,
+                limits: tight,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(hub.poll(sub), Some(StreamEvent::Ready { .. })));
+    assert!(matches!(hub.poll(sub), Some(StreamEvent::CaughtUp { .. })));
+
+    // Publish 5 batches updating keys "a" and "b" (including tombstone on "b") without polling.
+    // Batch 3 triggers the first coalesce into a Snapshot; batch 4 fits behind it; batch 5 triggers
+    // a second coalesce folding the prior Snapshot + Batch 4 + Batch 5 into one Snapshot.
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v1"), keyed(b"b", b"x1")]).unwrap();
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v2")]).unwrap();
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v3"), keyed(b"b", b"")]).unwrap();
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v4")]).unwrap();
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v5")]).unwrap();
+
+    assert_eq!(hub.stats().coalesced, 2);
+    assert!(hub.subscription_usage(sub).unwrap().bytes > 0);
+    // Subscriber stayed live and receives one folded Snapshot containing latest "a"="v5" and tombstone "b"="".
+    assert_eq!(
+        hub.poll(sub),
+        Some(StreamEvent::Snapshot(Snapshot::new(
+            Cursor { generation: 1, sequence: 7 },
+            vec![keyed(b"a", b"v5"), keyed(b"b", b"")],
+        )))
+    );
+    assert_eq!(hub.subscription_usage(sub), Some(QueueUsage::default()));
+
+    // Live batches continue gap-free after coalescing.
+    hub.publish(&me(), &k, vec![keyed(b"a", b"v6")]).unwrap();
+    let Some(StreamEvent::Batch(b)) = hub.poll(sub) else { panic!("expected live batch after coalesce") };
+    assert_eq!(b.first(), 8);
+    assert_eq!(b.records(), &[keyed(b"a", b"v6")]);
+
+    // Too many distinct keys exceeding BranchLimits falls back cleanly to ResetRequired(SlowConsumer).
+    for i in 0u8..12 {
+        let key_bytes = [b'k', b'0' + i];
+        hub.publish(&me(), &k, vec![keyed(&key_bytes, b"payload")]).unwrap();
+    }
+    assert_eq!(hub.poll(sub), Some(StreamEvent::ResetRequired(ResetReason::SlowConsumer)));
+}
