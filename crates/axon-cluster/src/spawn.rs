@@ -95,6 +95,28 @@ type Factory = Box<
         + Sync,
 >;
 
+/// When a hosted keyed actor migrates to a different owner.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RebalancePolicy {
+    /// Migrate whenever membership changes place the key on another node (default).
+    #[default]
+    Always,
+    /// Stay on the current host across node joins; migrate only when this node drains or shuts down.
+    OnDrainOnly,
+}
+
+/// How a hosted keyed actor is handed off to its new owner during rebalance or cooperative drain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandoffMode {
+    /// Drain and stop the local actor before asking the new owner to start it (default; required for leased kinds).
+    #[default]
+    StopBeforeStart,
+    /// Start and warm the replacement actor on the new owner before draining the local actor (make-before-break).
+    /// Permitted only for unleased kinds (or clusters without an ownership authority); `register` refuses it for
+    /// leased kinds to preserve strict single-owner lease fencing.
+    WarmBeforeCutover,
+}
+
 pub(crate) struct Kind {
     name: Arc<str>,
     protocol: u64,
@@ -105,6 +127,8 @@ pub(crate) struct Kind {
     eager: Option<(Bytes, Arc<Placement>)>,
     /// Its keys run under the ownership authority's leases: there is one, and the kind is not `unleased`.
     leased: bool,
+    rebalance: RebalancePolicy,
+    handoff: HandoffMode,
     /// Per-kind live keyed table and counters, carried to the kind registered again in its place.
     state: Arc<KindState>,
 }
@@ -175,6 +199,8 @@ pub(crate) struct Lease {
     fence_until: Instant,
     /// When the acquire answered: a renew sent before then did not cover the key.
     granted: Instant,
+    /// True for standalone leases acquired via `Cluster::leases()`, false for keyed-actor leases.
+    standalone: bool,
 }
 
 struct LeaseEntry {
@@ -246,6 +272,7 @@ impl LeaseTable {
         asked: Instant,
         lease_grace: Duration,
         clock: &axon::Clock,
+        standalone: bool,
     ) -> Result<Fence, OwnershipError> {
         // Given up here and not yet released: the authority answered from the hold that lapsed.
         if !self.lost.is_empty() && self.lost.get(lease.as_ref()) == Some(&epoch) {
@@ -259,8 +286,46 @@ impl LeaseTable {
         }
         let (until, granted) = (asked + lease_grace, Instant::now());
         let fence = Fence::new(clock, until.saturating_duration_since(granted));
-        self.insert(lease.clone(), Lease { epoch, fence: fence.clone(), until, fence_until: until, granted });
+        self.insert(
+            lease.clone(),
+            Lease { epoch, fence: fence.clone(), until, fence_until: until, granted, standalone },
+        );
         Ok(fence)
+    }
+
+    pub(crate) fn standalone_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.lease.standalone).count()
+    }
+
+    pub(crate) fn take_standalone(&mut self) -> Vec<(Arc<str>, u64)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].lease.standalone {
+                let removed = self.entries.swap_remove(i);
+                self.index.remove(&removed.name);
+                if i < self.entries.len()
+                    && let Some(slot) = self.index.get_mut(&self.entries[i].name)
+                {
+                    *slot = i;
+                }
+                removed.lease.fence.hold_for(Duration::ZERO);
+                out.push((removed.name, removed.lease.epoch));
+            } else {
+                i += 1;
+            }
+        }
+        if !out.is_empty() {
+            if self.entries.is_empty() {
+                self.bulk = None;
+                self.min_until = None;
+                self.min_fence_until = None;
+                self.max_granted = None;
+            } else {
+                self.recompute_bounds();
+            }
+        }
+        out
     }
 
     pub(crate) fn remove_if_epoch(&mut self, lease: &str, epoch: u64) {
@@ -472,7 +537,30 @@ impl LeaseShards {
         lease_grace: Duration,
         clock: &axon::Clock,
     ) -> Result<Fence, OwnershipError> {
-        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock)
+        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, false)
+    }
+
+    pub(crate) fn hold_standalone(
+        &self,
+        lease: &Arc<str>,
+        epoch: u64,
+        asked: Instant,
+        lease_grace: Duration,
+        clock: &axon::Clock,
+    ) -> Result<Fence, OwnershipError> {
+        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, true)
+    }
+
+    pub(crate) fn standalone_count(&self) -> usize {
+        self.0.iter().map(|s| s.lock().standalone_count()).sum()
+    }
+
+    pub(crate) fn take_standalone(&self) -> Vec<(Arc<str>, u64)> {
+        let mut out = Vec::new();
+        for s in &self.0 {
+            out.extend(s.lock().take_standalone());
+        }
+        out
     }
 
     pub(crate) fn remove_if_epoch(&self, lease: &str, epoch: u64) {
@@ -618,6 +706,23 @@ impl Drop for Taking<'_> {
                 taking.remove(&self.1);
             }
         }
+    }
+}
+
+/// Counts an outbound keyed handoff task while it runs and wakes drain waiters on completion.
+struct InFlightHandoff(Arc<Inner>);
+
+impl InFlightHandoff {
+    fn enter(inner: Arc<Inner>) -> Self {
+        inner.handoffs_in_flight.fetch_add(1, Relaxed);
+        Self(inner)
+    }
+}
+
+impl Drop for InFlightHandoff {
+    fn drop(&mut self) {
+        self.0.handoffs_in_flight.fetch_sub(1, Relaxed);
+        self.0.drain_progress.notify_waiters();
     }
 }
 
@@ -775,9 +880,14 @@ impl Inner {
         };
         let weak = Arc::downgrade(self);
         let load: Admit = Arc::new(move |_, _, reply| {
-            let system = weak.upgrade().and_then(|inner| inner.system.upgrade()).ok_or(Rejection::Stopped)?;
-            let actors = system.diagnostics_page(None, 1).map_or(0, |page| page.total) as u64;
-            let _ = reply.ok_or(Rejection::InvalidMessage)?.send(Bytes::copy_from_slice(&actors.to_be_bytes()));
+            let inner = weak.upgrade().ok_or(Rejection::Stopped)?;
+            let value = if let Some(reporter) = &inner.load_reporter {
+                reporter()
+            } else {
+                let system = inner.system.upgrade().ok_or(Rejection::Stopped)?;
+                system.diagnostics_page(None, 1).map_or(0, |page| page.total) as u64
+            };
+            let _ = reply.ok_or(Rejection::InvalidMessage)?.send(Bytes::copy_from_slice(&value.to_be_bytes()));
             Ok(None)
         });
         let weak = Arc::downgrade(self);
@@ -928,7 +1038,7 @@ impl Inner {
             due.until = None;
             due.seq = seq;
         }
-        let isolated = self.isolated.load(Relaxed) && self.engine.open.load(Relaxed);
+        let isolated = self.isolated.load(Relaxed) && self.accepting_work();
         if waiting.keys.is_empty() || waiting.draining || isolated {
             return;
         }
@@ -967,10 +1077,10 @@ impl Inner {
         view.owner(kind, key, placement) == Some(self.local_node())
     }
 
-    /// Which keys this node would take moved to it, as `axon.owns` answers: those of unleased kinds while it is open
-    /// and a member, and those of leased kinds while it can also take the lease.
+    /// Which keys this node would take moved to it, as `axon.owns` answers: those of unleased kinds while it is open,
+    /// not draining, and a member, and those of leased kinds while it can also take the lease.
     fn takes_keys(&self) -> u8 {
-        if !self.engine.open.load(Relaxed) || self.isolated.load(Relaxed) {
+        if !self.accepting_work() || self.isolated.load(Relaxed) {
             return 0;
         }
         TAKES_UNLEASED | if self.ownership.as_ref().is_none_or(|a| a.can_grant()) { TAKES_LEASED } else { 0 }
@@ -1069,7 +1179,7 @@ impl Inner {
         checked: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<Placed, Refused> {
         let refuse = |refusal: SpawnRefusal| (refusal, String::new());
-        if !self.engine.open.load(Relaxed) {
+        if !self.accepting_work() {
             return Err(refuse(SpawnRefusal::Leaving));
         }
         let kind = self.kinds.read().get(&request.kind).cloned().ok_or(refuse(SpawnRefusal::UnknownKind))?;
@@ -1188,7 +1298,7 @@ impl Inner {
                                 }
                                 // Left meanwhile: its hand-off missed this start, and a grant now would outlive
                                 // its session with the authority.
-                                if !self.engine.open.load(Relaxed) {
+                                if !self.accepting_work() {
                                     return Err(Err(refuse(SpawnRefusal::Leaving)));
                                 }
                             }
@@ -1218,7 +1328,7 @@ impl Inner {
                 Err((refusal, detail)) => {
                     self.release(lease.as_deref(), epoch).await;
                     // Refused because this node is leaving: the key's next owner starts it.
-                    let refusal = if self.engine.open.load(Relaxed) { refusal } else { SpawnRefusal::Leaving };
+                    let refusal = if self.accepting_work() { refusal } else { SpawnRefusal::Leaving };
                     Err(Err((refusal, detail)))
                 }
             }
@@ -1246,7 +1356,7 @@ impl Inner {
             let swept = lapsed
                 || self.sweeps_of(kind.leased) != sweeps
                 || self.isolated.load(Relaxed)
-                || !self.engine.open.load(Relaxed);
+                || !self.accepting_work();
             if !swept {
                 // Started past the owner, or the view moved the key on while the lease was waited for and the pass
                 // that would have moved it found nothing: callers would ask an owner this node's renewals keep out.
@@ -1317,6 +1427,7 @@ impl Inner {
             Some(_) => {
                 if unique.remove(key).is_some() {
                     state.keys.fetch_sub(1, Relaxed);
+                    self.drain_progress.notify_waiters();
                 }
                 self.wake(kind, key);
                 true
@@ -1411,6 +1522,7 @@ impl Inner {
                     Some(_) => {
                         if unique.remove(key.as_ref()).is_some() {
                             job.state.keys.fetch_sub(1, Relaxed);
+                            self.drain_progress.notify_waiters();
                         }
                         self.wake(kind, key);
                         (false, true)
@@ -1594,7 +1706,7 @@ impl Inner {
         self.counters.spawn_requests.fetch_add(1, Relaxed);
         // Fast path: an already-live local keyed actor needs no gate, no clone, and no detached task.
         if let Some(key) = &request.key {
-            if !self.engine.open.load(Relaxed) || self.system.upgrade().is_none() {
+            if !self.accepting_work() || self.system.upgrade().is_none() {
                 return Err(self.refused(SpawnRefusal::Leaving, String::new()));
             }
             let Some((protocol, state)) = self.kinds.read().get(&request.kind).map(|k| (k.protocol, k.state.clone()))
@@ -1658,6 +1770,17 @@ impl Inner {
         if nodes.is_empty() {
             return Err(ClusterError::NoCandidate);
         }
+        if let Strategy::Nearest { slack } = placement.strategy {
+            let measured: Vec<(Duration, &Arc<str>)> =
+                nodes.iter().filter_map(|n| self.engine.round_trip(n).map(|rtt| (rtt, n))).collect();
+            if let Some(&(min_rtt, _)) = measured.iter().min_by_key(|(rtt, _)| *rtt) {
+                let cutoff = min_rtt.saturating_add(slack);
+                let near: Vec<&Arc<str>> =
+                    measured.into_iter().filter(|(rtt, _)| *rtt <= cutoff).map(|(_, n)| n).collect();
+                let pick = random_u64() as usize % near.len();
+                return Ok(near[pick].clone());
+            }
+        }
         let pick = match placement.strategy {
             Strategy::Spread => self.spread.fetch_add(1, Relaxed),
             _ => random_u64() as usize,
@@ -1691,7 +1814,7 @@ impl Inner {
                 SpawnRequest::new(&slot.0, Some(slot.1.to_string()), entry.placement.clone(), entry.args.clone());
             let taken = if *owner != *self.local_node() {
                 self.call_spawn(owner.clone(), HANDOFF, &request).await.map(drop)
-            } else if self.engine.open.load(Relaxed) {
+            } else if self.accepting_work() {
                 // Back here: started from this node's own hold, and the slot's new actor keeps the lease.
                 self.request_spawn(owner.clone(), &request).await.map(drop)
             } else {
@@ -1724,6 +1847,82 @@ impl Inner {
         }
     }
 
+    /// Make-before-break migration for unleased kinds configured with [`HandoffMode::WarmBeforeCutover`].
+    /// Starts and warms the replacement actor on the new owner via `SPAWN` BEFORE draining the local actor.
+    /// If warming fails during a live rebalance (`on_drain == false`), restores `entry.handing = false` so the
+    /// local actor stays live; during a drain (`on_drain == true`), falls back to draining and vacating locally.
+    async fn hand_off_warm(
+        self: &Arc<Self>,
+        slot: (Arc<str>, Arc<str>),
+        entry: Unique,
+        on_drain: bool,
+        timeout_budget: Duration,
+    ) -> bool {
+        let (mut until, mut asked) = (None, None);
+        loop {
+            let turn = self.respawns.acquire().await.expect("never closed");
+            let Some(owner) = self.owner(&slot.0, &slot.1, &entry.placement) else { break };
+            if *owner == *self.local_node() {
+                if self.accepting_work() {
+                    // Ownership returned here while waiting: keep running locally.
+                    if let Some(state) = self.kind_state(&slot.0)
+                        && let Some(held) = state.unique.lock().get_mut(slot.1.as_ref())
+                        && held.endpoint() == entry.endpoint()
+                    {
+                        held.handing = false;
+                    }
+                    return true;
+                }
+                let deadline = *until.get_or_insert_with(|| Instant::now() + timeout_budget);
+                if Instant::now() + HELD_RETRY >= deadline {
+                    break;
+                }
+                drop(turn);
+                sleep(HELD_RETRY).await;
+                continue;
+            }
+            let deadline = *until.get_or_insert_with(|| Instant::now() + timeout_budget);
+            let request =
+                SpawnRequest::new(&slot.0, Some(slot.1.to_string()), entry.placement.clone(), entry.args.clone());
+            // Use SPAWN (not early-reply HANDOFF) so the replacement actor is fully started and ready before cutover.
+            let warmed = self.call_spawn(owner.clone(), SPAWN, &request).await.map(drop);
+            let again = warmed.as_ref().is_err_and(|e| matches!(e.retry(), Retry::Later | Retry::Resolve));
+            if !again || Instant::now() + HELD_RETRY >= deadline {
+                asked = Some((owner, warmed.is_ok()));
+                break;
+            }
+            drop(turn);
+            sleep(HELD_RETRY).await;
+        }
+        let subject = lease_of(&slot.0, &slot.1);
+        let moved = asked.as_ref().is_some_and(|(_, ok)| *ok);
+        if let Some((owner, _)) = &asked {
+            let (counter, kind) = if moved {
+                (&self.counters.handoffs, "handed_off")
+            } else {
+                (&self.counters.handoffs_failed, "handoff_failed")
+            };
+            self.events.record(kind, subject.as_str(), format!("warm to {owner}"));
+            counter.fetch_add(1, Relaxed);
+        }
+        if !moved && !on_drain {
+            if let Some(state) = self.kind_state(&slot.0)
+                && let Some(held) = state.unique.lock().get_mut(slot.1.as_ref())
+                && held.endpoint() == entry.endpoint()
+            {
+                held.handing = false;
+            }
+            return false;
+        }
+        entry.lifecycle.drain(None);
+        if timeout(timeout_budget, entry.lifecycle.join()).await.is_err() {
+            entry.lifecycle.stop();
+            entry.lifecycle.join().await;
+        }
+        self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
+        moved
+    }
+
     /// A leave hands each key on as soon as its actor has ended, side by side, as a rebalance does: its lease is held
     /// until then, so waiting for the slowest drain would keep the others' keys down. The eager keys still to start
     /// again here go to their owners too.
@@ -1734,9 +1933,14 @@ impl Inner {
             for kind in &kinds {
                 let mut unique = kind.state.unique.lock();
                 for (key, entry) in unique.iter_mut() {
+                    if entry.handing {
+                        continue;
+                    }
                     entry.handing = true;
                     let (inner, slot, entry) = (self.clone(), (kind.name.clone(), key.clone()), entry.clone());
+                    let guard = InFlightHandoff::enter(inner.clone());
                     handing.spawn(async move {
+                        let _guard = guard;
                         entry.lifecycle.join().await;
                         inner.respawn(slot, entry).await;
                     });
@@ -1744,6 +1948,73 @@ impl Inner {
             }
         }
         self.restart_eager([]);
+    }
+
+    /// Cooperatively drains and hands off every locally hosted keyed actor not already handing off.
+    /// Honors [`HandoffMode::WarmBeforeCutover`] (warms the replacement before draining the local actor)
+    /// and [`HandoffMode::StopBeforeStart`] (drains local actor first, then hands off and vacates).
+    pub(crate) fn hand_off_draining(self: &Arc<Self>, handoff_timeout: Duration) {
+        let kinds: Vec<Arc<Kind>> = self.kinds.read().values().cloned().collect();
+        {
+            let mut handing = self.handoff.lock();
+            while handing.try_join_next().is_some() {}
+            for kind in &kinds {
+                let mode = kind.handoff;
+                let mut unique = kind.state.unique.lock();
+                for (key, entry) in unique.iter_mut() {
+                    if entry.handing {
+                        continue;
+                    }
+                    entry.handing = true;
+                    let (inner, slot, entry) = (self.clone(), (kind.name.clone(), key.clone()), entry.clone());
+                    let guard = InFlightHandoff::enter(inner.clone());
+                    handing.spawn(async move {
+                        let _guard = guard;
+                        match mode {
+                            HandoffMode::WarmBeforeCutover => {
+                                inner.hand_off_warm(slot, entry, true, handoff_timeout).await;
+                            }
+                            HandoffMode::StopBeforeStart => {
+                                entry.lifecycle.drain(None);
+                                if timeout(handoff_timeout, entry.lifecycle.join()).await.is_err() {
+                                    entry.lifecycle.stop();
+                                    entry.lifecycle.join().await;
+                                }
+                                if !inner.engine.is_closed() {
+                                    inner.respawn(slot, entry).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        self.restart_eager([]);
+    }
+
+    /// Closes fences and releases every standalone lease acquired via `Cluster::leases()`.
+    pub(crate) async fn release_standalone_leases(self: &Arc<Self>) {
+        let held = self.leases.take_standalone();
+        if held.is_empty() {
+            return;
+        }
+        let Some(authority) = self.ownership.clone() else { return };
+        let patience = self.operation_timeout;
+        let mut releases = JoinSet::new();
+        for (name, epoch) in held {
+            let (authority, releasing) = (authority.clone(), self.releasing.clone());
+            releases.spawn(async move {
+                let _under_way = releasing.read_owned().await;
+                let _ = timeout(patience, authority.release(&name, epoch)).await;
+            });
+        }
+        releases.join_all().await;
+        self.drain_progress.notify_waiters();
+    }
+
+    /// Number of keyed actors currently hosted on this node across all registered kinds.
+    pub(crate) fn hosted_key_count(&self) -> usize {
+        self.kinds.read().values().map(|k| k.state.keys.load(Relaxed)).sum()
     }
 
     /// Releases every lease still held: those of hand-offs a leave cut short, with their fences shut. Returns once the
@@ -1784,7 +2055,7 @@ impl Inner {
             let round: Vec<_> = {
                 let mut waiting = self.eager.lock();
                 waiting.keys.retain(|_, due| due.until.is_none_or(|until| now < until));
-                let isolated = self.isolated.load(Relaxed) && self.engine.open.load(Relaxed);
+                let isolated = self.isolated.load(Relaxed) && self.accepting_work();
                 if waiting.keys.is_empty() || isolated || self.engine.is_closed() {
                     waiting.draining = false;
                     out.1 = false;
@@ -1839,7 +2110,7 @@ impl Inner {
         }
         let _turn = self.respawns.acquire().await.expect("never closed");
         let later = |e: &ClusterError| matches!(e.retry(), Retry::Later | Retry::Resolve);
-        let leaving = !self.engine.open.load(Relaxed);
+        let leaving = !self.accepting_work();
         let owner = leaving.then(|| self.owner(kind, key, &placement)).flatten();
         let request = SpawnRequest::new(kind, Some(key.to_owned()), placement, args);
         // Leaving: the owner takes the key on and keeps at its start, which may outlast the leave.
@@ -1908,7 +2179,7 @@ impl Inner {
         let (mut asks, mut under_way) = (JoinSet::new(), Vec::<(tokio::task::Id, Option<String>)>::new());
         loop {
             // Leaving: nothing more is asked.
-            let sweeping = under_way.iter().any(|(_, q)| q.is_none()) || !self.engine.open.load(Relaxed);
+            let sweeping = under_way.iter().any(|(_, q)| q.is_none()) || !self.accepting_work();
             let wake = sweep.filter(|_| !sweeping).map(|(next, ..)| next);
             let woken = async {
                 match wake {
@@ -1925,7 +2196,7 @@ impl Inner {
                         Err(e) => (e.id(), None),
                     };
                     let Some(at) = under_way.iter().position(|(task, _)| *task == id) else { continue };
-                    let open = self.engine.open.load(Relaxed);
+                    let open = self.accepting_work();
                     match (under_way.swap_remove(at).1, held) {
                         // Unanswered past its deadline: dropped below, which arms the sweep.
                         (Some(_), None) => {}
@@ -1977,7 +2248,7 @@ impl Inner {
                 }
                 posted.nodes.iter().filter(|(node, _)| !asking(node)).map(|(n, d)| (n.clone(), *d)).collect()
             };
-            if !self.engine.open.load(Relaxed) {
+            if !self.accepting_work() {
                 continue;
             }
             for (node, deadline) in ask {
@@ -2037,7 +2308,7 @@ impl Inner {
                 return;
             }
             // A kept key stays due across a pass skipped here.
-            if !self.engine.open.load(Relaxed) || view.stale.is_some() {
+            if !self.accepting_work() || view.stale.is_some() {
                 continue;
             }
             kept = false;
@@ -2061,7 +2332,14 @@ impl Inner {
             let mut hosted = Vec::new();
             let kinds: Vec<Arc<Kind>> = self.kinds.read().values().cloned().collect();
             for kind in &kinds {
+                // Sticky kinds (`OnDrainOnly`) stay put across node joins and migrate only on drain/shutdown.
+                if kind.rebalance == RebalancePolicy::OnDrainOnly {
+                    continue;
+                }
                 for (key, entry) in kind.state.unique.lock().iter() {
+                    if entry.handing {
+                        continue;
+                    }
                     let same = |k: &(Arc<str>, Arc<Placement>, Vec<_>)| {
                         k.0 == kind.name && (Arc::ptr_eq(&k.1, &entry.placement) || k.1 == entry.placement)
                     };
@@ -2084,9 +2362,9 @@ impl Inner {
                 }
             }
             // One question to each owner, side by side, and its keys move once it answers yes. The new owner starts a
-            // key only once it has ended here: a drain that overruns is cut short, and a handler still running is
-            // waited for, or the key would be alive twice. Side by side, so one slow actor or owner holds back only
-            // itself.
+            // key only once it has ended here (unless the kind uses WarmBeforeCutover for unleased make-before-break):
+            // a drain that overruns is cut short, and a handler still running is waited for, or a leased key would be
+            // alive twice. Side by side, so one slow actor or owner holds back only itself.
             let mut asks = JoinSet::new();
             for (owner, slots) in elsewhere {
                 let (this, owner, view) = (self.clone(), Arc::<str>::from(owner), view.clone());
@@ -2101,33 +2379,49 @@ impl Inner {
                     let takes =
                         |kind: &str| answer & if view.leases(&owner, kind) { TAKES_LEASED } else { TAKES_UNLEASED };
                     let (slots, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(|(kind, _)| takes(kind) != 0);
-                    let taken = kept.is_empty();
+                    let mut taken = kept.is_empty();
                     let moved: Vec<_> = {
                         let kinds = this.kinds.read();
                         let hand = |slot: SlotKey| {
-                            let state = &kinds.get(slot.0.as_ref())?.state;
-                            let mut unique = state.unique.lock();
+                            let kind = kinds.get(slot.0.as_ref())?;
+                            let mut unique = kind.state.unique.lock();
                             let entry = unique.get_mut(slot.1.as_ref())?;
+                            if entry.handing {
+                                return None;
+                            }
                             entry.handing = true;
-                            Some((slot, entry.clone()))
+                            Some((slot, entry.clone(), kind.handoff))
                         };
                         slots.into_iter().filter_map(hand).collect()
                     };
                     let mut moves = JoinSet::new();
-                    for (slot, entry) in moved {
+                    for (slot, entry, mode) in moved {
                         let this = this.clone();
                         moves.spawn(async move {
-                            entry.lifecycle.drain(None);
-                            if timeout(this.operation_timeout, entry.lifecycle.join()).await.is_err() {
-                                entry.lifecycle.stop();
-                                entry.lifecycle.join().await;
-                            }
-                            if !this.engine.is_closed() {
-                                this.respawn(slot, entry).await;
+                            let _guard = InFlightHandoff::enter(this.clone());
+                            match mode {
+                                HandoffMode::WarmBeforeCutover => {
+                                    this.hand_off_warm(slot, entry, false, this.operation_timeout).await
+                                }
+                                HandoffMode::StopBeforeStart => {
+                                    entry.lifecycle.drain(None);
+                                    if timeout(this.operation_timeout, entry.lifecycle.join()).await.is_err() {
+                                        entry.lifecycle.stop();
+                                        entry.lifecycle.join().await;
+                                    }
+                                    if !this.engine.is_closed() {
+                                        this.respawn(slot, entry).await;
+                                    }
+                                    true
+                                }
                             }
                         });
                     }
-                    while moves.join_next().await.is_some() {}
+                    while let Some(res) = moves.join_next().await {
+                        if !res.unwrap_or(false) {
+                            taken = false;
+                        }
+                    }
                     taken
                 });
             }
@@ -2143,14 +2437,32 @@ impl Inner {
     /// dropped it, and those of unleased kinds also when nobody answered; each leased one then stops by its fence.
     pub(crate) async fn check_isolation(self: &Arc<Self>, limit: Duration) {
         let view = self.engine.membership.view();
-        let peers: Vec<Arc<str>> = (view.members.iter())
-            .filter(|m| m.reachable && m.record.id != self.local_node())
-            .map(|m| m.record.id.as_str().into())
-            .collect();
-        let asked = peers.iter().cycle().skip(random_u64() as usize % peers.len().max(1)).take(peers.len().min(8));
+        let (mut near_peers, mut other_peers): (Vec<Arc<str>>, Vec<Arc<str>>) = (Vec::new(), Vec::new());
+        for m in view.members.iter().filter(|m| m.reachable && m.record.id != self.local_node()) {
+            let id: Arc<str> = m.record.id.as_str().into();
+            if self.engine.is_near(&m.record) {
+                near_peers.push(id);
+            } else {
+                other_peers.push(id);
+            }
+        }
+        // Prefer reachable near peers when `ClusterConfig::near` is configured, avoiding false
+        // isolation sweeps caused by lagging far-region peers during cross-WAN heals.
+        let mut asked: Vec<Arc<str>> = Vec::with_capacity(8);
+        let sample = |pool: &[Arc<str>], need: usize, out: &mut Vec<Arc<str>>| {
+            if pool.is_empty() || need == 0 {
+                return;
+            }
+            let start = random_u64() as usize % pool.len();
+            out.extend(pool.iter().cycle().skip(start).take(pool.len().min(need)).cloned());
+        };
+        sample(&near_peers, 8, &mut asked);
+        if asked.len() < 8 {
+            sample(&other_peers, 8 - asked.len(), &mut asked);
+        }
         let mut answers = JoinSet::new();
         for peer in asked {
-            let (engine, peer) = (self.engine.clone(), peer.clone());
+            let (engine, peer) = (self.engine.clone(), peer);
             answers.spawn(timeout(limit, async move {
                 let answer = engine.ask(peer, LISTED, Bytes::new()).await.ok()?.1?;
                 answer.first().map(|listed| *listed == 1)
@@ -2355,6 +2667,8 @@ pub struct KindBuilder<'c, P: ActorProtocol> {
     policy: Option<RestartPolicy>,
     eager: Option<(Bytes, Placement)>,
     leased: bool,
+    rebalance: RebalancePolicy,
+    handoff: HandoffMode,
     also: Vec<Schema<P::Mailbox>>,
 }
 
@@ -2414,6 +2728,27 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
         self
     }
 
+    /// Keeps hosted keys running on this node across node joins, migrating them only when this
+    /// node drains or shuts down (`RebalancePolicy::OnDrainOnly`).
+    pub fn sticky(mut self) -> Self {
+        self.rebalance = RebalancePolicy::OnDrainOnly;
+        self
+    }
+
+    /// Sets when hosted keyed actors of this kind migrate on membership changes.
+    pub fn rebalance(mut self, policy: RebalancePolicy) -> Self {
+        self.rebalance = policy;
+        self
+    }
+
+    /// Sets how hosted keyed actors of this kind are handed off during rebalance or drain.
+    /// [`HandoffMode::WarmBeforeCutover`] is permitted only for unleased kinds (or clusters
+    /// without an ownership authority); `register` refuses it for leased kinds.
+    pub fn handoff(mut self, mode: HandoffMode) -> Self {
+        self.handoff = mode;
+        self
+    }
+
     /// Lets this node host the kind and advertises it, making the node a placement candidate. `build` turns the
     /// caller's encoded arguments into the actor. Without a policy, an actor that fails stops and is counted in
     /// `keyed_failed`; the next `get_or_spawn` builds it again. Registering a kind again replaces its factory for the
@@ -2423,7 +2758,19 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
         A: Actor<Message = P::Mailbox> + Send,
         F: Fn(&SpawnContext, Bytes) -> Result<A, String> + Send + Sync + 'static,
     {
-        let Self { cluster, kind, execution, mailbox, idle, policy, eager, leased: wants_lease, also } = self;
+        let Self {
+            cluster,
+            kind,
+            execution,
+            mailbox,
+            idle,
+            policy,
+            eager,
+            leased: wants_lease,
+            rebalance,
+            handoff,
+            also,
+        } = self;
         let idle = idle.or(mailbox.as_ref().and_then(|m| m.idle));
         let kind = kind.as_str();
         // Commas separate kinds in the record; a slash would let two kinds' keys share a lease named `kind/key`.
@@ -2463,6 +2810,11 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
             ));
         }
         let leased = wants_lease && inner.ownership.is_some();
+        if handoff == HandoffMode::WarmBeforeCutover && leased {
+            return Err(ClusterError::Config(
+                "HandoffMode::WarmBeforeCutover requires an unleased kind to preserve single-owner lease fencing",
+            ));
+        }
         let kind_name: Arc<str> = Arc::from(kind);
         let eager = eager.map(|(args, placement)| (args, inner.intern_placement(&placement)));
         let build = Arc::new(build);
@@ -2543,7 +2895,17 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
             }
             inner.record.lock().metadata.insert(KINDS.into(), advertised_all);
             let state = kinds.get(kind).map_or_else(Default::default, |k| k.state.clone());
-            let entry = Kind { name: kind_name, protocol: P::ID, schemas: advertised, factory, eager, leased, state };
+            let entry = Kind {
+                name: kind_name,
+                protocol: P::ID,
+                schemas: advertised,
+                factory,
+                eager,
+                leased,
+                rebalance,
+                handoff,
+                state,
+            };
             kinds.insert(kind.to_owned(), Arc::new(entry));
         }
         if eager_kind {
@@ -2613,6 +2975,8 @@ impl Cluster {
             policy: None,
             eager: None,
             leased: true,
+            rebalance: RebalancePolicy::Always,
+            handoff: HandoffMode::StopBeforeStart,
             also: Vec::new(),
         }
     }
@@ -3039,6 +3403,7 @@ mod tests {
                     until,
                     fence_until: until,
                     granted: until,
+                    standalone: false,
                 };
                 inner.leases.insert(name.clone(), lease);
                 go.store(round, SeqCst);

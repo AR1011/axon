@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axon::trace::mix;
 use parking_lot::RwLock;
@@ -13,10 +14,13 @@ pub enum Strategy {
     /// Any eligible node, chosen at random.
     #[default]
     Any,
-    /// Probes two random eligible nodes and takes the one running fewer actors.
+    /// Probes two random eligible nodes and takes the one running fewer actors (or reporting lower custom load).
     LeastLoaded,
     /// Round-robin over eligible nodes, per calling node.
     Spread,
+    /// Picks among eligible nodes whose measured round-trip time is within `slack` of the lowest measured RTT,
+    /// falling back to any eligible node when no RTT sample is available yet.
+    Nearest { slack: Duration },
 }
 
 /// Which nodes may host an actor. Labels are matched against node metadata; principal patterns are
@@ -440,7 +444,12 @@ pub(crate) fn order<'a>(key: &str, nodes: impl Iterator<Item = &'a str>) -> Vec<
 
 /// Ranks a cached slice of `Arc<str>` node ids for `key`, cloning existing `Arc<str>`s without new string allocations.
 pub(crate) fn order_arcs(key: &str, nodes: &[Arc<str>]) -> Vec<Arc<str>> {
-    let prefix = prefix("", key);
+    order_arcs_with("", key, nodes)
+}
+
+/// Ranks a cached slice of `Arc<str>` node ids for `(scope, key)`, highest rendezvous rank first.
+pub(crate) fn order_arcs_with(scope: &str, key: &str, nodes: &[Arc<str>]) -> Vec<Arc<str>> {
+    let prefix = prefix(scope, key);
     let mut ranked: Vec<(u64, &Arc<str>)> = nodes.iter().map(|n| (score(prefix, n), n)).collect();
     ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
     ranked.into_iter().map(|(_, n)| n.clone()).collect()

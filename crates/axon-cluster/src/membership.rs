@@ -88,6 +88,15 @@ pub enum NodeChange {
     Left(Arc<str>),
 }
 
+/// Lifecycle transition of a node matching a [`Nodes`] placement, distinguishing cooperative drain
+/// from departure or unreachability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeLifecycle {
+    Joined(Arc<str>),
+    Draining(Arc<str>),
+    Left(Arc<str>),
+}
+
 impl Nodes {
     pub(crate) fn new(cluster: WeakCluster, placement: &Placement) -> Self {
         Self { cluster, placement: placement.clone() }
@@ -100,6 +109,16 @@ impl Nodes {
     /// The members, in id order.
     pub fn ids(&self) -> Vec<Arc<str>> {
         self.view().map(|view| view.admitted_cached(&self.placement).to_vec()).unwrap_or_default()
+    }
+
+    /// Reachable members matching this placement whose lifecycle is currently draining, in id order.
+    pub fn draining_ids(&self) -> Vec<Arc<str>> {
+        let Some(view) = self.view() else { return Vec::new() };
+        view.members
+            .iter()
+            .filter(|m| m.reachable && m.record.draining() && self.placement.admits_in(&view, &m.record))
+            .map(|m| Arc::<str>::from(m.record.id.as_str()))
+            .collect()
     }
 
     /// The members ranked for `key` by rendezvous hashing, first choice first: the same on every node with the same
@@ -119,6 +138,93 @@ impl Nodes {
             placement: self.placement.clone(),
             reported: Vec::new(),
             pending: VecDeque::new(),
+        }
+    }
+
+    /// Lifecycle stream distinguishing [`NodeLifecycle::Draining`] from [`NodeLifecycle::Left`].
+    /// Yields `Joined` for each active member now and `Draining` for each draining reachable member now,
+    /// then transitions as the view changes. `None` once the cluster shuts down.
+    pub fn lifecycle_changes(&self) -> NodeLifecycleChanges {
+        NodeLifecycleChanges {
+            events: self.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
+            placement: self.placement.clone(),
+            reported: BTreeMap::new(),
+            pending: VecDeque::new(),
+        }
+    }
+}
+
+/// The lifecycle changes of a [`Nodes`] set, an `axon::Stream` for `cx.attach`. Holds the membership, never the cluster.
+pub struct NodeLifecycleChanges {
+    events: Option<MembershipSubscription>,
+    placement: Placement,
+    /// Reachable matching members reported so far: `true` = draining, `false` = active.
+    reported: BTreeMap<Arc<str>, bool>,
+    pending: VecDeque<NodeLifecycle>,
+}
+
+impl NodeLifecycleChanges {
+    pub async fn next(&mut self) -> Option<NodeLifecycle> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
+    fn diff(&mut self, view: &View) {
+        let mut now: BTreeMap<Arc<str>, bool> = BTreeMap::new();
+        for m in &view.members {
+            if m.reachable && self.placement.admits_in(view, &m.record) {
+                now.insert(Arc::<str>::from(m.record.id.as_str()), m.record.draining());
+            }
+        }
+        let mut draining = Vec::new();
+        let mut joined = Vec::new();
+        for id in self.reported.keys() {
+            if !now.contains_key(id) {
+                self.pending.push_back(NodeLifecycle::Left(id.clone()));
+            }
+        }
+        for (id, &is_draining) in &now {
+            match self.reported.get(id) {
+                None => {
+                    if is_draining {
+                        draining.push(id.clone());
+                    } else {
+                        joined.push(id.clone());
+                    }
+                }
+                Some(&was_draining) if was_draining != is_draining => {
+                    if is_draining {
+                        draining.push(id.clone());
+                    } else {
+                        joined.push(id.clone());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        self.pending.extend(draining.into_iter().map(NodeLifecycle::Draining));
+        self.pending.extend(joined.into_iter().map(NodeLifecycle::Joined));
+        self.reported = now;
+    }
+}
+
+impl Stream for NodeLifecycleChanges {
+    type Item = NodeLifecycle;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<NodeLifecycle>> {
+        loop {
+            if let Some(change) = self.pending.pop_front() {
+                return Poll::Ready(Some(change));
+            }
+            let Some(events) = &mut self.events else { return Poll::Ready(None) };
+            match std::task::ready!(Pin::new(events).poll_next(cx)) {
+                Some(
+                    MembershipEvent::Snapshot(view)
+                    | MembershipEvent::Changes { view, .. }
+                    | MembershipEvent::Resync(view),
+                ) => self.diff(&view),
+                Some(MembershipEvent::Unavailable(_)) => {}
+                None => self.events = None,
+            }
         }
     }
 }

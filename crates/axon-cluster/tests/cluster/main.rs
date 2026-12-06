@@ -16,6 +16,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 #[path = "../common/mod.rs"]
 mod common;
 mod discovery;
+mod drain;
 mod keyed;
 mod kinds;
 mod lanes;

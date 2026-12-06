@@ -449,3 +449,34 @@ async fn a_restarted_node_serves_its_probes_and_console_on_the_same_ports() {
         assert_eq!(system.shutdown().await.unwrap().failures, Vec::<String>::new(), "boot {boot}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readiness_flips_to_503_immediately_on_begin_drain_while_liveness_stays_200() {
+    let (system, cluster) = node("a", MemoryDiscovery::new(), |_| {}).await;
+    let health = Health::start(&system, &cluster, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let base = format!("http://{}", health.address());
+
+    assert_eq!(probe(&base, "readyz").await.unwrap(), green());
+    assert_eq!(probe(&base, "healthz").await.unwrap(), ready(json!({ "system": "ok" })));
+    assert!(axon_obs::HealthSnapshot::check(&system, Some(&cluster)).ok);
+
+    cluster.begin_drain("rolling upgrade").await.unwrap();
+
+    let expected_draining = unready(json!({
+        "system": "ok",
+        "cluster": "draining",
+        "ownership": "ok",
+        "quotas": "ok"
+    }));
+    assert_eq!(probe(&base, "readyz").await.unwrap(), expected_draining);
+    assert_eq!(probe(&base, "healthz").await.unwrap(), ready(json!({ "system": "ok" })));
+
+    let snap = axon_obs::HealthSnapshot::check(&system, Some(&cluster));
+    assert!(!snap.ok);
+    assert_eq!(snap.checks.cluster, "draining");
+
+    let text = axon_obs::scrape_prometheus(&system, Some(&cluster), None, &axon_obs::ScrapeConfig::default());
+    assert!(text.contains("axon_cluster_draining 1"), "expected axon_cluster_draining 1 in:\n{text}");
+
+    system.shutdown().await.unwrap();
+}

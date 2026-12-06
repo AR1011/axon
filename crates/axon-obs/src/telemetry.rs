@@ -991,6 +991,7 @@ impl Out {
         self.gauge("cluster.unreachable", "nodes", &[], c.unreachable as f64);
         self.gauge("cluster.view_stale", "bool", &[], stale as u8 as f64);
         self.gauge("cluster.isolated", "bool", &[], c.isolated as u8 as f64);
+        self.gauge("cluster.draining", "bool", &[], c.draining as u8 as f64);
         let sessions = e.peers.iter().filter(|p| p.down_ms.is_none()).count();
         self.gauge("cluster.connections", "connections", &[], sessions as f64);
         self.gauge("cluster.pending_requests", "requests", &[], e.pending as f64);

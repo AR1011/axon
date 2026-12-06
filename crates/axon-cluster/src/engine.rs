@@ -2831,8 +2831,13 @@ impl Engine {
     }
 
     /// Whether `record` has this node's value of `ClusterConfig::near`'s label.
-    fn is_near(&self, record: &NodeRecord) -> bool {
+    pub(crate) fn is_near(&self, record: &NodeRecord) -> bool {
         self.cfg.near.as_ref().is_some_and(|(near, value)| record.label(&near.label) == Some(value.as_str()))
+    }
+
+    /// Number of inbound remote replies currently in flight on this node.
+    pub(crate) fn inbound_replies_in_flight(&self) -> usize {
+        self.replies.in_use()
     }
 
     /// What a dial runs with: the transport, on the near timings for a near peer.

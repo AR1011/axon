@@ -981,6 +981,7 @@ fn collect_samples(
             out.gauge("cluster.unreachable", "nodes", &[], c.unreachable as f64);
             out.gauge("cluster.view_stale", "bool", &[], view.stale.is_some() as u8 as f64);
             out.gauge("cluster.isolated", "bool", &[], c.isolated as u8 as f64);
+            out.gauge("cluster.draining", "bool", &[], c.draining as u8 as f64);
             let sessions = e.peers.iter().filter(|p| p.down_ms.is_none()).count();
             out.gauge("cluster.connections", "connections", &[], sessions as f64);
             out.gauge("cluster.pending_requests", "requests", &[], e.pending as f64);

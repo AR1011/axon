@@ -13,7 +13,7 @@ use axon::{
 use axon_net::{AcceptLimits, Backoff, Identity, Lane, LinkTimings, Peer, PeerPrincipal};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::discovery::{
@@ -28,7 +28,7 @@ use crate::spawn::{ExitJob, Kind, LeaseShards, SlotKey};
 pub(crate) type TakingMap = HashMap<SlotKey, usize>;
 pub(crate) type WatchMap = BTreeMap<Arc<str>, BTreeMap<Arc<str>, Arc<Notify>>>;
 use crate::wire::*;
-use crate::{ClusterError, DiscoveryError, NamedRef, Nodes, Placement, Rejection, RemoteRef};
+use crate::{ClusterError, DiscoveryError, NamedRef, Nodes, Placement, Rejection, RemoteRef, ServiceRef};
 
 const MAX_CONTROL_REQUEST: usize = 64 << 10;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -96,6 +96,9 @@ pub struct ClusterConfig {
     pub max_control_response: usize,
     /// Compress control requests and replies even when the transport codec is none.
     pub compress_control: bool,
+    /// Optional custom load metric reported by `axon.load` for [`Strategy::LeastLoaded`](crate::Strategy::LeastLoaded)
+    /// placement. Lower values indicate less load. When `None`, reports the local actor count.
+    pub load_reporter: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     pub lookup_parallelism: usize,
     pub event_capacity: usize,
 }
@@ -156,9 +159,68 @@ impl ClusterConfig {
             control_queue_wait: Duration::from_secs(1),
             max_control_response: 16 << 20,
             compress_control: true,
+            load_reporter: None,
             lookup_parallelism: 8,
             event_capacity: 256,
         }
+    }
+}
+
+/// Options controlling cooperative node drain via [`Cluster::begin_drain_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrainOptions {
+    /// Cooperatively drain and hand off locally hosted keyed actors to their new owners. Default: `true`.
+    pub handoff_keyed: bool,
+    /// Automatically close fences and release standalone leases acquired via [`Cluster::leases`]. Default: `true`.
+    pub release_leases: bool,
+    /// Maximum time each keyed actor is given to drain before stopping during handoff.
+    /// Defaults to [`ClusterConfig::operation_timeout`].
+    pub handoff_timeout: Option<Duration>,
+}
+
+impl Default for DrainOptions {
+    fn default() -> Self {
+        Self { handoff_keyed: true, release_leases: true, handoff_timeout: None }
+    }
+}
+
+impl DrainOptions {
+    pub fn handoff_keyed(mut self, enabled: bool) -> Self {
+        self.handoff_keyed = enabled;
+        self
+    }
+
+    pub fn release_leases(mut self, enabled: bool) -> Self {
+        self.release_leases = enabled;
+        self
+    }
+
+    pub fn handoff_timeout(mut self, timeout: Duration) -> Self {
+        self.handoff_timeout = Some(timeout);
+        self
+    }
+}
+
+/// Point-in-time progress of a cooperative node drain, from [`Cluster::drain_status`] and [`Cluster::wait_drained`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct DrainStatus {
+    pub draining: bool,
+    pub hosted_keys: usize,
+    pub handoffs_in_flight: usize,
+    pub standalone_leases: usize,
+    pub inbound_replies_in_flight: usize,
+}
+
+impl DrainStatus {
+    /// True once the node is draining and no hosted keys, handoffs, standalone leases, or
+    /// in-flight inbound remote replies remain.
+    pub fn is_drained(&self) -> bool {
+        self.draining
+            && self.hosted_keys == 0
+            && self.handoffs_in_flight == 0
+            && self.standalone_leases == 0
+            && self.inbound_replies_in_flight == 0
     }
 }
 
@@ -371,6 +433,8 @@ pub struct ClusterStats {
     /// Times this node stopped its keyed actors because no peer could confirm its membership.
     pub isolations: u64,
     pub isolated: bool,
+    /// [`Cluster::is_draining`].
+    pub draining: bool,
     /// [`Cluster::warming`].
     pub warming: bool,
     /// [`Cluster::quotas_starting`].
@@ -446,6 +510,13 @@ pub(crate) struct Inner {
     control_queue_wait: Duration,
     max_control_response: usize,
     compress_control: bool,
+    pub load_reporter: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    /// Set once `begin_drain` or `begin_leaving` has been called; refuses new spawns/handoffs and flips readiness.
+    pub draining: AtomicBool,
+    pub drain_reason: Mutex<Option<String>>,
+    pub drain_state: watch::Sender<bool>,
+    pub drain_progress: Notify,
+    pub handoffs_in_flight: AtomicUsize,
     heartbeat_error: Mutex<Option<String>>,
     pub heartbeat_grace: Duration,
     /// Discovery drops this node before `heartbeat_interval + 3/2 heartbeat_grace`, by which an isolated node stops
@@ -643,6 +714,12 @@ impl Cluster {
             control_queue_wait: cfg.control_queue_wait,
             max_control_response: cfg.max_control_response.max(1024),
             compress_control: cfg.compress_control,
+            load_reporter: cfg.load_reporter,
+            draining: AtomicBool::new(false),
+            drain_reason: Mutex::default(),
+            drain_state: watch::channel(false).0,
+            drain_progress: Notify::new(),
+            handoffs_in_flight: AtomicUsize::new(0),
             heartbeat_error: Mutex::default(),
             heartbeat_grace: cfg.heartbeat_grace,
             isolates_late,
@@ -895,6 +972,12 @@ impl Cluster {
         NamedRef::new(self.downgrade(), name, &Placement::default())
     }
 
+    /// A multi-replica ranked failover client for endpoints published under `name` on healthy,
+    /// non-draining nodes matching `placement`. No I/O here.
+    pub fn service<P: WireProtocol>(&self, name: &str, placement: &Placement) -> ServiceRef<P> {
+        ServiceRef::new(self.downgrade(), name, placement)
+    }
+
     /// Serves a bounded request/response endpoint for node-to-node management traffic.
     pub fn serve_control<F, Fut>(&self, service: &str, policy: AccessPolicy, handler: F) -> Result<(), ClusterError>
     where
@@ -1066,6 +1149,98 @@ impl Cluster {
         self.0.isolated.load(Relaxed)
     }
 
+    /// Begins a cooperative node drain before [`ActorSystem::shutdown`]: announces `axon.lifecycle = draining`,
+    /// flips readiness checks to not-ready, refuses new remote spawns and handoffs, keeps existing published
+    /// endpoints live for in-flight traffic, releases standalone leases, and cooperatively hands off hosted
+    /// keyed actors to their new owners. Idempotent.
+    pub async fn begin_drain(&self, reason: impl Into<String>) -> Result<(), ClusterError> {
+        self.begin_drain_with(reason, DrainOptions::default()).await
+    }
+
+    /// Like [`begin_drain`](Self::begin_drain) with explicit [`DrainOptions`].
+    pub async fn begin_drain_with(&self, reason: impl Into<String>, options: DrainOptions) -> Result<(), ClusterError> {
+        let mut reason = reason.into();
+        reason.truncate(reason.floor_char_boundary(crate::discovery::MAX_VALUE));
+        let first = !self.0.draining.swap(true, Relaxed);
+        if first {
+            *self.0.drain_reason.lock() = Some(reason.clone());
+            self.0.drain_state.send_replace(true);
+            self.0.events.record("draining", "", &reason);
+            {
+                let mut record = self.0.record.lock();
+                record.metadata.insert(LIFECYCLE.into(), DRAINING.into());
+                record.metadata.insert(LEAVE_REASON.into(), reason);
+            }
+            *self.0.withdraw_after.lock() = Instant::now() + self.0.engine.cfg.poll_interval;
+            self.0.announce().await?;
+            self.0.refresh().await;
+        }
+        if options.release_leases {
+            self.0.release_standalone_leases().await;
+        }
+        if options.handoff_keyed {
+            let handoff_timeout = options.handoff_timeout.unwrap_or(self.0.operation_timeout);
+            self.0.hand_off_draining(handoff_timeout);
+        }
+        self.0.drain_progress.notify_waiters();
+        Ok(())
+    }
+
+    /// Whether this node has entered cooperative drain or shutdown.
+    pub fn is_draining(&self) -> bool {
+        self.0.draining.load(Relaxed) || !self.0.engine.open.load(Relaxed)
+    }
+
+    /// The reason recorded when [`begin_drain`](Self::begin_drain) or shutdown began, if draining.
+    pub fn drain_reason(&self) -> Option<String> {
+        self.0.drain_reason.lock().clone()
+    }
+
+    /// Resolves once this node enters drain or closes (immediately if already draining or closed).
+    pub async fn wait_draining(&self) {
+        if self.is_draining() || self.0.engine.is_closed() {
+            return;
+        }
+        let mut rx = self.0.drain_state.subscribe();
+        while !*rx.borrow_and_update() && !self.0.engine.is_closed() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Point-in-time counts of remaining work on this draining node.
+    pub fn drain_status(&self) -> DrainStatus {
+        DrainStatus {
+            draining: self.is_draining(),
+            hosted_keys: self.0.hosted_key_count(),
+            handoffs_in_flight: self.0.handoffs_in_flight.load(Relaxed),
+            standalone_leases: self.0.leases.standalone_count(),
+            inbound_replies_in_flight: self.0.engine.inbound_replies_in_flight(),
+        }
+    }
+
+    /// Waits until [`DrainStatus::is_drained`] becomes true or `budget` elapses, returning the latest status.
+    pub async fn wait_drained(&self, budget: Duration) -> DrainStatus {
+        let deadline = Instant::now() + budget;
+        loop {
+            let notified = self.0.drain_progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let status = self.drain_status();
+            if status.is_drained() || self.0.engine.is_closed() {
+                return status;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return status;
+            }
+            // Inbound replies do not notify `drain_progress`, so bound each wait to 25 ms when replies remain.
+            let step = (now + Duration::from_millis(25)).min(deadline);
+            let _ = timeout_at(step, notified).await;
+        }
+    }
+
     /// Whether the ownership authority still refuses grants after its start ([`OwnershipAuthority::warming`]).
     pub fn warming(&self) -> bool {
         self.0.ownership.as_ref().is_some_and(|o| o.warming())
@@ -1110,6 +1285,7 @@ impl Cluster {
             leases_lost: c.leases_lost.load(Relaxed),
             isolations: c.isolations.load(Relaxed),
             isolated: inner.isolated.load(Relaxed),
+            draining: self.is_draining(),
             warming: self.warming(),
             quotas_starting: self.quotas_starting(),
             eager_waiting: inner.eager.lock().keys.len(),
@@ -1146,11 +1322,14 @@ impl LeaseClient {
     /// Acquires `key` and registers it with the cluster's single renewal loop. Dropping the
     /// returned [`LeaseGuard`] releases the lease cleanly.
     pub async fn acquire(&self, key: &str) -> Result<LeaseGuard, crate::OwnershipError> {
+        if !self.cluster.0.accepting_work() {
+            return Err(crate::OwnershipError::Unavailable("node is draining".into()));
+        }
         let authority = self.authority()?.clone();
         let asked = Instant::now();
         let epoch = authority.acquire(key).await?;
         let key_arc: Arc<str> = Arc::from(key);
-        let fence = match self.cluster.0.leases.hold(
+        let fence = match self.cluster.0.leases.hold_standalone(
             &key_arc,
             epoch,
             asked,
@@ -1163,6 +1342,12 @@ impl LeaseClient {
                 return Err(err);
             }
         };
+        if !self.cluster.0.accepting_work() {
+            fence.hold_for(Duration::ZERO);
+            self.cluster.0.leases.remove_if_epoch(&key_arc, epoch);
+            let _ = authority.release(key, epoch).await;
+            return Err(crate::OwnershipError::Unavailable("node is draining".into()));
+        }
         Ok(LeaseGuard { cluster: self.cluster.clone(), key: key_arc, epoch, fence, released: AtomicBool::new(false) })
     }
 
@@ -1256,6 +1441,7 @@ impl LeaseGuard {
         }
         self.fence.hold_for(Duration::ZERO);
         self.cluster.0.leases.remove_if_epoch(&self.key, self.epoch);
+        self.cluster.0.drain_progress.notify_waiters();
         if let Some(authority) = &self.cluster.0.ownership {
             authority.release(&self.key, self.epoch).await?;
         }
@@ -1270,6 +1456,7 @@ impl Drop for LeaseGuard {
         }
         self.fence.hold_for(Duration::ZERO);
         self.cluster.0.leases.remove_if_epoch(&self.key, self.epoch);
+        self.cluster.0.drain_progress.notify_waiters();
         if let Some(authority) = self.cluster.0.ownership.clone() {
             let (key, epoch) = (self.key.clone(), self.epoch);
             self.cluster.0.engine.tokio.spawn(async move {
@@ -1302,6 +1489,11 @@ pub(crate) fn decode_result(mut body: Bytes) -> Result<Bytes, (u8, String)> {
 impl Inner {
     pub fn local_node(&self) -> &str {
         &self.engine.local.identity.node_id
+    }
+
+    /// True while this node is open and has not begun cooperative drain.
+    pub(crate) fn accepting_work(&self) -> bool {
+        self.engine.open.load(Relaxed) && !self.draining.load(Relaxed)
     }
 
     /// Ensures label-matching candidates have completed a TLS handshake before principal-bound placement runs.
@@ -1564,17 +1756,32 @@ impl Inner {
         if changes.is_empty() {
             return false;
         }
+        let mut invalidate_peers: Vec<&str> = Vec::new();
         for change in &*changes {
             match change {
-                MemberChange::Left(node) => self.engine.reset_peer(&node.id),
-                MemberChange::Replaced { previous, .. } => self.engine.reset_peer(&previous.id),
+                MemberChange::Left(node) => {
+                    self.engine.reset_peer(&node.id);
+                    invalidate_peers.push(node.id.as_str());
+                }
+                MemberChange::Replaced { previous, .. } => {
+                    self.engine.reset_peer(&previous.id);
+                    invalidate_peers.push(previous.id.as_str());
+                }
                 MemberChange::Updated { previous, current } if previous.address != current.address => {
-                    self.engine.reset_peer(&previous.id)
+                    self.engine.reset_peer(&previous.id);
+                    invalidate_peers.push(previous.id.as_str());
+                }
+                MemberChange::Updated { previous, current } if !previous.draining() && current.draining() => {
+                    invalidate_peers.push(current.id.as_str());
                 }
                 _ => {}
             }
         }
-        self.routes.lock().entries.clear();
+        if !invalidate_peers.is_empty() {
+            let mut routes = self.routes.lock();
+            #[expect(clippy::disallowed_methods, reason = "pure predicate; order cannot affect which routes remain")]
+            routes.entries.retain(|(node, _), _| !invalidate_peers.contains(&node.as_ref()));
+        }
         self.rebalance.notify_one();
         true
     }
@@ -1691,17 +1898,25 @@ impl Inner {
 
     async fn begin_leaving(self: &Arc<Self>, mut reason: String) -> Result<(), String> {
         self.engine.open.store(false, Relaxed);
-        {
-            let mut record = self.record.lock();
-            record.metadata.insert(LIFECYCLE.into(), DRAINING.into());
-            reason.truncate(reason.floor_char_boundary(crate::discovery::MAX_VALUE));
-            record.metadata.insert(LEAVE_REASON.into(), reason);
+        let first = !self.draining.swap(true, Relaxed);
+        self.drain_state.send_replace(true);
+        reason.truncate(reason.floor_char_boundary(crate::discovery::MAX_VALUE));
+        if first {
+            *self.drain_reason.lock() = Some(reason.clone());
+            {
+                let mut record = self.record.lock();
+                record.metadata.insert(LIFECYCLE.into(), DRAINING.into());
+                record.metadata.insert(LEAVE_REASON.into(), reason);
+            }
+            self.hand_off();
+            // Before the register, which the leaving phase may cut off once it landed.
+            *self.withdraw_after.lock() = Instant::now() + self.engine.cfg.poll_interval;
+            self.announce().await.map_err(|e| e.to_string())?;
+            self.refresh().await;
+        } else {
+            // Already announced draining via `begin_drain`: only hand off any remaining non-handing keys.
+            self.hand_off();
         }
-        self.hand_off();
-        // Before the register, which the leaving phase may cut off once it landed.
-        *self.withdraw_after.lock() = Instant::now() + self.engine.cfg.poll_interval;
-        self.announce().await.map_err(|e| e.to_string())?;
-        self.refresh().await;
         Ok(())
     }
 
@@ -1746,6 +1961,8 @@ impl Inner {
 
     fn close(&self) {
         self.engine.close();
+        self.drain_state.send_replace(true);
+        self.drain_progress.notify_waiters();
         self.stop_tasks();
         self.exits.lock().clear();
     }

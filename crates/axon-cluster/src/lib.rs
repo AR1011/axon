@@ -27,8 +27,8 @@ mod view_file;
 mod wire;
 
 pub use cluster::{
-    AccessPolicy, Cluster, ClusterConfig, ClusterStats, ControlRequest, EndpointBuilder, LeaseClient, LeaseGuard, Near,
-    PendingReply, WeakCluster,
+    AccessPolicy, Cluster, ClusterConfig, ClusterStats, ControlRequest, DrainOptions, DrainStatus, EndpointBuilder,
+    LeaseClient, LeaseGuard, Near, PendingReply, WeakCluster,
 };
 #[cfg(feature = "consul")]
 pub use consul::{ConsulConfig, ConsulDiscovery, ConsulLeases};
@@ -39,7 +39,8 @@ pub use discovery::{
 pub use engine::{Action, Authorizer, EngineStats, LinkMeter, Parts, PeerStats, REJECTION_NAMES, Reply, Tls, Upload};
 pub use error::{CallError, ClusterError, DiscoveryError, OwnershipError, Rejection, Retry, SpawnRefusal};
 pub use membership::{
-    Member, MemberChange, MembershipEvent, MembershipSubscription, NodeChange, NodeChanges, Nodes, View,
+    Member, MemberChange, MembershipEvent, MembershipSubscription, NodeChange, NodeChanges, NodeLifecycle,
+    NodeLifecycleChanges, Nodes, View,
 };
 pub use ownership::{
     Holder, LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, MemoryAuthority, MemoryLeases, OwnershipAuthority,
@@ -47,13 +48,14 @@ pub use ownership::{
 pub use paxos::{PaxosConfig, PaxosLeases};
 pub use placement::{Placement, Strategy, rendezvous};
 pub use quota::{Denied, Permit, Permits, QuotaConfig, QuotaStats, Quotas, Rate};
-pub use remote::{KeyedRef, KeyedRefs, NamedRef, RemoteRef};
+pub use remote::{KeyedRef, KeyedRefs, NamedRef, RemoteRef, ServiceRef};
 pub use rules::{Allow, Grants, Rules, principal};
 pub use seed::{
     SeedConfig, SeedDiscovery, SeedLinkStats, SeedServer, SeedServerConfig, SeedServerStats, SeedStats, SeedTimings,
 };
 pub use spawn::{
-    HELD_RETRY, Hosted, HostedKey, HostedKind, KEYED_ENDS, KEYED_STARTS, KeyWatch, KindBuilder, Owner, SpawnContext,
+    HELD_RETRY, HandoffMode, Hosted, HostedKey, HostedKind, KEYED_ENDS, KEYED_STARTS, KeyWatch, KindBuilder, Owner,
+    RebalancePolicy, SpawnContext,
 };
 pub use wire::{ActorProtocol, Unaddressed, WireProtocol, protocol_label};
 #[cfg(feature = "serde")]

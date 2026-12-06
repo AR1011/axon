@@ -28,7 +28,13 @@ impl HealthSnapshot {
         let (cluster_status, ownership_status, quotas_status) = match cluster {
             None => ("ok", "ok", "ok"),
             Some(c) => (
-                if c.isolated() { "isolated" } else { "ok" },
+                if c.is_draining() && system_status == "ok" {
+                    "draining"
+                } else if c.isolated() {
+                    "isolated"
+                } else {
+                    "ok"
+                },
                 if c.warming() { "warming" } else { "ok" },
                 if c.quotas_starting() { "starting" } else { "ok" },
             ),
@@ -55,7 +61,13 @@ impl HealthSnapshot {
             Some(weak) => match weak.upgrade() {
                 None => ("stopped", "stopped", "stopped"),
                 Some(c) => (
-                    if c.isolated() { "isolated" } else { "ok" },
+                    if c.is_draining() && system_status == "ok" {
+                        "draining"
+                    } else if c.isolated() {
+                        "isolated"
+                    } else {
+                        "ok"
+                    },
                     if c.warming() { "warming" } else { "ok" },
                     // A replica that has not pulled the others' rows yet: a rolling restart waits for it.
                     if c.quotas_starting() { "starting" } else { "ok" },

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use axon::EventLog;
 use axon::trace::unix_micros;
+use axon::{ActorSystem, EventLog, ExtensionFuture, SystemError, SystemExtension};
 use axon_net::rustls::ClientConfig;
 use axon_net::rustls::pki_types::ServerName;
 use axon_net::{
@@ -156,8 +156,7 @@ impl SeedServerConfig {
     }
 }
 
-/// The seed role: one more port on an ordinary node. Dropping it closes the listener and its sessions.
-pub struct SeedServer {
+struct SeedServerInner {
     local: SocketAddr,
     core: Arc<Mutex<Server>>,
     listener: ListenerStatsReader,
@@ -165,8 +164,55 @@ pub struct SeedServer {
     started: Instant,
     /// `stats` may be called from a thread outside the runtime, and reads its clock.
     runtime: tokio::runtime::Handle,
-    task: JoinHandle<()>,
+    stop: watch::Sender<bool>,
+    stopped: watch::Sender<bool>,
+    attached: AtomicBool,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
+
+impl SeedServerInner {
+    fn close(&self) {
+        self.stop.send_replace(true);
+    }
+
+    async fn shutdown(&self) {
+        self.close();
+        let task = self.task.lock().take();
+        if let Some(task) = task {
+            let _ = task.await;
+        }
+        self.stopped.send_replace(true);
+    }
+}
+
+struct SeedServerExtension(Arc<SeedServerInner>);
+
+impl SystemExtension for SeedServerExtension {
+    fn name(&self) -> &str {
+        "seed-server"
+    }
+
+    fn shutdown(&self, budget: Duration) -> ExtensionFuture {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            if timeout(budget, inner.shutdown()).await.is_err() {
+                if let Some(task) = inner.task.lock().take() {
+                    task.abort();
+                }
+                inner.stopped.send_replace(true);
+            }
+            Ok(())
+        })
+    }
+
+    fn close(&self) {
+        self.0.close();
+    }
+}
+
+/// The seed role: one more port on an ordinary node. Dropping it closes the listener and its sessions
+/// unless [`attach`](Self::attach) transferred its lifecycle to an [`ActorSystem`].
+pub struct SeedServer(Arc<SeedServerInner>);
 
 impl SeedServer {
     pub async fn bind(cfg: SeedServerConfig) -> Result<Self, Error> {
@@ -178,51 +224,114 @@ impl SeedServer {
             Listener::bind(addr, tls.map(|t| t.server), transport(&base, timings.idle, true), accept).await?;
         let started = Instant::now();
         let core = Arc::new(Mutex::new(Server::new(Duration::ZERO, timings)));
-        Ok(Self {
-            local: listener.local_addr(),
-            listener: listener.stats_reader(),
-            tls: listener.tls(),
-            task: tokio::spawn(serve(listener, core.clone(), started)),
+        let (stop, stop_rx) = watch::channel(false);
+        let (stopped, _) = watch::channel(false);
+        let local = listener.local_addr();
+        let stats_reader = listener.stats_reader();
+        let tls_handle = listener.tls();
+        let stopped_task = stopped.clone();
+        let task = tokio::spawn(serve(listener, core.clone(), started, stop_rx, stopped_task));
+        Ok(Self(Arc::new(SeedServerInner {
+            local,
+            listener: stats_reader,
+            tls: tls_handle,
             core,
             started,
             runtime: tokio::runtime::Handle::current(),
-        })
+            stop,
+            stopped,
+            attached: AtomicBool::new(false),
+            task: Mutex::new(Some(task)),
+        })))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
-        self.local
+        self.0.local
+    }
+
+    /// True while this seed is still in its startup warm-up window withholding `SYNCED`.
+    pub fn warming(&self) -> bool {
+        !self.stats().warm_up_left.is_zero()
+    }
+
+    /// Initiates graceful shutdown of the seed listener and all active seed sessions.
+    pub fn close(&self) {
+        self.0.close();
+    }
+
+    /// Resolves once the seed listener and its serving task have exited and released the bound port.
+    pub async fn closed(&self) {
+        let mut rx = self.0.stopped.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Attaches this seed server to `system` as a [`SystemExtension`] so `system.shutdown()`
+    /// closes the listener cleanly and waits until its port is free. Once attached, dropping this
+    /// handle no longer aborts the seed server early.
+    pub fn attach(&self, system: &ActorSystem) -> Result<(), SystemError> {
+        if self.0.attached.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(err) = system.attach_extension(Arc::new(SeedServerExtension(self.0.clone()))) {
+            self.0.attached.store(false, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Swaps the certificate this seed serves. New sessions use it; sessions already up keep theirs until they end.
     pub fn set_tls(&self, tls: Tls) -> Result<(), Error> {
-        let server = self.tls.as_ref().ok_or(Error::Config("this seed started without TLS"))?;
+        let server = self.0.tls.as_ref().ok_or(Error::Config("this seed started without TLS"))?;
         server.set(tls.server);
         Ok(())
     }
 
     pub fn stats(&self) -> SeedServerStats {
-        let _clock = self.runtime.enter();
-        let core = self.core.lock();
+        let _clock = self.0.runtime.enter();
+        let core = self.0.core.lock();
         SeedServerStats {
             sessions: core.sessions(),
             registered: core.members(),
             observers: core.observers(),
-            warm_up_left: core.warm_up_left(self.started.elapsed()),
+            warm_up_left: core.warm_up_left(self.0.started.elapsed()),
             refusals: core.refusals,
             list_bytes: core.list_bytes(),
-            listener: self.listener.get(),
+            listener: self.0.listener.get(),
         }
     }
 }
 
 impl Drop for SeedServer {
     fn drop(&mut self) {
-        self.task.abort();
+        if !self.0.attached.load(Ordering::Acquire) {
+            self.0.close();
+            if let Some(task) = self.0.task.lock().take() {
+                task.abort();
+            }
+            self.0.stopped.send_replace(true);
+        }
     }
 }
 
 /// Owns every session: dropping this future closes them all.
-async fn serve(mut listener: Listener, core: Arc<Mutex<Server>>, started: Instant) {
+async fn serve(
+    mut listener: Listener,
+    core: Arc<Mutex<Server>>,
+    started: Instant,
+    mut stop: watch::Receiver<bool>,
+    stopped: watch::Sender<bool>,
+) {
+    struct NotifyStopped(watch::Sender<bool>);
+    impl Drop for NotifyStopped {
+        fn drop(&mut self) {
+            self.0.send_replace(true);
+        }
+    }
+    let _done = NotifyStopped(stopped);
     let mut senders: BTreeMap<SessionId, Sender> = BTreeMap::new();
     let mut readers = JoinSet::new();
     let mut reading = HashMap::new();
@@ -233,9 +342,17 @@ async fn serve(mut listener: Listener, core: Arc<Mutex<Server>>, started: Instan
     let mut out = Vec::new();
     let mut flush_at: Option<Instant> = None;
     loop {
+        if *stop.borrow() {
+            return;
+        }
         tokio::select! {
             // In this order a session's last frames, a LEAVE above all, are handled before its close.
             biased;
+            _ = stop.changed() => {
+                if *stop.borrow() {
+                    return;
+                }
+            }
             _ = tick.tick() => {
                 let mut c = core.lock();
                 c.tick(started.elapsed(), &mut out);
