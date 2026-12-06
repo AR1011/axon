@@ -253,16 +253,23 @@ async fn spiffe_mtls_stream_upstream_principal_and_cert_expiry_metrics() {
         let mut roots = RootCertStore::empty();
         roots.add(ca_cert.der().clone()).unwrap();
         let roots = Arc::new(roots);
+        let provider = Arc::new(axon_net::default_crypto_provider());
         let verifier = WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
         Tls {
             server: Arc::new(
-                ServerConfig::builder()
-                    .with_client_cert_verifier(WebPkiClientVerifier::builder(roots).build().unwrap())
+                ServerConfig::builder_with_provider(provider.clone())
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_client_cert_verifier(
+                        WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build().unwrap(),
+                    )
                     .with_single_cert(vec![cert.clone()], key.clone_key().into())
                     .unwrap(),
             ),
             client: Arc::new(
-                ClientConfig::builder()
+                ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .dangerous()
                     .with_custom_certificate_verifier(verifier)
                     .with_client_auth_cert(vec![cert], key.into())

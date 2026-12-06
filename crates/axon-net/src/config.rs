@@ -4,7 +4,7 @@ use std::ops::{Deref, RangeInclusive};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use crate::tls::crypto::rand::{SecureRandom, SystemRandom};
 use tokio::sync::Semaphore;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 

@@ -14,16 +14,20 @@ categories = ["network-programming", "asynchronous"]
 all-features = true
 
 [features]
+default = ["ring"]
+ring = ["dep:ring", "tokio-rustls/ring"]
+aws-lc-rs = ["dep:aws-lc-rs", "tokio-rustls/aws-lc-rs"]
 serde = ["dep:serde", "axon/serde"]
 
 [dependencies]
+aws-lc-rs = { version = "1", optional = true }
 axon = { workspace = true }
 bytes = "1"
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
-ring = "0.17"
+ring = { version = "0.17", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt", "macros"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

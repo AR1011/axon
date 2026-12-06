@@ -780,6 +780,7 @@ fn history_is_served_by_the_collector_that_collected_last_whatever_their_walls_s
     ahead_runtime.block_on(ahead.system.shutdown()).unwrap();
 }
 
+#[cfg(feature = "clickhouse")]
 fn http(status: &str, body: &[u8]) -> Bytes {
     let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     [head.as_bytes(), body].concat().into()

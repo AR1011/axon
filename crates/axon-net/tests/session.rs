@@ -665,14 +665,21 @@ async fn a_redial_reaches_the_process_that_replaced_a_gone_one_as_a_newer_incarn
 /// node-a serves and node-b dials, each trusting only the other's certificate.
 fn mtls() -> (Arc<ServerConfig>, ClientTls) {
     let (server, client) = (identity("node-a"), identity("node-b"));
-    let server_tls = ServerConfig::builder()
-        .with_client_cert_verifier(WebPkiClientVerifier::builder(trust(&client.cert)).build().unwrap())
+    let provider = Arc::new(axon_net::default_crypto_provider());
+    let server_tls = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(trust(&client.cert), provider.clone()).build().unwrap(),
+        )
         .with_single_cert(vec![server.cert.clone()], server.key.clone_key().into())
         .unwrap();
     let client_tls = ClientTls {
         name: ServerName::try_from("node-a").unwrap(),
         config: Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(trust(&server.cert))
                 .with_client_auth_cert(vec![client.cert.clone()], client.key.clone_key().into())
                 .unwrap(),
@@ -1137,9 +1144,14 @@ async fn spiffe_workload_cert_extracts_verified_principal_and_rejects_wrong_trus
     roots.add(ca_cert.der().clone()).unwrap();
     let roots = Arc::new(roots);
 
+    let provider = Arc::new(axon_net::default_crypto_provider());
     let server_tls = Arc::new(
-        ServerConfig::builder()
-            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build().unwrap())
+        ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build().unwrap(),
+            )
             .with_single_cert(vec![srv_cert], srv_key.into())
             .unwrap(),
     );
@@ -1147,7 +1159,9 @@ async fn spiffe_workload_cert_extracts_verified_principal_and_rejects_wrong_trus
     let make_client_tls = |cert, key: axon_net::rustls::pki_types::PrivatePkcs8KeyDer<'static>| ClientTls {
         name: ServerName::try_from("backend.local").unwrap(),
         config: Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier.clone())
                 .with_client_auth_cert(vec![cert], key.into())
@@ -1237,9 +1251,14 @@ async fn expired_peer_certificate_closes_live_session_and_warning_flag_fires_bef
     roots.add(ca_cert.der().clone()).unwrap();
     let roots = Arc::new(roots);
 
+    let provider = Arc::new(axon_net::default_crypto_provider());
     let server_tls = Arc::new(
-        ServerConfig::builder()
-            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build().unwrap())
+        ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build().unwrap(),
+            )
             .with_single_cert(vec![srv_cert], srv_key.into())
             .unwrap(),
     );
@@ -1247,7 +1266,9 @@ async fn expired_peer_certificate_closes_live_session_and_warning_flag_fires_bef
     let client_tls = ClientTls {
         name: ServerName::try_from("backend.local").unwrap(),
         config: Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_client_auth_cert(vec![cli_cert], cli_key.into())

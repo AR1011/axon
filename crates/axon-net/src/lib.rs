@@ -13,6 +13,7 @@ mod net;
 mod queued;
 mod session;
 mod tcp;
+mod tls;
 mod x509;
 
 /// [`Redial`]'s and the cluster's dial backoff, the same as a supervisor's restart backoff.
@@ -36,4 +37,5 @@ pub use net::{
 pub use net::{IpSlot, PerIp};
 pub use session::{Peer, Received, Receiver, SUBMIT_REASONS, Sender, Session, SessionStats, SessionTimings, establish};
 pub use tcp::{HostTcp, TcpHealth, host_tcp};
+pub use tls::{Tls, TlsFiles, default_crypto_provider};
 pub use x509::{CertInfo, WorkloadServerVerifier, parse_cert_info};

@@ -29,9 +29,16 @@ pub fn trust(cert: &CertificateDer<'static>) -> Arc<RootCertStore> {
 
 /// `name` serves `id` and a dialler trusts it, presenting no certificate of its own.
 pub fn one_way(id: &Identity, name: &'static str) -> (Arc<ServerConfig>, ClientTls) {
-    let server = ServerConfig::builder()
+    let provider = Arc::new(axon_net::default_crypto_provider());
+    let server = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![id.cert.clone()], id.key.clone_key().into());
-    let client = ClientConfig::builder().with_root_certificates(trust(&id.cert)).with_no_client_auth();
+    let client = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(trust(&id.cert))
+        .with_no_client_auth();
     (Arc::new(server.unwrap()), ClientTls { name: ServerName::try_from(name).unwrap(), config: Arc::new(client) })
 }

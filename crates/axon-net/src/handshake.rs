@@ -10,8 +10,8 @@
 use std::ops::RangeInclusive;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use crate::tls::crypto::hmac;
 use bytes::{Buf, BufMut};
-use ring::hmac;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::random;

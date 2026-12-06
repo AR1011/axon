@@ -332,9 +332,9 @@ impl fmt::Debug for WorkloadServerVerifier {
 }
 
 impl WorkloadServerVerifier {
-    /// Builds a verifier trusting certificates signed by `roots` using the ring crypto provider.
+    /// Builds a verifier trusting certificates signed by `roots` using the crate's default crypto provider.
     pub fn new(roots: Arc<RootCertStore>) -> Result<Arc<Self>, crate::Error> {
-        Self::with_provider(roots, Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()), None)
+        Self::with_provider(roots, Arc::new(crate::default_crypto_provider()), None)
     }
 
     /// Builds a verifier trusting certificates signed by `roots` and requiring a SPIFFE URI SAN
@@ -344,11 +344,7 @@ impl WorkloadServerVerifier {
         if domain.is_empty() {
             return Err(crate::Error::Config("trust domain must be non-empty"));
         }
-        Self::with_provider(
-            roots,
-            Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()),
-            Some(format!("spiffe://{domain}/")),
-        )
+        Self::with_provider(roots, Arc::new(crate::default_crypto_provider()), Some(format!("spiffe://{domain}/")))
     }
 
     /// Builds a verifier using an explicit rustls `CryptoProvider` and optional URI SAN prefix.
