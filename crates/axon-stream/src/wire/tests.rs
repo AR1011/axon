@@ -37,7 +37,7 @@ fn fixtures() -> (Interest, Push) {
             (key.clone(), 3, Item::CaughtUp),
             (key.clone(), 3, Item::Snapshot(Snapshot::new(Cursor { generation: 1, sequence: 42 }, batch.records()))),
             (key.clone(), 3, Item::Reset(ResetReason::GlobalCapacity)),
-            (key.clone(), 3, Item::Path { path: vec!["o".into(), "relay-1".into()], origin: true }),
+            (key.clone(), 3, Item::Path { path: vec!["o".into(), "relay-1".into()], origin: true, origin_epoch: 0 }),
             (key, 3, Item::End(EndReason::UpstreamLost)),
         ],
     };
@@ -51,8 +51,10 @@ fn wire_bytes_are_pinned_to_the_schema() {
     #[cfg(feature = "cluster")]
     assert_eq!(crate::node::SCHEMA, 9, "SCHEMA moved: re-pin the bytes below");
     let (interest, push) = fixtures();
-    let answers =
-        [Answer { status: Status::Ok, path: vec!["o".into(), "r".into()], origin: true }, Status::Unavailable.into()];
+    let answers = [
+        Answer { status: Status::Ok, path: vec!["o".into(), "r".into()], origin: true, origin_epoch: 0 },
+        Status::Unavailable.into(),
+    ];
     const INTEREST_BYTES: &[u8] = &[
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x03,
         0x00, 0x02, 0x6d, 0x64, 0x00, 0x01, 0x61, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x6d, 0x64, 0x00, 0x03, 0x62,
@@ -135,8 +137,8 @@ fn frames_round_trip_and_every_truncation_is_refused() {
     let path: Vec<Arc<str>> = vec!["origin".into(), "relay-1".into()];
     let mut answers: Vec<Answer> = STATUS.iter().map(|s| Answer::from(*s)).collect();
     answers.extend([
-        Answer { status: Status::Ok, path: path.clone(), origin: true },
-        Answer { status: Status::Ok, path, origin: true },
+        Answer { status: Status::Ok, path: path.clone(), origin: true, origin_epoch: 0 },
+        Answer { status: Status::Ok, path, origin: true, origin_epoch: 0 },
     ]);
     let c = encode_answers(&answers);
     assert_eq!(c.len(), 2 + 1 + (1 + 8 + 9) + 3 * answers.len(), "a shared path is sent once");
@@ -145,7 +147,7 @@ fn frames_round_trip_and_every_truncation_is_refused() {
     for cut in 0..c.len() {
         assert!(decode_answers(&mut c.slice(..cut)).is_none_or(|short| short.len() < answers.len()));
     }
-    let deep = Answer { status: Status::Ok, path: vec!["n".into(); MAX_PATH + 1], origin: true };
+    let deep = Answer { status: Status::Ok, path: vec!["n".into(); MAX_PATH + 1], origin: true, origin_epoch: 0 };
     assert_eq!(decode_answers(&mut encode_answers(&[deep])), None);
     assert_eq!(decode_answers(&mut encode_answers(&[Status::Loop.into()])), None);
     let pushes = [
@@ -186,4 +188,37 @@ fn a_decoded_record_holds_only_its_own_batch() {
     drop(batch);
     let held = BytesMut::from(record).capacity();
     assert!(held <= 3 * 104, "a kept record of 100 bytes pins {held}");
+}
+
+#[test]
+fn origin_epoch_and_advert_round_trip_and_reject_truncation() {
+    let key = StreamKey::new("events", "s1");
+    let answers = vec![
+        Answer { status: Status::Ok, path: vec!["origin-2".into(), "relay-1".into()], origin: true, origin_epoch: 42 },
+        Answer { status: Status::Ok, path: vec!["origin-2".into(), "relay-1".into()], origin: true, origin_epoch: 42 },
+        Answer { status: Status::Ok, path: vec!["origin-1".into()], origin: true, origin_epoch: 0 },
+    ];
+    let encoded_answers = encode_answers(&answers);
+    assert_eq!(decode_answers(&mut encoded_answers.clone()), Some(answers));
+
+    let push = Push {
+        items: vec![(
+            key.clone(),
+            5,
+            Item::Path { path: vec!["origin-2".into(), "relay-1".into()], origin: true, origin_epoch: 99 },
+        )],
+    };
+    let encoded_push = encode_push(1, 2, &push).slice(1..);
+    assert_eq!(decode_push(&mut encoded_push.clone()), Some((1, 2, push)));
+    for cut in 0..encoded_push.len() {
+        assert_eq!(decode_push(&mut encoded_push.slice(..cut)), None);
+    }
+
+    let advert = encode_advert(&key, 77, "origin-2");
+    assert_eq!(advert[0], ADVERT);
+    let body = advert.slice(1..);
+    assert_eq!(decode_advert(&mut body.clone()), Some((key, 77, Arc::from("origin-2"))));
+    for cut in 0..body.len() {
+        assert_eq!(decode_advert(&mut body.slice(..cut)), None);
+    }
 }

@@ -519,7 +519,10 @@ async fn follow(sh: Arc<Shared>, f: Arc<Follower>) {
                             cursor = None;
                         }
                     }
-                    StreamEvent::Snapshot(_) | StreamEvent::CaughtUp { .. } | StreamEvent::Replacement { .. } => {}
+                    StreamEvent::Snapshot(_)
+                    | StreamEvent::CaughtUp { .. }
+                    | StreamEvent::Replacement { .. }
+                    | StreamEvent::UpstreamInterrupted(_) => {}
                 }
             },
         }

@@ -912,7 +912,7 @@ fn a_backlog_goes_out_in_pushes_that_fit_a_frame_and_a_child_that_leaves_holds_n
     };
     assert_eq!(
         origin.handle_interest(&child, Interest { revision: 1, wants: vec![want], ..Default::default() }, now),
-        Ok(vec![Answer { status: Status::Ok, path: vec!["o".into()], origin: true }])
+        Ok(vec![Answer { status: Status::Ok, path: vec!["o".into()], origin: true, origin_epoch: 0 }])
     );
     let (mut records, mut largest) = (0, 0);
     while let Some((id, body)) = origin.next_push("c", Lane::Live, now, None) {
@@ -1564,7 +1564,7 @@ fn a_snapshot_ahead_of_the_node_is_asked_for_again() {
     let [(_, interest)] = &leaf.reconcile(std::slice::from_ref(&p), now)[..] else { panic!("one request") };
     let want = interest.wants[0].clone();
     assert!(want.snapshot);
-    let answer = Answer { status: Status::Ok, path: vec!["p".into()], origin: true };
+    let answer = Answer { status: Status::Ok, path: vec!["p".into()], origin: true, origin_epoch: 0 };
     leaf.interest_result(&p, interest.revision, Ok(vec![answer]), now);
     let at = Cursor { generation: 1, sequence: 2 };
     let batch = SequencedBatch::new(1, 1, vec![keyed(b"k", b"1"), keyed(b"k", b"2")]).unwrap();

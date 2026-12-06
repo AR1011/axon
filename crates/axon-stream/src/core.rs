@@ -90,6 +90,18 @@ pub const MAX_PATH: usize = 32;
 /// Maximum push items held per link while waiting for its path and origin authorization to arrive.
 const MAX_HELD_ITEMS: usize = 64;
 
+/// Parameters for [`StreamNode::open_stream_continuing`](crate::StreamNode::open_stream_continuing)
+/// and [`RelayCore::open_stream_continuing`], opening an origin stream that continues an existing
+/// sequence domain at `next_seq` under a monotonic `origin_epoch`.
+#[derive(Clone, Debug)]
+pub struct OpenContinuing {
+    pub generation: u64,
+    pub origin_epoch: u64,
+    pub seed_batches: Vec<SequencedBatch>,
+    pub next_seq: u64,
+    pub policy: DeliveryPolicy,
+}
+
 /// A parent's answer for one wanted key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
@@ -98,11 +110,13 @@ pub struct Answer {
     pub path: Vec<Arc<str>>,
     /// True when `path[0]` is a known origin of the stream (local origin or propagated from an `origin: true` path).
     pub origin: bool,
+    /// Monotonic fencing epoch of the origin (`0` for streams opened with `open_stream*`).
+    pub origin_epoch: u64,
 }
 
 impl From<Status> for Answer {
     fn from(status: Status) -> Self {
-        Self { status, path: Vec::new(), origin: false }
+        Self { status, path: Vec::new(), origin: false, origin_epoch: 0 }
     }
 }
 
@@ -164,11 +178,12 @@ pub enum Item {
     CaughtUp,
     Reset(ResetReason),
     End(EndReason),
-    /// The nodes the stream now crosses down to the parent, and whether `path[0]` is a known origin,
-    /// as in an [`Answer`].
+    /// The nodes the stream now crosses down to the parent, whether `path[0]` is a known origin,
+    /// and the origin's fencing epoch, as in an [`Answer`].
     Path {
         path: Vec<Arc<str>>,
         origin: bool,
+        origin_epoch: u64,
     },
     Snapshot(Snapshot),
 }
@@ -528,8 +543,10 @@ struct Refusal {
     at: Option<Cursor>,
 }
 
-/// `(epoch, upstream_path, origin_known)` for a live link of a [`Feed`].
-type FeedPath = (u32, Arc<[Arc<str>]>, bool);
+/// `(epoch, upstream_path, origin_known, origin_epoch)` for a live link of a [`Feed`].
+type FeedPath = (u32, Arc<[Arc<str>]>, bool, u64);
+type PathInfoRef<'a> = (&'a Arc<[Arc<str>]>, bool, u64);
+type OwnedPathInfo = (Arc<[Arc<str>]>, bool, u64);
 
 #[derive(Default)]
 struct Feed {
@@ -559,13 +576,17 @@ struct Feed {
     gave_up: bool,
     /// The newest generation this node took up. A parent that shows an older one is behind the origin.
     generation: u64,
-    /// The path and origin flag each live link's parent last gave, by the link's epoch (at most two live links).
+    /// Highest verified or authorized-advertised origin epoch observed for this key.
+    origin_epoch: u64,
+    /// Last reported origin epoch per candidate peer, used to prefer higher-epoch parents and fence stale ones.
+    peer_epochs: Vec<(PeerId, u64)>,
+    /// The path, origin flag, and origin epoch each live link's parent last gave, by link epoch (at most two live links).
     paths: Vec<FeedPath>,
     /// The last path a parent gave from the stream's source, origin first. A path from a node on it past the source,
     /// as a relay that lost its own parent gives, does not replace it.
     source: Arc<[Arc<str>]>,
-    /// The upstream path and origin flag the children were last told.
-    told: (Arc<[Arc<str>]>, bool),
+    /// The upstream path, origin flag, and origin epoch the children were last told.
+    told: (Arc<[Arc<str>]>, bool, u64),
     /// Initial push items held per link epoch while waiting for that link's path and origin authorization.
     held: Vec<(u32, VecDeque<Item>)>,
     /// Something on this node waits for the state: each new branch asks for it until one arrives.
@@ -577,24 +598,43 @@ impl Feed {
     #[inline]
     fn upstream(&self) -> &[Arc<str>] {
         let Some(current) = &self.current else { return &[] };
-        self.paths.iter().find(|(e, _, _)| *e == current.epoch).map_or(&[], |(_, path, _)| path)
+        self.paths.iter().find(|(e, _, _, _)| *e == current.epoch).map_or(&[], |(_, path, _, _)| path)
     }
 
     #[inline]
     fn upstream_origin(&self) -> bool {
         let Some(current) = &self.current else { return false };
-        self.paths.iter().find(|(e, _, _)| *e == current.epoch).is_some_and(|(_, _, origin)| *origin)
+        self.paths.iter().find(|(e, _, _, _)| *e == current.epoch).is_some_and(|(_, _, origin, _)| *origin)
     }
 
     #[inline]
-    fn upstream_info(&self) -> Option<(&Arc<[Arc<str>]>, bool)> {
+    fn upstream_origin_epoch(&self) -> u64 {
+        let Some(current) = &self.current else { return self.origin_epoch };
+        self.paths.iter().find(|(e, _, _, _)| *e == current.epoch).map_or(self.origin_epoch, |(_, _, _, oe)| *oe)
+    }
+
+    #[inline]
+    fn upstream_info(&self) -> Option<PathInfoRef<'_>> {
         let current = self.current.as_ref()?;
-        self.paths.iter().find(|(e, _, _)| *e == current.epoch).map(|(_, path, origin)| (path, *origin))
+        self.paths.iter().find(|(e, _, _, _)| *e == current.epoch).map(|(_, path, origin, oe)| (path, *origin, *oe))
     }
 
     #[inline]
-    fn path_info(&self, epoch: u32) -> Option<(&Arc<[Arc<str>]>, bool)> {
-        self.paths.iter().find(|(e, _, _)| *e == epoch).map(|(_, path, origin)| (path, *origin))
+    fn path_info(&self, epoch: u32) -> Option<PathInfoRef<'_>> {
+        self.paths.iter().find(|(e, _, _, _)| *e == epoch).map(|(_, path, origin, oe)| (path, *origin, *oe))
+    }
+
+    #[inline]
+    fn peer_epoch(&self, peer: &PeerId) -> Option<u64> {
+        self.peer_epochs.iter().find(|(p, _)| p == peer).map(|(_, e)| *e)
+    }
+
+    fn set_peer_epoch(&mut self, peer: &PeerId, origin_epoch: u64) {
+        if let Some((_, existing)) = self.peer_epochs.iter_mut().find(|(p, _)| p == peer) {
+            *existing = origin_epoch;
+        } else {
+            self.peer_epochs.push((peer.clone(), origin_epoch));
+        }
     }
 
     #[inline]
@@ -621,19 +661,22 @@ impl Feed {
         }
     }
 
-    fn set_path(&mut self, epoch: u32, path: Arc<[Arc<str>]>, origin: bool) {
-        if let Some((_, existing_path, existing_origin)) = self.paths.iter_mut().find(|(e, _, _)| *e == epoch) {
+    fn set_path(&mut self, epoch: u32, path: Arc<[Arc<str>]>, origin: bool, origin_epoch: u64) {
+        if let Some((_, existing_path, existing_origin, existing_oe)) =
+            self.paths.iter_mut().find(|(e, _, _, _)| *e == epoch)
+        {
             *existing_path = path;
             *existing_origin = origin;
+            *existing_oe = origin_epoch;
         } else {
-            self.paths.push((epoch, path, origin));
+            self.paths.push((epoch, path, origin, origin_epoch));
         }
     }
 
-    fn take_path(&mut self, epoch: u32) -> Option<(Arc<[Arc<str>]>, bool)> {
-        let pos = self.paths.iter().position(|(e, _, _)| *e == epoch)?;
-        let (_, path, origin) = self.paths.swap_remove(pos);
-        Some((path, origin))
+    fn take_path(&mut self, epoch: u32) -> Option<OwnedPathInfo> {
+        let pos = self.paths.iter().position(|(e, _, _, _)| *e == epoch)?;
+        let (_, path, origin, oe) = self.paths.swap_remove(pos);
+        Some((path, origin, oe))
     }
 
     fn push_held(&mut self, epoch: u32, item: Item) -> bool {
@@ -659,22 +702,22 @@ impl Feed {
         let cur = self.current.as_ref().map(|l| l.epoch);
         let join = self.joining.as_ref().map(|l| l.epoch);
         let live = |e: u32| cur == Some(e) || join == Some(e);
-        self.paths.retain(|(e, _, _)| live(*e));
+        self.paths.retain(|(e, _, _, _)| live(*e));
         self.held.retain(|(e, _)| live(*e));
     }
 }
 
-/// The path and origin flag a child of this node is told: the one this node pulls over, then this node.
-/// When `feed` is `None`, this node originates the stream so `origin` is true.
-fn path_through(feed: Option<&Feed>, me: &Arc<str>) -> (Vec<Arc<str>>, bool) {
-    let (up, origin) = match feed {
-        None => (&[][..], true),
-        Some(f) => (f.upstream(), f.upstream_origin()),
+/// The path, origin flag, and origin epoch a child of this node is told: the one this node pulls over, then this node.
+/// When `feed` is `None`, this node originates the stream so `origin` is true and `local_epoch` is used.
+fn path_through(feed: Option<&Feed>, me: &Arc<str>, local_epoch: u64) -> (Vec<Arc<str>>, bool, u64) {
+    let (up, origin, oe) = match feed {
+        None => (&[][..], true, local_epoch),
+        Some(f) => (f.upstream(), f.upstream_origin(), f.upstream_origin_epoch()),
     };
     let mut out = Vec::with_capacity(up.len() + 1);
     out.extend(up.iter().cloned());
     out.push(me.clone());
-    (out, origin)
+    (out, origin, oe)
 }
 
 /// O(1) deduplicating set of dirty keys, sorted once when drained in `reconcile`.
@@ -1422,6 +1465,8 @@ pub struct RelayCore<A: Authorizer = AllowAll> {
     /// Of the on-demand namespaces, those whose keys are not all this node's.
     claims: BTreeMap<String, Claim>,
     originated: HashSet<StreamKey, IdHash>,
+    /// Monotonic origin epoch for each locally originated stream (omitted / 0 for `open_stream*`).
+    origin_epochs: HashMap<StreamKey, u64, IdHash>,
     /// Keys of on-demand namespaces wanted here and not open: each a relay stream with no parent and no position, which
     /// the open makes this node's own.
     parked: BTreeSet<StreamKey>,
@@ -1514,6 +1559,7 @@ impl<A: Authorizer> RelayCore<A> {
             history: BTreeMap::new(),
             claims: BTreeMap::new(),
             originated: HashSet::default(),
+            origin_epochs: HashMap::default(),
             parked: BTreeSet::new(),
             wanted: BTreeMap::new(),
             crossed: BTreeSet::new(),
@@ -1723,6 +1769,204 @@ impl<A: Authorizer> RelayCore<A> {
             return Err(StreamError::InvalidOptions);
         }
         self.open(key, after.generation, policy, None, Some(after))
+    }
+
+    /// Opens `key` as an origin continuing `cfg.generation` at `cfg.next_seq` under fencing epoch
+    /// `cfg.origin_epoch`, pre-seeding its ring (and compacted state when `Compacted`) with
+    /// `cfg.seed_batches`. Downstream relays prefer the highest `origin_epoch` advertising `key`,
+    /// reject pushes from strictly older epochs, and splice subscribers across failover at `seq + 1`
+    /// without `ResetRequired`.
+    pub fn open_stream_continuing(&mut self, key: &StreamKey, cfg: OpenContinuing) -> Result<(), StreamError> {
+        let OpenContinuing { generation, origin_epoch, seed_batches, next_seq, policy } = cfg;
+        self.hub.allowed(&self.local, key, Access::Publish)?;
+        let on_disk = self.disk.as_ref().is_some_and(|d| d.holds(key));
+        if on_disk || next_seq == 0 {
+            return Err(StreamError::InvalidOptions);
+        }
+        if let DeliveryPolicy::Compacted(l) = policy {
+            let max = self.cfg.max_push_bytes.min(self.cfg.branch_for(key).max_bytes);
+            if l.max_keys == 0
+                || l.max_bytes == 0
+                || l.max_keys > max
+                || l.max_bytes > max
+                || wire::item_len(key, l.max_bytes, l.max_keys) + wire::PUSH_HEADER > max
+            {
+                return Err(StreamError::InvalidOptions);
+            }
+        }
+        // Validate seed batches: same generation, strictly contiguous, ending at `next_seq - 1`.
+        let mut expected_first: Option<u64> = None;
+        for batch in &seed_batches {
+            if batch.generation() != generation {
+                return Err(RecoveryError::GenerationMismatch.into());
+            }
+            if let Some(exp) = expected_first
+                && batch.first() != exp
+            {
+                return Err(StreamError::InvalidOptions);
+            }
+            if policy == DeliveryPolicy::ReplaceableState && batch.len() != 1 {
+                return Err(RecoveryError::InvalidBatch.into());
+            }
+            expected_first = Some(batch.last().checked_add(1).ok_or(RecoveryError::PositionOverflow)?);
+        }
+        if let Some(end_next) = expected_first
+            && end_next != next_seq
+        {
+            return Err(StreamError::InvalidOptions);
+        }
+        let cursor = Cursor { generation, sequence: next_seq - 1 };
+        let behind = self.cursor(key).is_some_and(|c| c.generation == generation && c.sequence >= next_seq);
+        if behind {
+            return Err(StreamError::InvalidOptions);
+        }
+        self.may_open(key, generation)?;
+        // Preview compacted state before detaching any existing relay feed.
+        let (state_bytes, latest) = if let Some(limits) = compacted(policy) {
+            let mut preview = MemoryState::new(limits);
+            for batch in &seed_batches {
+                preview.apply(batch.records(), &mut |_| Ok(()))?;
+            }
+            (preview.bytes(), preview.latest_cached())
+        } else {
+            (0, Arc::from([]))
+        };
+        let pulled = self.feeds.contains_key(key);
+        let last = self.cursor(key);
+        if pulled {
+            self.wake_key(key);
+            self.rebranch_children(key);
+            let _ = self.hub.close_stream(&self.local, key, EndReason::StreamClosed);
+            lock(&self.store).remove(key);
+            self.unfeed(key);
+        }
+        let opened = (|| {
+            let parked = self.parked.contains(key);
+            if self.hub.has_stream(key) && !parked {
+                return Err(StreamError::AlreadyExists);
+            }
+            let start = seed_batches.first().map_or(cursor.sequence, |b| b.first() - 1);
+            let mut store = lock(&self.store);
+            store.remove(key);
+            store.open_origin(key, Cursor { generation, sequence: start })?;
+            if state_bytes > 0 {
+                if store.ring_room(key).is_some_and(|room| state_bytes > room) {
+                    store.remove(key);
+                    drop(store);
+                    return Err(self.hub.refuse(key, NamespaceLimit::RingBytes, None));
+                }
+                store.hold_state(key, state_bytes);
+            }
+            for batch in &seed_batches {
+                if let Err(err) = store.append(key, batch) {
+                    store.remove(key);
+                    drop(store);
+                    return Err(err.into());
+                }
+            }
+            drop(store);
+            let local = &self.local;
+            let history = self.origin_history(key);
+            let res = if parked {
+                self.hub.adopt_origin(local, key, cursor, policy, &latest, Some(history))
+            } else {
+                self.hub.resume_stream(local, key, cursor, policy, &latest, history)
+            };
+            if let Err(error) = res {
+                lock(&self.store).remove(key);
+                return Err(error);
+            }
+            if self.parked.remove(key) {
+                self.wake_key(key);
+            }
+            self.originated.insert(key.clone());
+            if origin_epoch != 0 {
+                self.origin_epochs.insert(key.clone(), origin_epoch);
+            } else {
+                self.origin_epochs.remove(key);
+            }
+            self.wake_key(key);
+            // Notify any downstream children already attached to this key of the new origin path/epoch.
+            if let Some(fed) = self.fed.get(key) {
+                let lane = fed.lane;
+                for (node, _) in fed.iter() {
+                    let channel = self.downstream.get_mut_arc(node).and_then(|d| d.lane(lane));
+                    if channel.is_some_and(|channel| channel.paths.insert(key.clone())) {
+                        self.wakes.peer(node, lane);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if opened.is_err() && pulled {
+            self.repull(key, last);
+        }
+        opened
+    }
+
+    /// Records an authorized origin-epoch advertisement from `from` for `key`.
+    /// Returns `true` if the advertisement raised this relay's tracked `origin_epoch` for `key`
+    /// and should be propagated downstream.
+    pub fn note_origin_epoch(
+        &mut self,
+        from: &PeerId,
+        key: &StreamKey,
+        origin_epoch: u64,
+        origin_node: &Arc<str>,
+        now: Instant,
+    ) -> bool {
+        if origin_epoch == 0 || !self.origin_allowed(origin_node, key) {
+            return false;
+        }
+        let Some(feed) = self.feeds.get_mut(key) else {
+            return false;
+        };
+        let prev_peer = feed.peer_epoch(from).unwrap_or(0);
+        if origin_epoch > prev_peer {
+            feed.set_peer_epoch(from, origin_epoch);
+        }
+        feed.refused_remove(from);
+        let raised = origin_epoch > feed.origin_epoch;
+        if raised {
+            feed.origin_epoch = origin_epoch;
+            // Drop any active link from a strictly older origin epoch immediately so stale pushes
+            // cannot enter the hub while switching to the higher-epoch origin.
+            if let Some(cur) = &feed.current
+                && feed.path_info(cur.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
+            {
+                let stale = cur.clone();
+                feed.current = None;
+                feed.retain_live();
+                let entry = Refusal {
+                    until: now + self.cfg.retry_refused,
+                    status: Status::GenerationMismatch,
+                    strikes: 1,
+                    at: self.hub.cursor(key).ok().flatten(),
+                };
+                feed.refused_insert(stale.peer, entry);
+            }
+            if let Some(join) = &feed.joining
+                && feed.path_info(join.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
+            {
+                feed.joining = None;
+                feed.retain_live();
+            }
+            self.dirty.insert(key.clone());
+            self.wakes.reconcile();
+        } else if origin_epoch >= feed.origin_epoch {
+            self.dirty.insert(key.clone());
+            self.wakes.reconcile();
+        }
+        raised
+    }
+
+    /// Current origin epoch of a locally originated or relayed stream, if known.
+    pub fn origin_epoch_of(&self, key: &StreamKey) -> u64 {
+        if self.originated.contains(key) {
+            self.origin_epochs.get(key).copied().unwrap_or(0)
+        } else {
+            self.feeds.get(key).map_or(0, |f| f.origin_epoch)
+        }
     }
 
     /// The history the application keeps of a namespace, behind the ring of the streams this node originates in it.
@@ -2129,6 +2373,7 @@ impl<A: Authorizer> RelayCore<A> {
         if !self.originated.remove(key) {
             return Err(StreamError::UnknownStream);
         }
+        self.origin_epochs.remove(key);
         // A key this node opens is its to open again: its followers wait for that, not a parent.
         self.end_stream(key, !self.claimed(key))?;
         if self.cfg.on_demand.contains_key(key.namespace()) {
@@ -2763,14 +3008,14 @@ impl<A: Authorizer> RelayCore<A> {
         self.feeds.get(key).map_or(&[], Feed::upstream)
     }
 
-    /// Tells the children of a stream whose upstream path or origin flag is no longer the one they were told.
+    /// Tells the children of a stream whose upstream path, origin flag, or origin epoch is no longer the one they were told.
     fn announce(&mut self, key: &StreamKey) {
         let Some(feed) = self.feeds.get_mut(key) else { return };
-        let next: (Arc<[Arc<str>]>, bool) = match feed.upstream_info() {
-            Some((p, orig)) if **p == *feed.told.0 && orig == feed.told.1 => return,
-            Some((p, orig)) => (p.clone(), orig),
-            None if feed.told.0.is_empty() && !feed.told.1 => return,
-            None => (Arc::from([]), false),
+        let next: (Arc<[Arc<str>]>, bool, u64) = match feed.upstream_info() {
+            Some((p, orig, oe)) if **p == *feed.told.0 && orig == feed.told.1 && oe == feed.told.2 => return,
+            Some((p, orig, oe)) => (p.clone(), orig, oe),
+            None if feed.told.0.is_empty() && !feed.told.1 && feed.told.2 == feed.origin_epoch => return,
+            None => (Arc::from([]), false, feed.origin_epoch),
         };
         feed.told = next;
         let Some(fed) = self.fed.get(key) else { return };
@@ -2808,7 +3053,7 @@ impl<A: Authorizer> RelayCore<A> {
         for key in &keys {
             let Some(feed) = self.feeds.get(key) else { continue };
             for link in feed.links() {
-                if let Some((path, true)) = feed.path_info(link.epoch)
+                if let Some((path, true, _)) = feed.path_info(link.epoch)
                     && !path.first().is_some_and(|orig| self.origin_allowed(orig, key))
                 {
                     denied_origins.push((key.clone(), link.peer.clone(), link.epoch));
@@ -2820,8 +3065,9 @@ impl<A: Authorizer> RelayCore<A> {
         }
     }
 
-    /// A parent's path for one link: a loop or unauthorized origin refuses the parent;
+    /// A parent's path for one link: a loop, unauthorized origin, or strictly older origin epoch refuses the parent;
     /// anything else is kept, passed on, and releases any items held waiting for the path.
+    #[allow(clippy::too_many_arguments)]
     fn learn_path(
         &mut self,
         key: &StreamKey,
@@ -2829,6 +3075,7 @@ impl<A: Authorizer> RelayCore<A> {
         epoch: u32,
         path: Vec<Arc<str>>,
         origin: bool,
+        origin_epoch: u64,
         now: Instant,
     ) {
         if path.len() >= MAX_PATH || path.contains(&self.me) {
@@ -2838,8 +3085,22 @@ impl<A: Authorizer> RelayCore<A> {
             return self.refuse_origin(key, parent, epoch, now);
         }
         let can_release = origin || self.origin_allowed(&parent.node, key);
+        let mut stale_current: Option<Link> = None;
         let held = {
             let Some(feed) = self.feeds.get_mut(key) else { return };
+            feed.set_peer_epoch(parent, origin_epoch);
+            if origin_epoch < feed.origin_epoch {
+                return self.refuse_inner(key, parent, epoch, Status::GenerationMismatch, now, false);
+            }
+            if origin_epoch > feed.origin_epoch {
+                feed.origin_epoch = origin_epoch;
+                if let Some(cur) = &feed.current
+                    && cur.epoch != epoch
+                    && feed.path_info(cur.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
+                {
+                    stale_current = Some(cur.clone());
+                }
+            }
             feed.refused_remove(parent);
             let cur_epoch = feed.current.as_ref().map(|l| l.epoch);
             let join_epoch = feed.joining.as_ref().map(|l| l.epoch);
@@ -2849,11 +3110,23 @@ impl<A: Authorizer> RelayCore<A> {
                 if !feed.source.iter().skip(1).any(|n| shared.first() == Some(n)) {
                     feed.source = shared.clone();
                 }
-                feed.set_path(epoch, shared, origin);
+                feed.set_path(epoch, shared, origin, origin_epoch);
             }
             feed.retain_live();
             if live(epoch) && can_release { feed.take_held(epoch) } else { None }
         };
+        if let Some(stale) = stale_current {
+            self.refuse_inner(key, &stale.peer, stale.epoch, Status::GenerationMismatch, now, false);
+            // If the higher-epoch link was `joining`, promote it immediately to `current`.
+            if let Some(feed) = self.feeds.get_mut(key)
+                && feed.current.is_none()
+                && feed.joining.as_ref().is_some_and(|j| j.matches(parent, epoch))
+            {
+                feed.current = feed.joining.take();
+                self.stats.switches += 1;
+                self.touch(key);
+            }
+        }
         self.announce(key);
         if let Some(items) = held {
             for item in items {
@@ -2864,8 +3137,9 @@ impl<A: Authorizer> RelayCore<A> {
     }
 
     fn answer(&self, key: &StreamKey) -> Answer {
-        let (path, origin) = path_through(self.feeds.get(key), &self.me);
-        Answer { status: Status::Ok, path, origin }
+        let local_epoch = self.origin_epochs.get(key).copied().unwrap_or(0);
+        let (path, origin, origin_epoch) = path_through(self.feeds.get(key), &self.me, local_epoch);
+        Answer { status: Status::Ok, path, origin, origin_epoch }
     }
 
     fn open_branch(&mut self, peer: &PeerId, want: &Want, now: Instant) -> Result<u64, Status> {
@@ -2984,7 +3258,7 @@ impl<A: Authorizer> RelayCore<A> {
             }
             budget = budget.min(room);
         }
-        let Self { hub, downstream, cfg, stats, feeds, me, scratch_pass, .. } = self;
+        let Self { hub, downstream, cfg, stats, feeds, origin_epochs, me, scratch_pass, .. } = self;
         let Downstream { branches, lanes, .. } = downstream.get_mut(node).expect("looked up above");
         let entry = lanes[lane as usize].as_mut().expect("looked up above");
         let half = |key: &StreamKey, f: QueueUsage| {
@@ -2995,14 +3269,15 @@ impl<A: Authorizer> RelayCore<A> {
         let (mut push, mut encoded, mut bytes) = (Push { items: Vec::with_capacity(init_cap) }, wire::PUSH_HEADER, 0);
         while let Some(key) = entry.paths.pop_first() {
             let Some((epoch, _)) = branches.get(&key) else { continue };
-            let (path, origin) = path_through(feeds.get(&key), me);
-            let len = wire::item_len(&key, wire::path_len(&path), 0);
+            let local_epoch = origin_epochs.get(&key).copied().unwrap_or(0);
+            let (path, origin, origin_epoch) = path_through(feeds.get(&key), me, local_epoch);
+            let len = wire::item_len(&key, wire::path_len_with_epoch(&path, origin_epoch), 0);
             if push.items.len() >= cfg.max_push_items || encoded + len > budget {
                 entry.paths.insert(key);
                 break;
             }
             encoded += len;
-            push.items.push((key, *epoch, Item::Path { path, origin }));
+            push.items.push((key, *epoch, Item::Path { path, origin, origin_epoch }));
         }
         // One item from each ready branch per pass, from where the last push stopped.
         // It ends full, or once every ready branch in a row had nothing that could go: the ones with
@@ -3459,8 +3734,8 @@ impl<A: Authorizer> RelayCore<A> {
                 moved = true;
             }
         }
-        if moved && let Some((path, origin)) = feed.take_path(link.epoch) {
-            feed.set_path(epoch, path, origin);
+        if moved && let Some((path, origin, oe)) = feed.take_path(link.epoch) {
+            feed.set_path(epoch, path, origin, oe);
         }
         feed.retain_live();
         self.touch(key);
@@ -3553,9 +3828,9 @@ impl<A: Authorizer> RelayCore<A> {
                 continue;
             }
             match item {
-                Item::Path { path, origin } => {
+                Item::Path { path, origin, origin_epoch } => {
                     self.flush_store();
-                    self.learn_path(&key, from, epoch, path, origin, now);
+                    self.learn_path(&key, from, epoch, path, origin, origin_epoch, now);
                     continue;
                 }
                 Item::End(_) => {
@@ -3564,11 +3839,20 @@ impl<A: Authorizer> RelayCore<A> {
                 }
                 _ => {}
             }
-            let verified = match feed.path_info(epoch) {
-                Some((_, true)) => true,
-                Some((_, false)) => self.origin_allowed(&from.node, &key),
-                None => false,
+            let min_oe = feed.origin_epoch;
+            let (verified, stale_epoch) = match feed.path_info(epoch) {
+                Some((_, _, oe)) if oe < min_oe => (false, true),
+                Some((_, true, _)) => (true, false),
+                Some((_, false, _)) => (self.origin_allowed(&from.node, &key), false),
+                None => (false, false),
             };
+            if stale_epoch {
+                unwanted.push(index as u16);
+                self.stats.unwanted_items += 1;
+                self.flush_store();
+                self.refuse_inner(&key, from, epoch, Status::GenerationMismatch, now, false);
+                continue;
+            }
             if !verified {
                 let held_ok = self.feeds.get_mut(&key).is_some_and(|f| f.push_held(epoch, item));
                 if !held_ok {
@@ -3712,9 +3996,15 @@ impl<A: Authorizer> RelayCore<A> {
                 self.rebranch(key, &link);
             }
             Item::End(EndReason::StreamClosed) if current => {
-                let _ = self.end_stream(key, true);
+                if self.feeds.get(key).is_some_and(|f| f.joining.is_some()) {
+                    self.refuse(key, from, epoch, Status::Unavailable, now);
+                } else {
+                    let _ = self.end_stream(key, true);
+                }
             }
-            Item::Path { path, origin } => self.learn_path(key, from, epoch, path, origin, now),
+            Item::Path { path, origin, origin_epoch } => {
+                self.learn_path(key, from, epoch, path, origin, origin_epoch, now);
+            }
             Item::Snapshot(snapshot) => {
                 let accepted =
                     self.hub.accept_snapshot_with_ring(&self.local, key, snapshot, Some(&*self.store)).is_ok();
@@ -3833,6 +4123,18 @@ impl<A: Authorizer> RelayCore<A> {
                     }
                 }
             }
+            // Drop a current parent whose confirmed origin_epoch is strictly behind `feed.origin_epoch`.
+            let min_oe = feed.origin_epoch;
+            if let Some(cur) = &feed.current
+                && feed
+                    .path_info(cur.epoch)
+                    .map(|(_, _, oe)| oe)
+                    .or_else(|| feed.peer_epoch(&cur.peer))
+                    .is_some_and(|oe| oe < min_oe)
+            {
+                feed.current = None;
+                feed.retain_live();
+            }
             let refused_map = &feed.refused;
             let refused_get = |peer: &PeerId| refused_map.iter().find(|(p, _)| p == peer).map(|(_, r)| r);
             let refused = |peer: &PeerId| refused_get(peer).is_some_and(|r| r.until > now);
@@ -3841,7 +4143,21 @@ impl<A: Authorizer> RelayCore<A> {
             let every = |ok: &dyn Fn(&Refusal) -> bool| {
                 !candidates.is_empty() && candidates.iter().all(|p| refused_get(p).is_some_and(ok))
             };
-            let desired = candidates.iter().find(|p| !refused(p));
+            let known_oe = |peer: &PeerId| feed.peer_epoch(peer);
+            // Prefer the highest known origin_epoch among non-refused candidates that are not known to be stale;
+            // break ties by candidate rank.
+            let desired = candidates
+                .iter()
+                .filter(|p| !refused(p) && !known_oe(p).is_some_and(|oe| oe < min_oe))
+                .max_by(|a, b| {
+                    let ea = known_oe(a).unwrap_or(0);
+                    let eb = known_oe(b).unwrap_or(0);
+                    ea.cmp(&eb).then_with(|| rank(b).cmp(&rank(a)))
+                });
+            let cur_oe = feed
+                .current
+                .as_ref()
+                .map(|c| feed.path_info(c.epoch).map_or_else(|| known_oe(&c.peer).unwrap_or(0), |(_, _, oe)| oe));
             let mut link = |peer: &PeerId| {
                 epoch = epoch.wrapping_add(1);
                 Some(Link { peer: peer.clone(), epoch })
@@ -3853,6 +4169,11 @@ impl<A: Authorizer> RelayCore<A> {
                     notes.push(("parent_chosen", key.clone(), format!("pulling from {}", peer.node)));
                     if feed.orphan_told {
                         notes.push(("parent_restored", key.clone(), format!("pulling from {}", peer.node)));
+                    }
+                }
+                (Some(_), Some(peer)) if known_oe(peer).unwrap_or(0) > cur_oe.unwrap_or(0) => {
+                    if feed.joining.as_ref().is_none_or(|j| j.peer != *peer) {
+                        feed.joining = link(peer);
                     }
                 }
                 (Some(current), Some(peer)) if rank(peer) < rank(&current.peer) => {
@@ -4182,13 +4503,13 @@ impl<A: Authorizer> RelayCore<A> {
             // The parent drops a child it holds nothing for, and with it the revision.
             entry.base = 0;
         }
-        for ((key, epoch), Answer { status, path, origin }) in sent.wants.into_iter().zip(answers) {
+        for ((key, epoch), Answer { status, path, origin, origin_epoch }) in sent.wants.into_iter().zip(answers) {
             let feed = self.feeds.get(&key);
             let current = feed.is_some_and(|f| f.current.as_ref().is_some_and(|l| l.matches(parent, epoch)));
             // A best-effort start of a stream with no position is refused as any other: the next one is asked.
             let tries_first = feed.is_some_and(|f| f.first.is_some());
             match status {
-                Status::Ok => self.learn_path(&key, parent, epoch, path, origin, now),
+                Status::Ok => self.learn_path(&key, parent, epoch, path, origin, origin_epoch, now),
                 Status::GenerationMismatch if current && !(tries_first && self.cursor(&key).is_none()) => {
                     let link = Link { peer: parent.clone(), epoch };
                     self.local_reset(&key, ResetReason::GenerationChanged, now);

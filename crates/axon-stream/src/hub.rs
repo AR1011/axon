@@ -253,6 +253,23 @@ pub enum OnReset {
     First,
     /// Re-subscribe with a fresh compacted snapshot followed by live records (`StartPosition::SnapshotThenLive`).
     SnapshotThenLive,
+    /// Re-subscribe from record 1 on [`ResetReason::GenerationChanged`], and at the live edge on other resets.
+    FirstOnGenerationElseLatest,
+}
+
+impl OnReset {
+    /// Maps this reset recovery strategy and `reason` to the next [`StartPosition`].
+    pub(crate) fn start_for(self, reason: ResetReason) -> StartPosition {
+        match self {
+            Self::Latest => StartPosition::Live,
+            Self::First => StartPosition::First,
+            Self::SnapshotThenLive => StartPosition::SnapshotThenLive,
+            Self::FirstOnGenerationElseLatest => match reason {
+                ResetReason::GenerationChanged => StartPosition::First,
+                _ => StartPosition::Live,
+            },
+        }
+    }
 }
 
 /// Automatic re-subscription continuity policy for [`StreamNode::follow`](crate::StreamNode::follow).
@@ -268,6 +285,49 @@ pub enum FollowMode {
     /// using `on_reset` (emitting `ResetRequired` first so callers can clear local state), while still halting cleanly
     /// on `Revoked`, `SessionReplaced`, `SessionExpired`, or `Unsubscribed`.
     FollowForever { on_reset: OnReset },
+}
+
+/// Detailed policy governing resilient re-subscription, reset recovery, retry backoff, and
+/// interruption reporting for [`Follower`](crate::Follower) and [`MuxHandle::follow`](crate::MuxHandle::follow).
+#[derive(Clone, Debug)]
+pub struct FollowPolicy {
+    pub mode: FollowMode,
+    pub on_generation_changed: OnReset,
+    pub on_other_reset: OnReset,
+    pub retry_backoff: axon::Backoff,
+    pub report_interruptions: bool,
+}
+
+impl Default for FollowPolicy {
+    fn default() -> Self {
+        Self::from(FollowMode::default())
+    }
+}
+
+impl From<FollowMode> for FollowPolicy {
+    fn from(mode: FollowMode) -> Self {
+        let on_reset = match mode {
+            FollowMode::FollowForever { on_reset } => on_reset,
+            FollowMode::Once | FollowMode::FollowGeneration => OnReset::Latest,
+        };
+        Self {
+            mode,
+            on_generation_changed: on_reset,
+            on_other_reset: on_reset,
+            retry_backoff: axon::Backoff::default(),
+            report_interruptions: false,
+        }
+    }
+}
+
+impl FollowPolicy {
+    #[cfg(feature = "cluster")]
+    pub(crate) fn next_start_for_reset(&self, reason: ResetReason) -> StartPosition {
+        match reason {
+            ResetReason::GenerationChanged => self.on_generation_changed.start_for(reason),
+            other => self.on_other_reset.start_for(other),
+        }
+    }
 }
 
 pub const RESET_REASONS: [&str; 6] =
@@ -332,6 +392,9 @@ pub enum StreamEvent {
     /// follower that subscribes before a parent feeds the key again. Not an end: the follower keeps its position, the
     /// same generation goes on if its origin comes back, and a new origin is a new `Ready`.
     OriginLost,
+    /// Emitted by a resilient follower when [`FollowPolicy::report_interruptions`] is enabled and
+    /// an upstream stream ended transiently before automatic re-subscription.
+    UpstreamInterrupted(EndReason),
 }
 
 impl StreamEvent {

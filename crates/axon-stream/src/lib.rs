@@ -9,17 +9,25 @@
 //! Guide: `axon::guide::streams`, in the `axon` crate.
 
 #![deny(clippy::unwrap_used, clippy::iter_over_hash_type)]
+#[cfg(feature = "cluster")]
+mod compacted_view;
 mod core;
 mod disk;
 mod hub;
+#[cfg(feature = "cluster")]
+mod managed_origin;
 #[cfg(feature = "cluster")]
 mod node;
 mod recovery;
 pub mod wire;
 
+#[cfg(feature = "cluster")]
+pub use compacted_view::*;
 pub use core::*;
 pub use disk::*;
 pub use hub::*;
+#[cfg(feature = "cluster")]
+pub use managed_origin::*;
 #[cfg(feature = "cluster")]
 pub use node::*;
 pub use recovery::*;

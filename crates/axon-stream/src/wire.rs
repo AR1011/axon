@@ -12,6 +12,7 @@ use crate::recovery::{Cursor, Payload, SequencedBatch, Snapshot, StreamKey};
 
 pub const INTEREST: u8 = 1;
 pub const PUSH: u8 = 2;
+pub const ADVERT: u8 = 3;
 
 /// The first byte of an interest's reply: the answers follow, or the interest was refused, or it was built on a
 /// revision the parent does not hold.
@@ -445,23 +446,28 @@ fn path_eq(a: &[Arc<str>], b: &[Arc<str>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
 }
 
-/// Each distinct `(path, origin)` once, then a status and a path index per answer: streams from one parent share a path.
+/// Each distinct `(path, origin, origin_epoch)` once, then a status and a path index per answer: streams from one parent share a path.
 pub fn encode_answers(answers: &[Answer]) -> Bytes {
-    let mut inline_paths: [(&[Arc<str>], bool); 16] = [(&[], false); 16];
+    let mut inline_paths: [(&[Arc<str>], bool, u64); 16] = [(&[], false, 0); 16];
     let mut inline_len = 0usize;
-    let mut extra_paths: Vec<(&[Arc<str>], bool)> = Vec::new();
+    let mut extra_paths: Vec<(&[Arc<str>], bool, u64)> = Vec::new();
     let mut paths_bytes = 0usize;
     let mut inline_idx = [0u16; 64];
     let mut extra_idx: Vec<u16> =
         if answers.len() > inline_idx.len() { Vec::with_capacity(answers.len()) } else { Vec::new() };
     for (i, answer) in answers.iter().enumerate() {
-        let entry = (&answer.path[..], answer.origin);
-        let found =
-            inline_paths[..inline_len].iter().position(|&(p, o)| o == entry.1 && path_eq(p, entry.0)).or_else(|| {
-                extra_paths.iter().position(|&(p, o)| o == entry.1 && path_eq(p, entry.0)).map(|j| inline_len + j)
+        let entry = (&answer.path[..], answer.origin, answer.origin_epoch);
+        let found = inline_paths[..inline_len]
+            .iter()
+            .position(|&(p, o, e)| o == entry.1 && e == entry.2 && path_eq(p, entry.0))
+            .or_else(|| {
+                extra_paths
+                    .iter()
+                    .position(|&(p, o, e)| o == entry.1 && e == entry.2 && path_eq(p, entry.0))
+                    .map(|j| inline_len + j)
             });
         let index = found.unwrap_or_else(|| {
-            paths_bytes += path_len(entry.0);
+            paths_bytes += path_len_with_epoch(entry.0, entry.2);
             if inline_len < inline_paths.len() {
                 let idx = inline_len;
                 inline_paths[idx] = entry;
@@ -482,11 +488,11 @@ pub fn encode_answers(answers: &[Answer]) -> Bytes {
     let total_paths = inline_len + extra_paths.len();
     let mut out = Vec::with_capacity(2 + paths_bytes + answers.len() * 3);
     put_u16(&mut out, total_paths as u16);
-    for &(path, origin) in &inline_paths[..inline_len] {
-        put_path(&mut out, path, origin);
+    for &(path, origin, origin_epoch) in &inline_paths[..inline_len] {
+        put_path(&mut out, path, origin, origin_epoch);
     }
-    for (path, origin) in extra_paths {
-        put_path(&mut out, path, origin);
+    for (path, origin, origin_epoch) in extra_paths {
+        put_path(&mut out, path, origin, origin_epoch);
     }
     let indices: &[u16] = if answers.len() <= inline_idx.len() { &inline_idx[..answers.len()] } else { &extra_idx };
     for (answer, &index) in answers.iter().zip(indices) {
@@ -496,21 +502,32 @@ pub fn encode_answers(answers: &[Answer]) -> Bytes {
     Bytes::from(out)
 }
 
-/// The encoded length of a path.
+/// The encoded length of a path with `origin_epoch == 0`.
 pub fn path_len(path: &[Arc<str>]) -> usize {
     1 + path.iter().map(|node| 2 + node.len()).sum::<usize>()
 }
 
-fn put_path(out: &mut Vec<u8>, path: &[Arc<str>], origin: bool) {
-    let flag = if origin { 0x80 } else { 0 };
-    out.push(flag | (path.len() as u8));
-    path.iter().for_each(|node| put_str(out, node));
+/// The encoded length of a path carrying an optional non-zero `origin_epoch`.
+pub fn path_len_with_epoch(path: &[Arc<str>], origin_epoch: u64) -> usize {
+    path_len(path) + if origin_epoch != 0 { 8 } else { 0 }
 }
 
-fn get_path(r: &mut Reader<'_>, str_cache: Option<&mut StrCache>) -> Option<(Vec<Arc<str>>, bool)> {
+fn put_path(out: &mut Vec<u8>, path: &[Arc<str>], origin: bool, origin_epoch: u64) {
+    let flag = (if origin { 0x80 } else { 0 }) | (if origin_epoch != 0 { 0x40 } else { 0 });
+    out.push(flag | (path.len() as u8));
+    path.iter().for_each(|node| put_str(out, node));
+    if origin_epoch != 0 {
+        put_u64(out, origin_epoch);
+    }
+}
+
+type DecodedPath = (Vec<Arc<str>>, bool, u64);
+
+fn get_path(r: &mut Reader<'_>, str_cache: Option<&mut StrCache>) -> Option<DecodedPath> {
     let raw = r.get_u8()?;
     let origin = (raw & 0x80) != 0;
-    let hops = (raw & 0x7f) as usize;
+    let has_epoch = (raw & 0x40) != 0;
+    let hops = (raw & 0x3f) as usize;
     if hops > MAX_PATH || (origin && hops == 0) {
         return None;
     }
@@ -527,7 +544,8 @@ fn get_path(r: &mut Reader<'_>, str_cache: Option<&mut StrCache>) -> Option<(Vec
             }
         }
     }
-    Some((path, origin))
+    let origin_epoch = if has_epoch { r.get_u64()? } else { 0 };
+    Some((path, origin, origin_epoch))
 }
 
 pub fn decode_answers(body: &mut Bytes) -> Option<Vec<Answer>> {
@@ -536,7 +554,7 @@ pub fn decode_answers(body: &mut Bytes) -> Option<Vec<Answer>> {
     let path_count = r.get_u16()? as usize;
     let mut str_cache = StrCache::new();
     if path_count <= 16 {
-        let mut paths: [Option<(Vec<Arc<str>>, bool)>; 16] = [const { None }; 16];
+        let mut paths: [Option<DecodedPath>; 16] = [const { None }; 16];
         for slot in &mut paths[..path_count] {
             *slot = Some(get_path(&mut r, Some(&mut str_cache))?);
         }
@@ -560,14 +578,14 @@ pub fn decode_answers(body: &mut Bytes) -> Option<Vec<Answer>> {
             let status = STATUS[status as usize];
             let index = u16::from_be_bytes([hi, lo]) as usize;
             uses[index] -= 1;
-            let (path, origin) = if uses[index] == 0 {
+            let (path, origin, origin_epoch) = if uses[index] == 0 {
                 paths[index].take().expect("last use takes path")
             } else {
-                let (path_ref, origin) = paths[index].as_ref().expect("path present");
+                let (path_ref, origin, origin_epoch) = paths[index].as_ref().expect("path present");
                 let path = if path_ref.is_empty() { Vec::new() } else { path_ref.clone() };
-                (path, *origin)
+                (path, *origin, *origin_epoch)
             };
-            answers.push(Answer { status, path, origin });
+            answers.push(Answer { status, path, origin, origin_epoch });
         }
         body.advance(orig_len);
         return Some(answers);
@@ -584,9 +602,9 @@ pub fn decode_answers(body: &mut Bytes) -> Option<Vec<Answer>> {
     for &[status, hi, lo] in chunks {
         let status = *STATUS.get(status as usize)?;
         let index = u16::from_be_bytes([hi, lo]) as usize;
-        let (path_ref, origin) = paths.get(index)?;
+        let (path_ref, origin, origin_epoch) = paths.get(index)?;
         let path = if path_ref.is_empty() { Vec::new() } else { path_ref.clone() };
-        answers.push(Answer { status, path, origin: *origin });
+        answers.push(Answer { status, path, origin: *origin, origin_epoch: *origin_epoch });
     }
     body.advance(orig_len);
     Some(answers)
@@ -616,10 +634,38 @@ fn exact_push_len(push: &Push) -> usize {
             Item::Snapshot(snapshot) => 16 + 4 + snapshot.bytes(),
             Item::CaughtUp => 0,
             Item::Reset(_) | Item::End(_) => 1,
-            Item::Path { path, .. } => path_len(path),
+            Item::Path { path, origin_epoch, .. } => path_len_with_epoch(path, *origin_epoch),
         };
     }
     total
+}
+
+/// Encodes an origin-epoch advertisement sent when a node opens a continuing stream with `origin_epoch > 0`.
+pub fn encode_advert(key: &StreamKey, origin_epoch: u64, origin_node: &str) -> Bytes {
+    let mut out = Vec::with_capacity(1 + key_wire_len(key) + 8 + 2 + origin_node.len());
+    out.push(ADVERT);
+    put_key(&mut out, key);
+    put_u64(&mut out, origin_epoch);
+    put_str(&mut out, origin_node);
+    Bytes::from(out)
+}
+
+/// Decodes an origin-epoch advertisement after the kind byte.
+pub fn decode_advert(body: &mut Bytes) -> Option<(StreamKey, u64, Arc<str>)> {
+    let orig_len = body.len();
+    let mut r = Reader::new(body);
+    let ns_raw = r.get_str_bytes()?;
+    let name_raw = r.get_str_bytes()?;
+    let _ = std::str::from_utf8(ns_raw).ok()?;
+    let ns_acc = StreamKey::hash_ns(ns_raw);
+    let key = StreamKey::from_raw_hashed(ns_raw, name_raw, ns_acc)?;
+    let origin_epoch = r.get_u64()?;
+    let origin_node = r.get_str()?;
+    if r.remaining() != 0 {
+        return None;
+    }
+    body.advance(orig_len);
+    Some((key, origin_epoch, origin_node))
 }
 
 /// Push `seq` of `channel`, both numbered from 1.
@@ -657,9 +703,9 @@ pub fn encode_push(channel: u64, seq: u64, push: &Push) -> Bytes {
             Item::CaughtUp => out.push(2),
             Item::Reset(reason) => out.extend_from_slice(&[3, *reason as u8]),
             Item::End(reason) => out.extend_from_slice(&[4, *reason as u8]),
-            Item::Path { path, origin } => {
+            Item::Path { path, origin, origin_epoch } => {
                 out.push(6);
-                put_path(&mut out, path, *origin);
+                put_path(&mut out, path, *origin, *origin_epoch);
             }
         }
     }
@@ -783,8 +829,8 @@ pub fn decode_push(body: &mut Bytes) -> Option<(u64, u64, Push)> {
                 if kind == 3 { Item::Reset(*RESETS.get(code)?) } else { Item::End(*ENDS.get(code)?) }
             }
             6 => {
-                let (path, origin) = get_path(&mut r, None)?;
-                Item::Path { path, origin }
+                let (path, origin, origin_epoch) = get_path(&mut r, None)?;
+                Item::Path { path, origin, origin_epoch }
             }
             _ => return None,
         };
