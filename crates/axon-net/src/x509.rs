@@ -44,7 +44,20 @@ impl CertInfo {
 
 /// Extracts [`CertInfo`] from a DER-encoded X.509 certificate. Returns `None` if malformed.
 pub fn parse_cert_info(cert: &CertificateDer<'_>) -> Option<CertInfo> {
-    let (tag, cert_body, rest) = read_tlv(cert.as_ref())?;
+    let mut uris = Vec::new();
+    let mut dns_names = Vec::new();
+    let (not_before, not_after) =
+        parse_cert_fields(cert.as_ref(), &mut |u| uris.push(u.to_owned()), &mut |d| dns_names.push(d.to_owned()))?;
+    Some(CertInfo { not_before, not_after, uris, dns_names })
+}
+
+/// Zero-allocation DER parser yielding validated URI and DNS SAN slices alongside validity times.
+pub(crate) fn parse_cert_fields<'a>(
+    der: &'a [u8],
+    on_uri: &mut impl FnMut(&'a str),
+    on_dns: &mut impl FnMut(&'a str),
+) -> Option<(Option<SystemTime>, Option<SystemTime>)> {
+    let (tag, cert_body, rest) = read_tlv(der)?;
     if tag != 0x30 || !rest.is_empty() {
         return None;
     }
@@ -89,31 +102,51 @@ pub fn parse_cert_info(cert: &CertificateDer<'_>) -> Option<CertInfo> {
         tbs = next;
     }
 
-    let mut uris = Vec::new();
-    let mut dns_names = Vec::new();
-
     // Optional issuerUniqueID [1], subjectUniqueID [2], extensions [3]
     while !tbs.is_empty() {
         let (t, val, next) = read_tlv(tbs)?;
         tbs = next;
         if t == 0xa3 {
-            parse_extensions(val, &mut uris, &mut dns_names)?;
+            parse_extensions(val, on_uri, on_dns)?;
             break;
         }
     }
 
-    Some(CertInfo { not_before, not_after, uris, dns_names })
+    Some((not_before, not_after))
 }
 
 /// Extracts [`PeerAuth`] from a verified leaf certificate using default SAN precedence.
 pub(crate) fn peer_auth_from_cert(cert: &CertificateDer<'_>) -> PeerAuth {
-    match parse_cert_info(cert) {
-        Some(info) => PeerAuth { principal: info.primary_principal(), expires_at: info.not_after },
-        None => PeerAuth::default(),
-    }
+    let mut spiffe: Option<&str> = None;
+    let mut first_uri: Option<&str> = None;
+    let mut first_dns: Option<&str> = None;
+    let Some((_, not_after)) = parse_cert_fields(
+        cert.as_ref(),
+        &mut |u| {
+            if first_uri.is_none() {
+                first_uri = Some(u);
+            }
+            if spiffe.is_none() && u.starts_with("spiffe://") {
+                spiffe = Some(u);
+            }
+        },
+        &mut |d| {
+            if first_dns.is_none() {
+                first_dns = Some(d);
+            }
+        },
+    ) else {
+        return PeerAuth::default();
+    };
+    let principal = spiffe.or(first_uri).or(first_dns).map(PeerPrincipal::new);
+    PeerAuth { principal, expires_at: not_after }
 }
 
-fn parse_extensions(input: &[u8], uris: &mut Vec<String>, dns_names: &mut Vec<String>) -> Option<()> {
+fn parse_extensions<'a>(
+    input: &'a [u8],
+    on_uri: &mut impl FnMut(&'a str),
+    on_dns: &mut impl FnMut(&'a str),
+) -> Option<()> {
     let (seq_tag, mut exts, rest) = read_tlv(input)?;
     if seq_tag != 0x30 || !rest.is_empty() {
         return None;
@@ -138,13 +171,13 @@ fn parse_extensions(input: &[u8], uris: &mut Vec<String>, dns_names: &mut Vec<St
             return None;
         }
         if oid == OID_SUBJECT_ALT_NAME {
-            parse_san(octets, uris, dns_names)?;
+            parse_san(octets, on_uri, on_dns)?;
         }
     }
     Some(())
 }
 
-fn parse_san(octets: &[u8], uris: &mut Vec<String>, dns_names: &mut Vec<String>) -> Option<()> {
+fn parse_san<'a>(octets: &'a [u8], on_uri: &mut impl FnMut(&'a str), on_dns: &mut impl FnMut(&'a str)) -> Option<()> {
     let (seq_tag, mut names, rest) = read_tlv(octets)?;
     if seq_tag != 0x30 || !rest.is_empty() {
         return None;
@@ -155,20 +188,22 @@ fn parse_san(octets: &[u8], uris: &mut Vec<String>, dns_names: &mut Vec<String>)
         match tag {
             // [2] dNSName (IA5String)
             0x82 => {
-                if let Ok(s) = std::str::from_utf8(value)
-                    && !s.is_empty()
+                if !value.is_empty()
+                    && value.len() <= axon::MAX_NAME
+                    && let Ok(s) = std::str::from_utf8(value)
                     && axon::valid_text(s, axon::MAX_NAME)
                 {
-                    dns_names.push(s.to_owned());
+                    on_dns(s);
                 }
             }
             // [6] uniformResourceIdentifier (IA5String)
             0x86 => {
-                if let Ok(s) = std::str::from_utf8(value)
-                    && !s.is_empty()
+                if !value.is_empty()
+                    && value.len() <= axon::MAX_NAME
+                    && let Ok(s) = std::str::from_utf8(value)
                     && axon::valid_text(s, axon::MAX_NAME)
                 {
-                    uris.push(s.to_owned());
+                    on_uri(s);
                 }
             }
             _ => {}
@@ -178,18 +213,27 @@ fn parse_san(octets: &[u8], uris: &mut Vec<String>, dns_names: &mut Vec<String>)
 }
 
 /// Reads one DER TLV element `(tag, value_slice, remaining_slice)`.
+#[inline]
 fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, rest) = input.split_first()?;
     let (&len_byte, rest) = rest.split_first()?;
-    let (len, rest) = if len_byte & 0x80 == 0 {
+    let (len, rest) = if len_byte < 0x80 {
         (usize::from(len_byte), rest)
-    } else {
-        let num_bytes = usize::from(len_byte & 0x7f);
-        if num_bytes == 0 || num_bytes > 4 || rest.len() < num_bytes {
+    } else if len_byte == 0x81 {
+        let (&b0, rest) = rest.split_first()?;
+        if b0 < 0x80 {
             return None;
         }
-        // Reject non-minimal DER lengths (leading zero byte or < 128 in long form).
-        if rest[0] == 0 {
+        (usize::from(b0), rest)
+    } else if len_byte == 0x82 {
+        let (&[b0, b1], rest) = rest.split_first_chunk::<2>()?;
+        if b0 == 0 {
+            return None;
+        }
+        (((b0 as usize) << 8) | (b1 as usize), rest)
+    } else {
+        let num_bytes = usize::from(len_byte & 0x7f);
+        if num_bytes == 0 || num_bytes > 4 || rest.len() < num_bytes || rest[0] == 0 {
             return None;
         }
         let mut len = 0usize;
@@ -205,39 +249,45 @@ fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, value, tail))
 }
 
-fn parse_two_digits(bytes: &[u8]) -> Option<u32> {
-    let a = bytes.first()?.checked_sub(b'0').filter(|&d| d <= 9)?;
-    let b = bytes.get(1)?.checked_sub(b'0').filter(|&d| d <= 9)?;
-    Some(u32::from(a) * 10 + u32::from(b))
+#[inline]
+fn parse_two_digits_pair(a: u8, b: u8) -> Option<u32> {
+    let da = a.wrapping_sub(b'0');
+    let db = b.wrapping_sub(b'0');
+    if da <= 9 && db <= 9 { Some(u32::from(da) * 10 + u32::from(db)) } else { None }
 }
 
+#[inline]
 fn parse_time(tag: u8, bytes: &[u8]) -> Option<SystemTime> {
-    let (year, rest): (i64, &[u8]) = match tag {
+    let (year, &[m0, m1, d0, d1, h0, h1, n0, n1, s0, s1]): (i64, &[u8; 10]) = match tag {
         // UTCTime: YYMMDDHHMMSSZ
         0x17 => {
-            if bytes.len() != 13 || bytes[12] != b'Z' {
+            let &[y0, y1, ref rest @ .., z] = bytes else { return None };
+            if z != b'Z' {
                 return None;
             }
-            let yy = parse_two_digits(&bytes[0..2])? as i64;
+            let rest: &[u8; 10] = rest.try_into().ok()?;
+            let yy = parse_two_digits_pair(y0, y1)? as i64;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            (year, &bytes[2..12])
+            (year, rest)
         }
         // GeneralizedTime: YYYYMMDDHHMMSS[.frac]Z
         0x18 => {
-            if bytes.len() < 15 || *bytes.last()? != b'Z' {
+            if bytes.len() < 15 || bytes[bytes.len() - 1] != b'Z' {
                 return None;
             }
-            let hi = parse_two_digits(&bytes[0..2])? as i64;
-            let lo = parse_two_digits(&bytes[2..4])? as i64;
-            (hi * 100 + lo, &bytes[4..14])
+            let &[y0, y1, y2, y3, ..] = bytes else { return None };
+            let rest: &[u8; 10] = bytes[4..14].try_into().ok()?;
+            let hi = parse_two_digits_pair(y0, y1)? as i64;
+            let lo = parse_two_digits_pair(y2, y3)? as i64;
+            (hi * 100 + lo, rest)
         }
         _ => return None,
     };
-    let month = parse_two_digits(&rest[0..2])?;
-    let day = parse_two_digits(&rest[2..4])?;
-    let hour = parse_two_digits(&rest[4..6])?;
-    let minute = parse_two_digits(&rest[6..8])?;
-    let second = parse_two_digits(&rest[8..10])?;
+    let month = parse_two_digits_pair(m0, m1)?;
+    let day = parse_two_digits_pair(d0, d1)?;
+    let hour = parse_two_digits_pair(h0, h1)?;
+    let minute = parse_two_digits_pair(n0, n1)?;
+    let second = parse_two_digits_pair(s0, s1)?;
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour >= 24 || minute >= 60 || second > 60 {
         return None;
     }
@@ -252,6 +302,7 @@ fn parse_time(tag: u8, bytes: &[u8]) -> Option<SystemTime> {
 }
 
 /// Converts a proleptic Gregorian date to days since 1970-01-01.
+#[inline]
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);

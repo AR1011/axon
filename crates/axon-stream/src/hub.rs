@@ -13,7 +13,7 @@ use axon::IdHash;
 use crate::disk::DiskError;
 use crate::recovery::{
     CompactLimits, Cursor, MemoryState, Payload, ReadBounds, RecoveryError, RecoverySource, SequencedBatch, Snapshot,
-    StreamKey, compacted, keyed_key_slice,
+    StreamKey, compacted, key_prefix, keyed_key_slice,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,12 +616,12 @@ impl Stream {
         }
         let DeliveryPolicy::Compacted(limits) = self.policy else { return };
         if let Some(state) = &mut self.state {
-            if state.apply(batch.records(), &mut |_| Ok(())).is_err() {
+            if !state.apply_no_rollback(batch.records()) {
                 self.state = None;
             }
         } else if batch.first() == 1 {
             let mut state = MemoryState::new(limits);
-            if state.apply(batch.records(), &mut |_| Ok(())).is_ok() {
+            if state.apply_no_rollback(batch.records()) {
                 self.state = Some(state);
             }
         }
@@ -771,6 +771,7 @@ struct Subs {
     hot: Vec<Option<SubHot>>,
     cold: Vec<Option<SubCold>>,
     free: Vec<u32>,
+    free_rest: Vec<VecDeque<StreamEvent>>,
     len: usize,
     base: u64,
     direct: Vec<u32>,
@@ -786,11 +787,25 @@ impl Subs {
             hot: Vec::new(),
             cold: Vec::new(),
             free: Vec::new(),
+            free_rest: Vec::new(),
             len: 0,
             base: 1,
             direct: Vec::new(),
             direct_live: 0,
             overflow: HashMap::default(),
+        }
+    }
+
+    #[inline]
+    fn take_rest(&mut self) -> VecDeque<StreamEvent> {
+        self.free_rest.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    fn recycle_rest(&mut self, mut rest: VecDeque<StreamEvent>) {
+        rest.clear();
+        if rest.capacity() > 0 && rest.capacity() <= 64 && self.free_rest.len() < 64 {
+            self.free_rest.push(rest);
         }
     }
 
@@ -911,7 +926,9 @@ impl Subs {
             self.direct.clear();
         }
         let h = self.hot[slot as usize].take()?;
-        let c = self.cold[slot as usize].take()?;
+        let mut c = self.cold[slot as usize].take()?;
+        let rest = std::mem::take(&mut c.rest);
+        self.recycle_rest(rest);
         Some((h, c))
     }
 
@@ -1264,37 +1281,72 @@ impl SubMut<'_> {
                 Ok(())
             }
             SlowConsumerPolicy::CoalesceByKey => {
-                let old_front = self.hot.front.take();
-                let old_rest = std::mem::take(&mut self.cold.rest);
-                self.hot.flags &= !FLAG_HAS_REST;
-                let mut folded: BTreeMap<Payload, Payload> = BTreeMap::new();
-                let mut fold_record = |record: &Payload| {
-                    if let Some(key) = keyed_key_slice(record) {
-                        let klen = key.len();
-                        folded.insert(record.slice(2..2 + klen), record.clone());
-                    }
-                };
-                for event in old_front.into_iter().chain(old_rest) {
-                    if event.charge().is_some() {
-                        self.release(&event, total);
-                        match &event {
-                            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => {
-                                b.records().iter().for_each(&mut fold_record);
-                            }
-                            StreamEvent::Snapshot(s) => {
-                                s.records().iter().for_each(&mut fold_record);
-                            }
-                            _ => {}
+                let mut old_front = self.hot.front.take();
+                let mut control: Vec<StreamEvent> = Vec::new();
+                let mut fast_ok = false;
+                if let Some(ev) = &old_front
+                    && let Some((b, r)) = ev.charge()
+                {
+                    self.hot.usage.bytes -= b;
+                    self.hot.usage.records -= r;
+                    self.hot.usage.events -= 1;
+                    total.bytes -= b;
+                    total.records -= r;
+                    fast_ok = matches!(ev, StreamEvent::Snapshot(_));
+                }
+                for ev in &self.cold.rest {
+                    if let Some((b, r)) = ev.charge() {
+                        self.hot.usage.bytes -= b;
+                        self.hot.usage.records -= r;
+                        self.hot.usage.events -= 1;
+                        total.bytes -= b;
+                        total.records -= r;
+                        if matches!(ev, StreamEvent::Snapshot(_)) {
+                            fast_ok = false;
                         }
-                    } else {
-                        self.queue_push_back(event);
                     }
                 }
-                batch.records().iter().for_each(&mut fold_record);
+                // Fastest path: update the uniquely-owned front Snapshot in place when all incoming keys exist in it.
+                let mut reused_snap: Option<Snapshot> = None;
+                if fast_ok
+                    && let Some(StreamEvent::Snapshot(snap)) = old_front.as_mut()
+                    && let Some(new_bytes) = coalesce_update_in_place(snap, &self.cold.rest, batch.records())
+                {
+                    snap.set_meta(batch.cursor(), new_bytes);
+                    if let Some(StreamEvent::Snapshot(snap)) = old_front.take() {
+                        reused_snap = Some(snap);
+                    }
+                }
+                let snapshot = match reused_snap {
+                    Some(snap) => snap,
+                    None => {
+                        let built = if fast_ok && let Some(StreamEvent::Snapshot(s)) = old_front.as_ref() {
+                            coalesce_merge_sorted(s.records(), &self.cold.rest, batch.records())
+                        } else {
+                            None
+                        };
+                        let (records_arc, snap_bytes) = built
+                            .unwrap_or_else(|| coalesce_fold_all(old_front.as_ref(), &self.cold.rest, batch.records()));
+                        Snapshot::from_arc_parts_sorted(batch.cursor(), records_arc, snap_bytes)
+                    }
+                };
+                // Preserve any control events while reusing `self.cold.rest`'s allocation.
+                if let Some(ev) = old_front
+                    && ev.charge().is_none()
+                {
+                    control.push(ev);
+                }
+                for ev in self.cold.rest.drain(..) {
+                    if ev.charge().is_none() {
+                        control.push(ev);
+                    }
+                }
+                self.hot.flags &= !FLAG_HAS_REST;
+                for ev in control {
+                    self.queue_push_back(ev);
+                }
                 self.hot.tail = 0;
                 self.set_phase(Phase::Live);
-                let records: Vec<Payload> = folded.into_values().collect();
-                let snapshot = Snapshot::new(batch.cursor(), records);
                 let snap_bytes = snapshot.bytes();
                 match self.fits(snap_bytes, 0, total, hub) {
                     (true, true) => {
@@ -1323,6 +1375,281 @@ impl SubMut<'_> {
         self.hot.terminal = Some(Terminal::from_event(terminal));
         self.set_phase(Phase::Done);
     }
+}
+
+/// Updates a uniquely-owned sorted `Snapshot` in place when every incoming keyed record updates a key
+/// already present in the snapshot. Returns the updated snapshot byte size on success, or `None` if a new
+/// key was introduced or the snapshot is shared/unsorted.
+fn coalesce_update_in_place(snap: &mut Snapshot, rest: &VecDeque<StreamEvent>, incoming: &[Payload]) -> Option<usize> {
+    if !snap.is_sorted_unique() {
+        return None;
+    }
+    let prev_bytes = snap.bytes();
+    let slice = Arc::get_mut(snap.records_arc_mut())?;
+    if slice.is_empty() {
+        return None;
+    }
+    let mut new_cap = incoming.len();
+    for ev in rest {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => new_cap += b.records().len(),
+            _ => {}
+        }
+    }
+    if new_cap == 0 {
+        return Some(prev_bytes);
+    }
+    // Verify keys exist and record `(target_index, &Payload)` before mutating `slice`, so any miss leaves `snap` untouched.
+    let dummy = incoming.first().or_else(|| {
+        rest.iter().find_map(|ev| match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => b.records().first(),
+            _ => None,
+        })
+    })?;
+    let mut updates_stack = [(0usize, dummy); 64];
+    let mut updates_heap: Vec<(usize, &Payload)> = Vec::new();
+    let use_stack = new_cap <= updates_stack.len();
+    if !use_stack {
+        updates_heap.reserve(new_cap);
+    }
+    let mut updates_len = 0usize;
+    // Safe: `snap.is_sorted_unique()` guarantees every record in `slice` was validated by `keyed_key_slice` and sorted.
+    let find_pos = |slice: &[Payload], key: &[u8]| -> Option<usize> {
+        slice
+            .binary_search_by(|r| {
+                let l = u16::from_be_bytes([r[0], r[1]]) as usize;
+                r[2..2 + l].cmp(key)
+            })
+            .ok()
+    };
+    for ev in rest {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => {
+                for rec in b.records() {
+                    if let Some(key) = keyed_key_slice(rec) {
+                        let pos = find_pos(slice, key)?;
+                        if use_stack {
+                            updates_stack[updates_len] = (pos, rec);
+                            updates_len += 1;
+                        } else {
+                            updates_heap.push((pos, rec));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for rec in incoming {
+        if let Some(key) = keyed_key_slice(rec) {
+            let pos = find_pos(slice, key)?;
+            if use_stack {
+                updates_stack[updates_len] = (pos, rec);
+                updates_len += 1;
+            } else {
+                updates_heap.push((pos, rec));
+            }
+        }
+    }
+    let updates: &[(usize, &Payload)] = if use_stack { &updates_stack[..updates_len] } else { &updates_heap };
+    let mut bytes = prev_bytes;
+    for &(pos, rec) in updates {
+        let old_len = slice[pos].len();
+        let new_len = rec.len();
+        bytes = bytes + new_len - old_len;
+        slice[pos] = rec.clone();
+    }
+    Some(bytes)
+}
+
+#[inline]
+fn dedup_sorted_entries<'a>(entries: &mut [(u64, &'a [u8], u32, &'a Payload)]) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)).then_with(|| a.2.cmp(&b.2)));
+    let mut write = 0usize;
+    for read in 1..entries.len() {
+        if entries[write].0 == entries[read].0 && entries[write].1 == entries[read].1 {
+            // Later order wins for duplicate keys.
+            entries[write] = entries[read];
+        } else {
+            write += 1;
+            entries[write] = entries[read];
+        }
+    }
+    write + 1
+}
+
+/// Fast path for `CoalesceByKey` when the front event is already a sorted unique-key `Snapshot`:
+/// sorts only the new batch records and performs a linear merge without `BTreeMap` or `Bytes::slice`.
+fn coalesce_merge_sorted<'a>(
+    base_recs: &'a [Payload],
+    rest: &'a VecDeque<StreamEvent>,
+    incoming: &'a [Payload],
+) -> Option<(Arc<[Payload]>, usize)> {
+    let mut new_cap = incoming.len();
+    for ev in rest {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => new_cap += b.records().len(),
+            _ => {}
+        }
+    }
+    let dummy = incoming.first().or_else(|| base_recs.first())?;
+    let mut new_stack = [(0u64, &[][..], 0u32, dummy); 64];
+    let mut new_heap: Vec<(u64, &'a [u8], u32, &'a Payload)> = Vec::new();
+    let use_stack = new_cap <= new_stack.len();
+    if !use_stack {
+        new_heap.reserve(new_cap);
+    }
+    let mut new_len = 0usize;
+    let mut order = 0u32;
+    let mut push_rec = |rec: &'a Payload| {
+        if let Some(key) = keyed_key_slice(rec) {
+            let item = (key_prefix(key), key, order, rec);
+            order += 1;
+            if use_stack {
+                new_stack[new_len] = item;
+                new_len += 1;
+            } else {
+                new_heap.push(item);
+            }
+        }
+    };
+    for ev in rest {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => {
+                for rec in b.records() {
+                    push_rec(rec);
+                }
+            }
+            _ => {}
+        }
+    }
+    for rec in incoming {
+        push_rec(rec);
+    }
+    let new_slice: &[(u64, &[u8], u32, &Payload)] = if use_stack {
+        let n = dedup_sorted_entries(&mut new_stack[..new_len]);
+        &new_stack[..n]
+    } else {
+        let n = dedup_sorted_entries(&mut new_heap);
+        &new_heap[..n]
+    };
+
+    let max_out = base_recs.len() + new_slice.len();
+    let mut out_stack = [dummy; 128];
+    let mut out_heap: Vec<&Payload> = Vec::new();
+    let use_out_stack = max_out <= out_stack.len();
+    if !use_out_stack {
+        out_heap.reserve(max_out);
+    }
+    let mut out_len = 0usize;
+    let mut snap_bytes = 0usize;
+    let mut prev_base_key: Option<&[u8]> = None;
+    let (mut bi, mut ni) = (0usize, 0usize);
+
+    while bi < base_recs.len() && ni < new_slice.len() {
+        let b_rec = &base_recs[bi];
+        let b_key = keyed_key_slice(b_rec)?;
+        if let Some(prev) = prev_base_key
+            && b_key <= prev
+        {
+            return None;
+        }
+        let n_key = new_slice[ni].1;
+        let chosen = match b_key.cmp(n_key) {
+            std::cmp::Ordering::Less => {
+                prev_base_key = Some(b_key);
+                bi += 1;
+                b_rec
+            }
+            std::cmp::Ordering::Equal => {
+                prev_base_key = Some(b_key);
+                bi += 1;
+                let r = new_slice[ni].3;
+                ni += 1;
+                r
+            }
+            std::cmp::Ordering::Greater => {
+                let r = new_slice[ni].3;
+                ni += 1;
+                r
+            }
+        };
+        snap_bytes += 4 + chosen.len();
+        if use_out_stack {
+            out_stack[out_len] = chosen;
+            out_len += 1;
+        } else {
+            out_heap.push(chosen);
+        }
+    }
+    while bi < base_recs.len() {
+        let b_rec = &base_recs[bi];
+        let b_key = keyed_key_slice(b_rec)?;
+        if let Some(prev) = prev_base_key
+            && b_key <= prev
+        {
+            return None;
+        }
+        prev_base_key = Some(b_key);
+        bi += 1;
+        snap_bytes += 4 + b_rec.len();
+        if use_out_stack {
+            out_stack[out_len] = b_rec;
+            out_len += 1;
+        } else {
+            out_heap.push(b_rec);
+        }
+    }
+    while ni < new_slice.len() {
+        let r = new_slice[ni].3;
+        ni += 1;
+        snap_bytes += 4 + r.len();
+        if use_out_stack {
+            out_stack[out_len] = r;
+            out_len += 1;
+        } else {
+            out_heap.push(r);
+        }
+    }
+    let out_slice: &[&Payload] = if use_out_stack { &out_stack[..out_len] } else { &out_heap };
+    let records_arc = Arc::from_iter(out_slice.iter().map(|r| (*r).clone()));
+    Some((records_arc, snap_bytes))
+}
+
+/// General `CoalesceByKey` fold over arbitrary queued events and the incoming batch without `BTreeMap` or `Bytes::slice`.
+fn coalesce_fold_all<'a>(
+    old_front: Option<&'a StreamEvent>,
+    rest: &'a VecDeque<StreamEvent>,
+    incoming: &'a [Payload],
+) -> (Arc<[Payload]>, usize) {
+    let mut entries: Vec<(u64, &'a [u8], u32, &'a Payload)> = Vec::with_capacity(64);
+    let mut order = 0u32;
+    let mut push_slice = |recs: &'a [Payload]| {
+        for rec in recs {
+            if let Some(key) = keyed_key_slice(rec) {
+                entries.push((key_prefix(key), key, order, rec));
+                order += 1;
+            }
+        }
+    };
+    for ev in old_front.into_iter().chain(rest.iter()) {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => push_slice(b.records()),
+            StreamEvent::Snapshot(s) => push_slice(s.records()),
+            _ => {}
+        }
+    }
+    push_slice(incoming);
+    let n = dedup_sorted_entries(&mut entries);
+    let mut snap_bytes = 0usize;
+    for &(_, _, _, r) in &entries[..n] {
+        snap_bytes += 4 + r.len();
+    }
+    let records_arc = Arc::from_iter(entries[..n].iter().map(|&(_, _, _, r)| r.clone()));
+    (records_arc, snap_bytes)
 }
 
 /// Local subscriptions plus session interests per key. The keys of the `watched` namespaces whose demand starts or ends
@@ -1368,24 +1695,25 @@ impl Demand {
     }
 }
 
-/// What a publish is checked for once it is allowed, before it takes positions: its stream, and the cursor it follows.
+/// What a publish is checked for once it is allowed, before it takes positions: its stream, cursor, and byte count.
 fn publishable<'s>(
     limits: &HubLimits,
     streams: &'s mut HashMap<StreamKey, Stream, IdHash>,
     key: &StreamKey,
     records: &[Payload],
-) -> Result<(&'s mut Stream, Cursor), StreamError> {
+) -> Result<(&'s mut Stream, Cursor, usize), StreamError> {
     let bytes = records.iter().try_fold(0usize, |sum, r| sum.checked_add(r.len()));
-    if records.len() > limits.max_batch_records || bytes.is_none_or(|b| b > limits.max_batch_bytes) {
+    let Some(bytes) = bytes.filter(|&b| records.len() <= limits.max_batch_records && b <= limits.max_batch_bytes)
+    else {
         return Err(StreamError::LimitExceeded);
-    }
+    };
     let stream = streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
     let cursor = stream.cursor.ok_or(StreamError::InvalidOptions)?;
     if records.is_empty() || (stream.policy == DeliveryPolicy::ReplaceableState && records.len() != 1) {
         return Err(RecoveryError::InvalidBatch.into());
     }
     cursor.sequence.checked_add(records.len() as u64).ok_or(RecoveryError::PositionOverflow)?;
-    Ok((stream, cursor))
+    Ok((stream, cursor, bytes))
 }
 
 /// Moves the stream's cursor to the batch and offers it to each subscriber.
@@ -1423,6 +1751,7 @@ fn deliver(
     let mut rem_records = limits.max_queued_records.saturating_sub(total.records);
     let mut fast_delivered = 0usize;
     let mut any_ended = false;
+    const FAST_QUEUED_MASK: u8 = FLAG_LIVE | FLAG_UNPLACED | FLAG_HAS_INFLIGHT | FLAG_HAS_AT;
     for &slot in &stream.subscribers {
         let hot = subs.hot_mut(slot).expect("subscribers are live subscriptions");
         if (hot.flags & FAST_DELIVER_MASK) == FAST_DELIVER_WANT
@@ -1440,6 +1769,30 @@ fn deliver(
             hot.usage.records = records;
             hot.usage.events = 1;
             hot.front = Some(StreamEvent::Batch(batch.clone()));
+            fast_delivered += 1;
+            if !all_global_fit {
+                rem_bytes -= bytes;
+                rem_records -= records;
+            }
+            continue;
+        }
+        if (hot.flags & FAST_QUEUED_MASK) == FAST_DELIVER_WANT
+            && hot.front.is_some()
+            && hot.at_gen == from.generation
+            && hot.at_seq == from.sequence
+            && hot.usage.events < hot.limits.max_events
+            && hot.usage.bytes + bytes <= hot.limits.max_bytes
+            && hot.usage.records + records <= hot.limits.max_records
+            && (all_global_fit || (bytes <= rem_bytes && records <= rem_records))
+        {
+            let sub = subs.slot_mut(slot).expect("subscribers are live subscriptions");
+            sub.hot.at_gen = next.generation;
+            sub.hot.at_seq = next.sequence;
+            sub.hot.usage.bytes += bytes;
+            sub.hot.usage.records += records;
+            sub.hot.usage.events += 1;
+            sub.cold.rest.push_back(StreamEvent::Batch(batch.clone()));
+            sub.hot.flags |= FLAG_HAS_REST;
             fast_delivered += 1;
             if !all_global_fit {
                 rem_bytes -= bytes;
@@ -1491,8 +1844,8 @@ pub struct StreamHub<A = AllowAll> {
     limits: HubLimits,
     // Ordered: iterated while it changes demand, so a run stays reproducible.
     sessions: BTreeMap<Arc<str>, Session>,
-    /// Fast pointer-identity cache for the primary session (e.g., the node's local publisher session).
-    cached_session: Option<(Arc<str>, u128)>,
+    /// Fast pointer-identity cache for up to two active sessions (e.g., local publisher and primary subscriber).
+    cached_sessions: [Option<(Arc<str>, u128)>; 2],
     streams: HashMap<StreamKey, Stream, IdHash>,
     subs: Subs,
     demand: Demand,
@@ -1533,7 +1886,7 @@ impl<A: Authorizer> StreamHub<A> {
             peer_principals: BTreeMap::new(),
             limits,
             sessions: BTreeMap::new(),
-            cached_session: None,
+            cached_sessions: [None, None],
             streams: HashMap::default(),
             subs: Subs::new(),
             demand: Demand::default(),
@@ -1579,6 +1932,12 @@ impl<A: Authorizer> StreamHub<A> {
         self
     }
 
+    /// Whether any watched namespace has keys whose demand crossed zero since the last `take_crossed`.
+    #[inline]
+    pub(crate) fn has_crossed(&self) -> bool {
+        !self.demand.crossed.is_empty()
+    }
+
     /// The keys of the watched namespaces whose demand started or ended since the last call.
     pub(crate) fn take_crossed(&mut self) -> BTreeSet<StreamKey> {
         std::mem::take(&mut self.demand.crossed)
@@ -1605,11 +1964,13 @@ impl<A: Authorizer> StreamHub<A> {
 
     #[inline]
     fn has_session(&self, peer: &PeerId) -> bool {
-        if let Some((node, incarnation)) = &self.cached_session
-            && *incarnation == peer.incarnation
-            && Arc::ptr_eq(node, &peer.node)
-        {
-            return true;
+        for slot in &self.cached_sessions {
+            if let Some((node, incarnation)) = slot
+                && *incarnation == peer.incarnation
+                && Arc::ptr_eq(node, &peer.node)
+            {
+                return true;
+            }
         }
         self.sessions.get(&peer.node).is_some_and(|s| s.incarnation == peer.incarnation)
     }
@@ -1629,7 +1990,8 @@ impl<A: Authorizer> StreamHub<A> {
     /// Checks whether `peer` (without requiring an active session) is permitted `access` to `key`.
     #[inline]
     pub(crate) fn check_peer(&self, peer: &PeerId, key: &StreamKey, access: Access) -> bool {
-        let principal = self.peer_principals.get(&peer.node).map(Arc::as_ref);
+        let principal =
+            if self.peer_principals.is_empty() { None } else { self.peer_principals.get(&peer.node).map(Arc::as_ref) };
         self.authorizer.authorize_principal(peer, principal, key, access)
     }
 
@@ -1704,8 +2066,10 @@ impl<A: Authorizer> StreamHub<A> {
 
     fn close_session(&mut self, peer: &str, reason: EndReason) {
         let Some(session) = self.sessions.remove(peer) else { return };
-        if self.cached_session.as_ref().is_some_and(|(node, _)| &**node == peer) {
-            self.cached_session = None;
+        for slot in &mut self.cached_sessions {
+            if slot.as_ref().is_some_and(|(node, _)| &**node == peer) {
+                *slot = None;
+            }
         }
         self.terminate_where(StreamEvent::End(reason), |_, c| *c.peer.node == *peer);
         for key in &session.interests {
@@ -1728,8 +2092,11 @@ impl<A: Authorizer> StreamHub<A> {
         }
         let session = Session { incarnation: peer.incarnation, revision: 0, interests: BTreeSet::new() };
         self.sessions.insert(peer.node.clone(), session);
-        if self.cached_session.is_none() {
-            self.cached_session = Some((peer.node.clone(), peer.incarnation));
+        for slot in &mut self.cached_sessions {
+            if slot.is_none() {
+                *slot = Some((peer.node.clone(), peer.incarnation));
+                break;
+            }
         }
         Ok(())
     }
@@ -2144,7 +2511,47 @@ impl<A: Authorizer> StreamHub<A> {
         key: &StreamKey,
         records: Vec<Payload>,
     ) -> Result<SequencedBatch, PublishError<Vec<Payload>>> {
-        self.publish_admitted(publisher, key, records, None, |_, _| Ok(()))
+        self.publish_unadmitted(publisher, key, records, None).map(|(batch, _)| batch)
+    }
+
+    /// Fast path for [`publish_admitted`](Self::publish_admitted) when no external admission check can reject
+    /// the batch, returning both the batch and the new compacted state byte size (if any).
+    pub(crate) fn publish_unadmitted(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        records: Vec<Payload>,
+        trace: Option<axon::TraceContext>,
+    ) -> Result<(SequencedBatch, Option<usize>), PublishError<Vec<Payload>>> {
+        let allowed = self.allowed(publisher, key, Access::Publish);
+        let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
+        let checked = match allowed {
+            Ok(()) => publishable(limits, streams, key, &records),
+            Err(error) => Err(error),
+        };
+        let admitted = checked.and_then(|(stream, cursor, bytes)| {
+            let state_bytes = match &mut stream.state {
+                Some(state) => {
+                    state.apply_unadmitted(&records)?;
+                    Some(state.bytes())
+                }
+                None => None,
+            };
+            Ok((stream, cursor, bytes, state_bytes))
+        });
+        let (stream, cursor, bytes, state_bytes) = match admitted {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                self.count_rejected(&error);
+                return Err(PublishError { error, returned: records });
+            }
+        };
+        let batch =
+            SequencedBatch::from_arc_parts(cursor.generation, cursor.sequence + 1, records.into(), bytes, trace)
+                .expect("validated above");
+        deliver(stream, subs, total, limits, stats, ns_stats, demand, key, &batch);
+        self.check();
+        Ok((batch, state_bytes))
     }
 
     /// [`publish`](Self::publish), with the trace the batch carries to its subscribers, once the batch has passed
@@ -2166,7 +2573,7 @@ impl<A: Authorizer> StreamHub<A> {
             Err(error) => Err(error),
         };
         // A compacted state takes the batch only once `admit` has, which the rate is taken in, last.
-        let admitted = checked.and_then(|(stream, cursor)| {
+        let admitted = checked.and_then(|(stream, cursor, bytes)| {
             match &mut stream.state {
                 Some(state) => {
                     let mut admit = Some(admit);
@@ -2174,18 +2581,18 @@ impl<A: Authorizer> StreamHub<A> {
                 }
                 None => admit(&records, None)?,
             }
-            Ok((stream, cursor))
+            Ok((stream, cursor, bytes))
         });
-        let (stream, cursor) = match admitted {
+        let (stream, cursor, bytes) = match admitted {
             Ok(admitted) => admitted,
             Err(error) => {
                 self.count_rejected(&error);
                 return Err(PublishError { error, returned: records });
             }
         };
-        let batch = SequencedBatch::new(cursor.generation, cursor.sequence + 1, records)
-            .expect("validated above")
-            .traced(trace);
+        let batch =
+            SequencedBatch::from_arc_parts(cursor.generation, cursor.sequence + 1, records.into(), bytes, trace)
+                .expect("validated above");
         deliver(stream, subs, total, limits, stats, ns_stats, demand, key, &batch);
         self.check();
         Ok(batch)
@@ -2336,34 +2743,39 @@ impl<A: Authorizer> StreamHub<A> {
         source: Option<Arc<dyn RecoverySource>>,
         follow: bool,
     ) -> Result<u64, StreamError> {
-        self.allowed(peer, key, Access::Subscribe)?;
+        if !self.has_session(peer) {
+            return Err(StreamError::StaleSession);
+        }
+        if !self.check_peer(peer, key, Access::Subscribe) {
+            return Err(StreamError::Forbidden);
+        }
         // Admitted as `After`, then followed from the position it reaches.
         let (asked, one_generation) =
             (options.start.upstream(), matches!(options.start, StartPosition::FollowAfter(_)));
-        if asked != StartPosition::Live {
-            self.allowed(peer, key, Access::Replay)?;
+        if asked != StartPosition::Live && !self.check_peer(peer, key, Access::Replay) {
+            return Err(StreamError::Forbidden);
         }
-        if asked == StartPosition::SnapshotThenLive {
-            self.allowed(peer, key, Access::Snapshot)?;
+        if asked == StartPosition::SnapshotThenLive && !self.check_peer(peer, key, Access::Snapshot) {
+            return Err(StreamError::Forbidden);
         }
         let l = options.limits;
         if l.max_bytes == 0 || l.max_records == 0 || l.max_events == 0 {
             return Err(StreamError::InvalidOptions);
         }
-        let stream = self.streams.get(key).ok_or(StreamError::UnknownStream)?;
-        if !options.slow_consumer.compatible_with(stream.policy) {
-            return Err(StreamError::InvalidOptions);
-        }
         if self.subs.len() >= self.limits.max_subscriptions
-            || (!self.demand.counts.contains_key(key) && self.demand.counts.len() >= self.limits.max_interest_keys)
+            || (self.demand.counts.len() >= self.limits.max_interest_keys && !self.demand.counts.contains_key(key))
         {
             return Err(StreamError::LimitExceeded);
         }
-        let counted = peer.node == self.counted;
+        let counted = !self.namespace_subs.is_empty() && peer.node == self.counted;
         if counted && self.namespace_subs.get(key.namespace()).is_some_and(|(max, held)| held >= max) {
             return Err(self.refuse(key, NamespaceLimit::Subscriptions, None));
         }
-        let stream = self.streams.get_mut(key).expect("checked above");
+        let Self { streams, subs, demand, total, limits, next_subscription, namespace_subs, .. } = self;
+        let stream = streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
+        if !options.slow_consumer.compatible_with(stream.policy) {
+            return Err(StreamError::InvalidOptions);
+        }
         let cut = stream.cursor;
         let ns_idx = stream.ns_idx;
         // A relay without a warm local compacted cache waits for the snapshot its parent sends.
@@ -2375,30 +2787,6 @@ impl<A: Authorizer> StreamHub<A> {
                 stream.relay && after.generation == cut.generation && after.sequence > cut.sequence
             }
             _ => false,
-        };
-        let mut hot = SubHot {
-            front: None,
-            at_gen: 0,
-            at_seq: 0,
-            usage: QueueUsage::default(),
-            limits: l,
-            tail: 0,
-            terminal: None,
-            flags: FLAG_LIVE,
-            ns_idx,
-        };
-        let mut cold = SubCold {
-            id: 0,
-            peer: peer.clone(),
-            key: key.clone(),
-            policy: options.slow_consumer,
-            rest: VecDeque::new(),
-            inflight: QueueUsage::default(),
-            phase: Phase::Live,
-            follow: follow || one_generation,
-            one_generation,
-            awaits_state: false,
-            held: None,
         };
         let mut snapshot = None;
         let from = match asked {
@@ -2414,7 +2802,7 @@ impl<A: Authorizer> StreamHub<A> {
             StartPosition::First => Some(0),
             StartPosition::SnapshotThenLive => {
                 let s = stream.snapshot().ok_or(RecoveryError::HistoryUnavailable)?;
-                if s.bytes() > l.max_bytes || self.total.bytes + s.bytes() > self.limits.max_queued_bytes {
+                if s.bytes() > l.max_bytes || total.bytes + s.bytes() > limits.max_queued_bytes {
                     return Err(StreamError::LimitExceeded);
                 }
                 let through = s.through().sequence;
@@ -2433,9 +2821,32 @@ impl<A: Authorizer> StreamHub<A> {
             }
             _ => None,
         };
-        let id = self.next_subscription;
-        self.next_subscription = id.checked_add(1).ok_or(StreamError::LimitExceeded)?;
-        cold.id = id;
+        let id = *next_subscription;
+        *next_subscription = id.checked_add(1).ok_or(StreamError::LimitExceeded)?;
+        let mut hot = SubHot {
+            front: None,
+            at_gen: 0,
+            at_seq: 0,
+            usage: QueueUsage::default(),
+            limits: l,
+            tail: 0,
+            terminal: None,
+            flags: FLAG_LIVE,
+            ns_idx,
+        };
+        let mut cold = SubCold {
+            id,
+            peer: peer.clone(),
+            key: key.clone(),
+            policy: options.slow_consumer,
+            rest: subs.take_rest(),
+            inflight: QueueUsage::default(),
+            phase: Phase::Live,
+            follow: follow || one_generation,
+            one_generation,
+            awaits_state: false,
+            held: None,
+        };
         // Nothing can fail from here on, so nothing charged below can leak.
         {
             let mut sub = SubMut { hot: &mut hot, cold: &mut cold };
@@ -2453,13 +2864,13 @@ impl<A: Authorizer> StreamHub<A> {
                     }
                 }
             } else {
-                sub.begin(start, snapshot, recovering, &mut self.total);
+                sub.begin(start, snapshot, recovering, total);
             }
         }
-        self.demand.add(key);
-        let slot = self.subs.insert(id, hot, cold);
-        self.streams.get_mut(key).expect("looked up above").subscribers.push(slot);
-        if let Some((_, held)) = self.namespace_subs.get_mut(key.namespace()).filter(|_| counted) {
+        demand.add(key);
+        let slot = subs.insert(id, hot, cold);
+        stream.subscribers.push(slot);
+        if counted && let Some((_, held)) = namespace_subs.get_mut(key.namespace()) {
             *held += 1;
         }
         self.check();
@@ -2758,6 +3169,48 @@ impl<A: Authorizer> StreamHub<A> {
     #[inline]
     pub fn poll(&mut self, id: u64) -> Option<StreamEvent> {
         self.take(id, false).map(|(event, _, _)| event)
+    }
+
+    /// Single-lookup fast path for multiplexed local polling when the subscription is live and not recovering.
+    /// Returns `Ok((event, has_more, open))` on the fast path, or `Err(())` when recovery or cleanup is required.
+    #[inline]
+    pub(crate) fn poll_mux_fast(&mut self, id: u64) -> Result<(Option<StreamEvent>, bool, bool), ()> {
+        let Some(slot) = self.subs.slot_of(id) else { return Ok((None, false, false)) };
+        let Some(hot) = self.subs.hot_mut(slot) else { return Ok((None, false, false)) };
+        if (hot.flags & (FLAG_RECOVERING | FLAG_DONE)) != 0 {
+            return Err(());
+        }
+        if hot.front.is_none() && hot.terminal.is_none() {
+            return Ok((None, false, true));
+        }
+        if (hot.flags & FAST_POLL_MASK) == 0
+            && hot.tail == 0
+            && let Some(event) = hot.front.take()
+        {
+            debug_assert_eq!(hot.usage, QueueUsage::of(&event));
+            if hot.usage.events != 0 {
+                let bytes = hot.usage.bytes;
+                let records = hot.usage.records;
+                let ns_idx = hot.ns_idx;
+                hot.usage = QueueUsage::default();
+                self.total.bytes -= bytes;
+                self.total.records -= records;
+                self.stats.delivered_bytes += bytes as u64;
+                self.stats.delivered_records += records as u64;
+                if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                    ns.delivered_bytes += bytes as u64;
+                    ns.delivered_records += records as u64;
+                }
+            }
+            let more = hot.terminal.is_some();
+            return Ok((Some(event), more, true));
+        }
+        let res = self.take_slot(slot, id, false);
+        let open = self.subs.contains_key(id);
+        Ok(match res {
+            Some((event, _, more)) => (Some(event), more, open),
+            None => (None, false, open),
+        })
     }
 
     /// Single-lookup fast path for local polling when the subscription is neither recovering nor ended.
@@ -3065,8 +3518,43 @@ impl<A: Authorizer> StreamHub<A> {
 
     /// Ends the subscription and frees its slot without the host reading the final event.
     pub fn forget(&mut self, id: u64) {
-        self.unsubscribe(id);
-        self.remove(id);
+        let Some(slot) = self.subs.slot_of(id) else { return };
+        let fast = self.subs.hot(slot).is_some_and(|hot| {
+            hot.terminal.is_none() && (hot.flags & (FLAG_RECOVERING | FLAG_HAS_INFLIGHT | FLAG_DONE)) == 0
+        });
+        if !fast {
+            self.unsubscribe(id);
+            self.remove(id);
+            return;
+        }
+        if let Some((hot, cold)) = self.subs.remove(id) {
+            let terminal = StreamEvent::End(EndReason::Unsubscribed);
+            self.stats.count(&terminal);
+            if let Some(ns) = self.ns_stats.get_mut(hot.ns_idx as usize) {
+                ns.count(&terminal);
+            }
+            self.total.bytes -= hot.usage.bytes;
+            self.total.records -= hot.usage.records;
+            let key = &cold.key;
+            self.demand.release(key);
+            if let Some(stream) = self.streams.get_mut(key) {
+                if let Some(pos) = stream.subscribers.iter().position(|&s| s == slot) {
+                    stream.subscribers.remove(pos);
+                }
+            } else if let Some(parked) = self.parked.get_mut(key) {
+                parked.retain(|s| *s != id);
+                if parked.is_empty() {
+                    self.parked.remove(key);
+                }
+            }
+            if !self.namespace_subs.is_empty()
+                && cold.peer.node == self.counted
+                && let Some((_, held)) = self.namespace_subs.get_mut(cold.key.namespace())
+            {
+                *held -= 1;
+            }
+            self.check();
+        }
     }
 
     fn remove(&mut self, id: u64) {

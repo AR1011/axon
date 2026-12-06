@@ -494,7 +494,30 @@ impl Inner {
             let out = act(&mut core);
             // A woken subscription is filled here, under the lock this call already holds, so its poll takes
             // only its own inbox: the subscribers one publish wakes do not queue on the core.
-            loop {
+            let mut small = [0u64; 8];
+            while core.has_wakes() {
+                if let Some(n) = core.take_local_wakes_small(&mut small) {
+                    let mut touched_core = false;
+                    let locals = self.locals.lock();
+                    for &id in &small[..n] {
+                        if let Some(target) = locals.get(&id) {
+                            let waker = match target {
+                                LocalTarget::Single(inbox) => {
+                                    touched_core = true;
+                                    inbox.lock().fill(&mut core, id)
+                                }
+                                LocalTarget::Mux(mux) => mux.lock().on_wake(id),
+                            };
+                            if let Some(waker) = waker {
+                                waker.wake();
+                            }
+                        }
+                    }
+                    if !touched_core {
+                        break;
+                    }
+                    continue;
+                }
                 let fresh = core.take_wakes();
                 if fresh.is_empty() {
                     break;
@@ -524,16 +547,18 @@ impl Inner {
         if queued {
             self.writes.notify_one();
         }
-        for wake in wakes {
-            match wake {
-                Wake::Reconcile => self.kick.notify_one(),
-                Wake::Demand(namespace) => {
-                    if let Some(waker) = self.demand.lock().get_mut(&namespace).and_then(Option::take) {
-                        waker.wake();
+        if !wakes.is_empty() {
+            for wake in wakes {
+                match wake {
+                    Wake::Reconcile => self.kick.notify_one(),
+                    Wake::Demand(namespace) => {
+                        if let Some(waker) = self.demand.lock().get_mut(&namespace).and_then(Option::take) {
+                            waker.wake();
+                        }
                     }
+                    Wake::Local(_) => {}
+                    Wake::Peer(node, lane) => self.pump(node, lane),
                 }
-                Wake::Local(_) => {}
-                Wake::Peer(node, lane) => self.pump(node, lane),
             }
         }
         out
@@ -1058,6 +1083,9 @@ impl StreamNode {
     /// succeeds. A refused batch is not written.
     pub fn publish(&self, key: &StreamKey, records: Vec<Payload>) -> Result<Cursor, PublishError<Vec<Payload>>> {
         let publish = |records: Vec<Payload>, trace| {
+            if self.0.quotas.is_none() {
+                return self.0.with(|core| core.publish_unrated(key, records, trace));
+            }
             let rated = |l: &NamespaceLimits| l.records_per_sec.or(l.bytes_per_sec).is_some();
             self.0.with(|core| {
                 let quota = self.0.quotas.as_ref().and_then(|q| Some((q, core.limits(key).filter(rated)?)));
@@ -1608,13 +1636,14 @@ struct MuxEntry {
 
 #[derive(Default)]
 struct MuxState {
-    subs: BTreeMap<u64, MuxEntry>,
+    subs: HashMap<u64, MuxEntry, IdHash>,
     ready: VecDeque<u64>,
     waker: Option<Waker>,
     closed: bool,
 }
 
 impl MuxState {
+    #[inline]
     fn on_wake(&mut self, id: u64) -> Option<Waker> {
         let entry = self.subs.get_mut(&id)?;
         if !entry.in_ready {
@@ -1673,7 +1702,12 @@ impl MuxHandle {
     pub fn unsubscribe_key(&self, key: &StreamKey) -> usize {
         let ids: Vec<u64> = {
             let mut state = self.state.lock();
-            let ids: Vec<u64> = state.subs.iter().filter(|(_, e)| e.key == *key).map(|(&id, _)| id).collect();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sorted immediately below so unsubscribe order is deterministic"
+            )]
+            let mut ids: Vec<u64> = state.subs.iter().filter(|(_, e)| e.key == *key).map(|(&id, _)| id).collect();
+            ids.sort_unstable();
             for &id in &ids {
                 state.subs.remove(&id);
             }
@@ -1752,8 +1786,7 @@ impl Stream for StreamMux {
                     }
                 }
             };
-            let (event, has_more, open) =
-                this.node.with(|core| (core.poll(id), core.is_pollable(id), core.is_subscribed(id)));
+            let (event, has_more, open) = this.node.with(|core| core.poll_mux(id));
             if !open {
                 this.node.locals.lock().remove(&id);
                 this.state.lock().subs.remove(&id);
@@ -1780,7 +1813,13 @@ impl Drop for StreamMux {
             state.closed = true;
             state.ready.clear();
             state.waker = None;
-            std::mem::take(&mut state.subs).into_keys().collect()
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sorted immediately below so unsubscribe order is deterministic"
+            )]
+            let mut ids: Vec<u64> = std::mem::take(&mut state.subs).into_keys().collect();
+            ids.sort_unstable();
+            ids
         };
         if !ids.is_empty() {
             {

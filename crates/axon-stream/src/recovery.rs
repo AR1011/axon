@@ -329,23 +329,44 @@ impl ReplayRange {
     }
 }
 
+/// Top bit of `Snapshot::bytes` marking snapshots produced internally (`MemoryState` or `CoalesceByKey`)
+/// whose records are guaranteed to be valid, unique, and strictly sorted by key.
+const SNAPSHOT_SORTED_BIT: usize = 1usize << (usize::BITS - 1);
+
 /// The state of a compacted stream: the latest record of each key, in key order, through a position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Snapshot {
     through: Cursor,
     records: Arc<[Payload]>,
     bytes: usize,
 }
 
+impl PartialEq for Snapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.through == other.through && self.bytes() == other.bytes() && self.records == other.records
+    }
+}
+
+impl Eq for Snapshot {}
+
 impl Snapshot {
     pub fn new(through: Cursor, records: impl Into<Arc<[Payload]>>) -> Self {
         let records = records.into();
-        let bytes = records.iter().map(|r| 4 + r.len()).sum();
-        Self { through, records, bytes }
+        let bytes: usize = records.iter().map(|r| 4 + r.len()).sum();
+        Self { through, records, bytes: bytes & !SNAPSHOT_SORTED_BIT }
     }
 
     pub(crate) fn from_arc_parts(through: Cursor, records: Arc<[Payload]>, bytes: usize) -> Self {
-        Self { through, records, bytes }
+        Self { through, records, bytes: bytes & !SNAPSHOT_SORTED_BIT }
+    }
+
+    pub(crate) fn from_arc_parts_sorted(through: Cursor, records: Arc<[Payload]>, bytes: usize) -> Self {
+        Self { through, records, bytes: bytes | SNAPSHOT_SORTED_BIT }
+    }
+
+    #[inline]
+    pub(crate) fn is_sorted_unique(&self) -> bool {
+        (self.bytes & SNAPSHOT_SORTED_BIT) != 0
     }
 
     /// The stream's own records follow it, from `through.sequence + 1`.
@@ -357,9 +378,21 @@ impl Snapshot {
         &self.records
     }
 
+    #[inline]
+    pub(crate) fn records_arc_mut(&mut self) -> &mut Arc<[Payload]> {
+        &mut self.records
+    }
+
+    #[inline]
+    pub(crate) fn set_meta(&mut self, through: Cursor, bytes: usize) {
+        self.through = through;
+        self.bytes = (bytes & !SNAPSHOT_SORTED_BIT) | (self.bytes & SNAPSHOT_SORTED_BIT);
+    }
+
     /// As it travels: each record and its 4-byte length, so a push sizes it as a batch of no records.
+    #[inline]
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes & !SNAPSHOT_SORTED_BIT
     }
 }
 
@@ -390,7 +423,7 @@ pub(crate) fn keyed_key_slice(record: &[u8]) -> Option<&[u8]> {
 }
 
 #[inline]
-fn key_prefix(key: &[u8]) -> u64 {
+pub(crate) fn key_prefix(key: &[u8]) -> u64 {
     if let Some((&chunk, _)) = key.split_first_chunk::<8>() {
         u64::from_be_bytes(chunk)
     } else {
@@ -566,6 +599,119 @@ impl MemoryState {
         self.limits
     }
 
+    /// Updates `self.cached` in place when uniquely owned and only existing keys changed values;
+    /// otherwise invalidates the cached snapshot array.
+    #[inline]
+    fn refresh_or_invalidate_cache(&mut self, records: &[Payload], structure_changed: bool) {
+        if structure_changed {
+            self.cached = None;
+            return;
+        }
+        let Some(cached_arc) = self.cached.as_mut() else { return };
+        let Some(slice) = Arc::get_mut(cached_arc) else {
+            self.cached = None;
+            return;
+        };
+        for record in records {
+            let key_len = u16::from_be_bytes([record[0], record[1]]) as usize;
+            if record.len() > 2 + key_len {
+                let key = &record[2..2 + key_len];
+                if let Ok(pos) = slice.binary_search_by(|r| {
+                    let l = u16::from_be_bytes([r[0], r[1]]) as usize;
+                    r[2..2 + l].cmp(key)
+                }) {
+                    slice[pos] = record.clone();
+                } else {
+                    self.cached = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Fast path for callers that discard the state on error (such as relay caches) or have an infallible
+    /// admission check and fit comfortably within limits, avoiding `undo` log bookkeeping.
+    pub(crate) fn apply_no_rollback(&mut self, records: &[Payload]) -> bool {
+        for record in records {
+            if keyed_key_slice(record).is_none() {
+                return false;
+            }
+        }
+        let mut mutated = false;
+        let mut structure_changed = false;
+        for record in records {
+            let key_len_u16 = u16::from_be_bytes([record[0], record[1]]);
+            let key_len = key_len_u16 as usize;
+            if record.len() > 2 + key_len {
+                let new_len = record.len();
+                if let Some(old) = self.latest.replace(KeyedRecord::new(record.clone(), key_len_u16)) {
+                    self.bytes = self.bytes + new_len - old.record.len();
+                } else {
+                    self.bytes += new_len;
+                    structure_changed = true;
+                }
+                mutated = true;
+            } else {
+                let key = &record[2..2 + key_len];
+                if let Some(old) = self.latest.take(key) {
+                    self.bytes -= old.record.len();
+                    mutated = true;
+                    structure_changed = true;
+                }
+            }
+        }
+        if self.latest.len() > self.limits.max_keys || self.bytes > self.limits.max_bytes {
+            return false;
+        }
+        if mutated {
+            self.refresh_or_invalidate_cache(records, structure_changed);
+        }
+        true
+    }
+
+    /// Fast path for infallible admission when `records` are guaranteed to fit within limits without rollback.
+    pub(crate) fn apply_unadmitted(&mut self, records: &[Payload]) -> Result<(), StreamError> {
+        let mut batch_bytes = 0usize;
+        for record in records {
+            if keyed_key_slice(record).is_none() {
+                return Err(RecoveryError::InvalidBatch.into());
+            }
+            batch_bytes = batch_bytes.saturating_add(record.len());
+        }
+        if self.latest.len().saturating_add(records.len()) <= self.limits.max_keys
+            && self.bytes.saturating_add(batch_bytes) <= self.limits.max_bytes
+        {
+            let mut mutated = false;
+            let mut structure_changed = false;
+            for record in records {
+                let key_len_u16 = u16::from_be_bytes([record[0], record[1]]);
+                let key_len = key_len_u16 as usize;
+                if record.len() > 2 + key_len {
+                    let new_len = record.len();
+                    if let Some(old) = self.latest.replace(KeyedRecord::new(record.clone(), key_len_u16)) {
+                        self.bytes = self.bytes + new_len - old.record.len();
+                    } else {
+                        self.bytes += new_len;
+                        structure_changed = true;
+                    }
+                    mutated = true;
+                } else {
+                    let key = &record[2..2 + key_len];
+                    if let Some(old) = self.latest.take(key) {
+                        self.bytes -= old.record.len();
+                        mutated = true;
+                        structure_changed = true;
+                    }
+                }
+            }
+            if mutated {
+                self.refresh_or_invalidate_cache(records, structure_changed);
+            }
+            return Ok(());
+        }
+        self.apply(records, &mut |_| Ok(()))
+    }
+
     /// All of a batch or none of it: a malformed record is `InvalidBatch`, and a batch that would leave the state past
     /// its limits is `StateFull`. Then `admit` is asked, with the bytes the state would hold, and a refusal applies none.
     ///
@@ -585,6 +731,7 @@ impl MemoryState {
         let mut undo = std::mem::take(&mut self.undo);
         undo.clear();
         let mut mutated = false;
+        let mut structure_changed = false;
         for (idx, record) in records.iter().enumerate() {
             let key_len_u16 = u16::from_be_bytes([record[0], record[1]]);
             let key_len = key_len_u16 as usize;
@@ -596,6 +743,7 @@ impl MemoryState {
                 } else {
                     self.bytes += new_len;
                     undo.push(UndoOp::Remove(idx));
+                    structure_changed = true;
                 }
                 mutated = true;
             } else {
@@ -604,6 +752,7 @@ impl MemoryState {
                     self.bytes -= old.record.len();
                     undo.push(UndoOp::Restore(old));
                     mutated = true;
+                    structure_changed = true;
                 }
             }
         }
@@ -629,7 +778,7 @@ impl MemoryState {
         } else {
             undo.clear();
             if mutated {
-                self.cached = None;
+                self.refresh_or_invalidate_cache(records, structure_changed);
             }
         }
         if undo.capacity() > 512 {
@@ -713,13 +862,45 @@ impl MemoryState {
         let records = match &self.cached {
             Some(cached) => cached.clone(),
             None => {
-                let sorted = self.sorted_refs();
-                let arc: Arc<[Payload]> = sorted.into_iter().map(|(_, r)| r.record.clone()).collect();
+                let n = self.latest.len();
+                let arc: Arc<[Payload]> = if n == 0 {
+                    Arc::from([])
+                } else if n <= 128 {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "sorted by unique key bytes immediately below, so output order is deterministic"
+                    )]
+                    let mut iter = self.latest.iter();
+                    let first = iter.next().expect("n > 0");
+                    let mut buf = [(first.prefix, first); 128];
+                    let mut count = 1usize;
+                    #[expect(
+                        clippy::iter_over_hash_type,
+                        reason = "sorted by unique key bytes immediately below, so output order is deterministic"
+                    )]
+                    for r in iter {
+                        buf[count] = (r.prefix, r);
+                        count += 1;
+                    }
+                    buf[..count].sort_unstable_by(|a, b| {
+                        a.0.cmp(&b.0).then_with(|| {
+                            if a.1.key_len <= 8 && b.1.key_len <= 8 {
+                                a.1.key_len.cmp(&b.1.key_len)
+                            } else {
+                                a.1.key_bytes().cmp(b.1.key_bytes())
+                            }
+                        })
+                    });
+                    Arc::from_iter(buf[..count].iter().map(|(_, r)| r.record.clone()))
+                } else {
+                    let sorted = self.sorted_refs();
+                    sorted.into_iter().map(|(_, r)| r.record.clone()).collect()
+                };
                 self.cached = Some(arc.clone());
                 arc
             }
         };
-        Snapshot::from_arc_parts(cursor, records, self.bytes + 4 * self.latest.len())
+        Snapshot::from_arc_parts_sorted(cursor, records, self.bytes + 4 * self.latest.len())
     }
 
     /// The bytes of those records.

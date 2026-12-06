@@ -173,7 +173,14 @@ impl TraceId {
 /// 32 hex digits, as W3C writes it.
 impl std::fmt::Display for TraceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:032x}", self.get())
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = self.get().to_be_bytes();
+        let mut buf = [0u8; 32];
+        for (i, &b) in bytes.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        f.write_str(std::str::from_utf8(&buf).expect("ascii hex"))
     }
 }
 
@@ -404,9 +411,40 @@ impl From<String> for Attr {
 impl std::fmt::Display for Attr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::U64(n) => write!(f, "{n}"),
-            Self::I64(n) => write!(f, "{n}"),
-            Self::Bool(b) => write!(f, "{b}"),
+            Self::U64(n) => {
+                let mut buf = [0u8; 20];
+                let mut pos = buf.len();
+                let mut v = *n;
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                f.write_str(std::str::from_utf8(&buf[pos..]).expect("ascii digits"))
+            }
+            Self::I64(n) => {
+                let mut buf = [0u8; 21];
+                let mut pos = buf.len();
+                let neg = *n < 0;
+                let mut v = n.unsigned_abs();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    if v == 0 {
+                        break;
+                    }
+                }
+                if neg {
+                    pos -= 1;
+                    buf[pos] = b'-';
+                }
+                f.write_str(std::str::from_utf8(&buf[pos..]).expect("ascii digits"))
+            }
+            Self::Bool(b) => f.write_str(if *b { "true" } else { "false" }),
             Self::Str(text) => f.write_str(text),
         }
     }

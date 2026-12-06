@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Number, Value};
 
 use crate::traces::SpanRecord;
 
@@ -28,18 +28,61 @@ impl OtlpResource {
     }
 }
 
-fn otlp_string_attr(key: &str, value: &str) -> Value {
-    json!({ "key": key, "value": { "stringValue": value } })
+const DEC_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
+pub(crate) fn u64_to_string(mut n: u64) -> String {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIRS[rem];
+        buf[pos + 1] = DEC_PAIRS[rem + 1];
+    }
+    if n >= 10 {
+        let rem = n as usize * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIRS[rem];
+        buf[pos + 1] = DEC_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + n as u8;
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ascii digits").to_owned()
 }
 
+#[inline]
+fn otlp_string_attr(key: &str, value: &str) -> Value {
+    let mut inner = Map::new();
+    inner.insert("stringValue".to_owned(), Value::String(value.to_owned()));
+    let mut outer = Map::new();
+    outer.insert("key".to_owned(), Value::String(key.to_owned()));
+    outer.insert("value".to_owned(), Value::Object(inner));
+    Value::Object(outer)
+}
+
+#[inline]
 fn otlp_int_attr(key: &str, value: u64) -> Value {
-    json!({ "key": key, "value": { "intValue": value.to_string() } })
+    let mut inner = Map::new();
+    inner.insert("intValue".to_owned(), Value::String(u64_to_string(value)));
+    let mut outer = Map::new();
+    outer.insert("key".to_owned(), Value::String(key.to_owned()));
+    outer.insert("value".to_owned(), Value::Object(inner));
+    Value::Object(outer)
 }
 
 /// Encodes `spans` into an OpenTelemetry OTLP/HTTP JSON `ExportTraceServiceRequest` document
 /// (`POST /v1/traces`, `Content-Type: application/json`).
 pub fn encode_otlp_traces_json(resource: &OtlpResource, spans: &[SpanRecord]) -> Value {
-    let mut resource_attrs = Vec::with_capacity(2 + resource.attributes.len());
+    let mut resource_attrs =
+        Vec::with_capacity(1 + usize::from(!resource.service_instance_id.is_empty()) + resource.attributes.len());
     resource_attrs.push(otlp_string_attr("service.name", &resource.service_name));
     if !resource.service_instance_id.is_empty() {
         resource_attrs.push(otlp_string_attr("service.instance.id", &resource.service_instance_id));
@@ -59,7 +102,15 @@ pub fn encode_otlp_traces_json(resource: &OtlpResource, spans: &[SpanRecord]) ->
             "stream" => 5,
             _ => 1,
         };
-        let mut attrs = Vec::with_capacity(6 + span.attrs.len());
+        let attr_cap = usize::from(!span.kind.is_empty())
+            + usize::from(!span.node_id.is_empty())
+            + usize::from(!span.actor.is_empty())
+            + usize::from(!span.actor_name.is_empty())
+            + usize::from(!span.actor_type.is_empty())
+            + usize::from(!span.peer.is_empty())
+            + usize::from(span.wait_ns > 0)
+            + span.attrs.len();
+        let mut attrs = Vec::with_capacity(attr_cap);
         if !span.kind.is_empty() {
             attrs.push(otlp_string_attr("axon.kind", &span.kind));
         }
@@ -85,43 +136,58 @@ pub fn encode_otlp_traces_json(resource: &OtlpResource, spans: &[SpanRecord]) ->
             attrs.push(otlp_string_attr(k, v));
         }
 
-        let status = if span.failed { json!({ "code": 2, "message": span.error }) } else { json!({ "code": 1 }) };
+        let mut status_map = Map::new();
+        if span.failed {
+            status_map.insert("code".to_owned(), Value::Number(Number::from(2u8)));
+            status_map.insert("message".to_owned(), Value::String(span.error.clone()));
+        } else {
+            status_map.insert("code".to_owned(), Value::Number(Number::from(1u8)));
+        }
 
-        let mut obj = serde_json::Map::new();
-        obj.insert("traceId".into(), json!(span.trace));
-        obj.insert("spanId".into(), json!(span.span));
-        if !span.parent.is_empty() {
-            obj.insert("parentSpanId".into(), json!(span.parent));
-        }
-        obj.insert("name".into(), json!(span.name));
-        obj.insert("kind".into(), json!(kind));
-        obj.insert("startTimeUnixNano".into(), json!(start_ns.to_string()));
-        obj.insert("endTimeUnixNano".into(), json!(end_ns.to_string()));
-        obj.insert("attributes".into(), Value::Array(attrs));
-        obj.insert("status".into(), status);
+        // Insert keys in ascending lexicographic order to avoid shifting entries in BTreeMap's leaf node.
+        let mut obj = Map::new();
+        obj.insert("attributes".to_owned(), Value::Array(attrs));
+        obj.insert("endTimeUnixNano".to_owned(), Value::String(u64_to_string(end_ns)));
+        obj.insert("kind".to_owned(), Value::Number(Number::from(kind)));
         if !span.links.is_empty() {
-            let links: Vec<Value> = span
-                .links
-                .iter()
-                .map(|(trace_id, span_id)| json!({ "traceId": trace_id, "spanId": span_id }))
-                .collect();
-            obj.insert("links".into(), Value::Array(links));
+            let mut links = Vec::with_capacity(span.links.len());
+            for (trace_id, span_id) in &span.links {
+                let mut link = Map::new();
+                link.insert("spanId".to_owned(), Value::String(span_id.clone()));
+                link.insert("traceId".to_owned(), Value::String(trace_id.clone()));
+                links.push(Value::Object(link));
+            }
+            obj.insert("links".to_owned(), Value::Array(links));
         }
+        obj.insert("name".to_owned(), Value::String(span.name.clone()));
+        if !span.parent.is_empty() {
+            obj.insert("parentSpanId".to_owned(), Value::String(span.parent.clone()));
+        }
+        obj.insert("spanId".to_owned(), Value::String(span.span.clone()));
+        obj.insert("startTimeUnixNano".to_owned(), Value::String(u64_to_string(start_ns)));
+        obj.insert("status".to_owned(), Value::Object(status_map));
+        obj.insert("traceId".to_owned(), Value::String(span.trace.clone()));
         encoded_spans.push(Value::Object(obj));
     }
 
-    json!({
-        "resourceSpans": [{
-            "resource": { "attributes": resource_attrs },
-            "scopeSpans": [{
-                "scope": {
-                    "name": "axon-obs",
-                    "version": env!("CARGO_PKG_VERSION"),
-                },
-                "spans": encoded_spans,
-            }],
-        }]
-    })
+    let mut scope = Map::new();
+    scope.insert("name".to_owned(), Value::String("axon-obs".to_owned()));
+    scope.insert("version".to_owned(), Value::String(env!("CARGO_PKG_VERSION").to_owned()));
+
+    let mut scope_span = Map::new();
+    scope_span.insert("scope".to_owned(), Value::Object(scope));
+    scope_span.insert("spans".to_owned(), Value::Array(encoded_spans));
+
+    let mut res_obj = Map::new();
+    res_obj.insert("attributes".to_owned(), Value::Array(resource_attrs));
+
+    let mut resource_span = Map::new();
+    resource_span.insert("resource".to_owned(), Value::Object(res_obj));
+    resource_span.insert("scopeSpans".to_owned(), Value::Array(vec![Value::Object(scope_span)]));
+
+    let mut root = Map::new();
+    root.insert("resourceSpans".to_owned(), Value::Array(vec![Value::Object(resource_span)]));
+    Value::Object(root)
 }
 
 #[cfg(feature = "otlp")]

@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,41 @@ use parking_lot::Mutex;
 
 use crate::discovery::{BoxFuture, Caught, ProviderInfo, caught, caught_some};
 use crate::{Cluster, ClusterError, OwnershipError};
+
+#[derive(Clone, Copy, Default)]
+struct MemFxBuildHasher;
+
+struct MemFxHasher(u64);
+
+impl BuildHasher for MemFxBuildHasher {
+    type Hasher = MemFxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        MemFxHasher(0)
+    }
+}
+
+impl Hasher for MemFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
 
 /// Maximum size in bytes of an opaque metadata payload stored on a lease.
 pub const MAX_LEASE_VALUE_BYTES: usize = 4096;
@@ -238,12 +274,21 @@ impl OwnershipAuthority for Caught<dyn OwnershipAuthority> {
 }
 
 #[derive(Default)]
+struct MemorySlot {
+    epoch: u64,
+    holder: u64,
+    value_epoch: u64,
+    value_seq: u64,
+    value: Option<Bytes>,
+}
+
+#[derive(Default)]
 struct Leases {
     owners: u64,
-    /// key -> (epoch, holder); a released key keeps its epoch with holder 0.
-    keys: BTreeMap<String, (u64, u64)>,
-    /// key -> (value_epoch, value_seq, value).
-    values: BTreeMap<String, (u64, u64, Option<Bytes>)>,
+    /// Pre-formatted `"memory-{owner}"` labels indexed by `owner - 1`.
+    owner_names: Vec<String>,
+    /// Single combined O(1) slot map (never iterated in hash order for ordered output).
+    slots: HashMap<String, MemorySlot, MemFxBuildHasher>,
     lapsed: Vec<u64>,
 }
 
@@ -255,6 +300,7 @@ pub struct MemoryLeases(Arc<Mutex<Leases>>);
 pub struct MemoryAuthority {
     leases: MemoryLeases,
     owner: u64,
+    owner_name: String,
 }
 
 impl MemoryLeases {
@@ -265,13 +311,25 @@ impl MemoryLeases {
     pub fn authority(&self) -> MemoryAuthority {
         let mut leases = self.0.lock();
         leases.owners += 1;
-        MemoryAuthority { leases: self.clone(), owner: leases.owners }
+        let owner = leases.owners;
+        let owner_name = format!("memory-{owner}");
+        leases.owner_names.push(owner_name.clone());
+        MemoryAuthority { leases: self.clone(), owner, owner_name }
     }
 
     /// Expires everything `authority` holds, as a lapsed session would.
     pub fn expire(&self, authority: &MemoryAuthority) {
         let mut leases = self.0.lock();
-        leases.keys.values_mut().filter(|(_, holder)| *holder == authority.owner).for_each(|k| k.1 = 0);
+        #[expect(
+            clippy::iter_over_hash_type,
+            clippy::disallowed_methods,
+            reason = "order-independent in-place field clear"
+        )]
+        for slot in leases.slots.values_mut() {
+            if slot.holder == authority.owner {
+                slot.holder = 0;
+            }
+        }
         leases.lapsed.push(authority.owner);
     }
 }
@@ -279,10 +337,14 @@ impl MemoryLeases {
 impl OwnershipAuthority for MemoryAuthority {
     fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
         let mut leases = self.leases.0.lock();
-        let lease = leases.keys.entry(key.to_owned()).or_default();
-        let result = if lease.1 == 0 || lease.1 == self.owner {
-            *lease = (lease.0 + 1, self.owner);
-            Ok(lease.0)
+        let slot = match leases.slots.get_mut(key) {
+            Some(slot) => slot,
+            None => leases.slots.entry(key.to_owned()).or_default(),
+        };
+        let result = if slot.holder == 0 || slot.holder == self.owner {
+            slot.epoch += 1;
+            slot.holder = self.owner;
+            Ok(slot.epoch)
         } else {
             Err(OwnershipError::Held(None))
         };
@@ -296,30 +358,34 @@ impl OwnershipAuthority for MemoryAuthority {
     }
 
     fn release(&self, key: &str, epoch: u64) -> BoxFuture<'_, Result<(), OwnershipError>> {
-        if let Some(lease) = self.leases.0.lock().keys.get_mut(key).filter(|l| **l == (epoch, self.owner)) {
-            lease.1 = 0;
+        if let Some(slot) =
+            self.leases.0.lock().slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner)
+        {
+            slot.holder = 0;
         }
         Box::pin(std::future::ready(Ok(())))
     }
 
     fn describe(&self) -> ProviderInfo {
         let leases = self.leases.0.lock();
-        let held = leases.keys.values().filter(|(_, holder)| *holder == self.owner).count();
-        ProviderInfo::new("memory").stat("held", held).stat("keys", leases.keys.len()).stat("owners", leases.owners)
+        #[expect(clippy::disallowed_methods, reason = "pure count; order-independent")]
+        let held = leases.slots.values().filter(|s| s.holder == self.owner).count();
+        ProviderInfo::new("memory").stat("held", held).stat("keys", leases.slots.len()).stat("owners", leases.owners)
     }
 
     fn inspect(&self, key: &str) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
         let leases = self.leases.0.lock();
-        let (epoch, holder) = match leases.keys.get(key) {
-            Some(&(epoch, owner)) if owner != 0 => (epoch, Some(format!("memory-{owner}"))),
-            Some(&(epoch, _)) => (epoch, None),
-            None => (0, None),
+        let snap = match leases.slots.get(key) {
+            Some(slot) => LeaseSnapshot {
+                holder: (slot.holder != 0).then(|| leases.owner_names[(slot.holder - 1) as usize].clone()),
+                epoch: slot.epoch,
+                value: slot.value.clone(),
+                value_epoch: slot.value_epoch,
+                value_seq: slot.value_seq,
+            },
+            None => LeaseSnapshot { holder: None, epoch: 0, value: None, value_epoch: 0, value_seq: 0 },
         };
-        let (value_epoch, value_seq, value) = match leases.values.get(key) {
-            Some((ve, vs, v)) => (*ve, *vs, v.clone()),
-            None => (0, 0, None),
-        };
-        Box::pin(std::future::ready(Ok(LeaseSnapshot { holder, epoch, value, value_epoch, value_seq })))
+        Box::pin(std::future::ready(Ok(snap)))
     }
 
     fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> BoxFuture<'_, Result<u64, OwnershipError>> {
@@ -329,15 +395,13 @@ impl OwnershipAuthority for MemoryAuthority {
             )))));
         }
         let mut leases = self.leases.0.lock();
-        let held = leases.keys.get(key).is_some_and(|&(e, o)| e == epoch && o == self.owner);
-        if !held {
+        let Some(slot) = leases.slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner) else {
             return Box::pin(std::future::ready(Err(OwnershipError::Lost)));
-        }
-        let seq = match leases.values.get(key) {
-            Some((ve, vs, _)) if *ve == epoch => vs + 1,
-            _ => 1,
         };
-        leases.values.insert(key.to_owned(), (epoch, seq, value));
+        let seq = if slot.value_epoch == epoch { slot.value_seq + 1 } else { 1 };
+        slot.value_epoch = epoch;
+        slot.value_seq = seq;
+        slot.value = value;
         Box::pin(std::future::ready(Ok(seq)))
     }
 
@@ -354,25 +418,22 @@ impl OwnershipAuthority for MemoryAuthority {
             )))));
         }
         let mut leases = self.leases.0.lock();
-        let held = leases.keys.get(key).is_some_and(|&(e, o)| e == epoch && o == self.owner);
-        if !held {
+        let Some(slot) = leases.slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner) else {
             return Box::pin(std::future::ready(Err(OwnershipError::Lost)));
-        }
-        let (ve, vs, current) = match leases.values.get(key) {
-            Some((ve, vs, v)) => (*ve, *vs, v.clone()),
-            None => (0, 0, None),
         };
-        if current != expected {
+        if slot.value != expected {
             return Box::pin(std::future::ready(Ok(LeaseCasOutcome::Mismatch(LeaseSnapshot {
-                holder: Some(format!("memory-{}", self.owner)),
+                holder: Some(self.owner_name.clone()),
                 epoch,
-                value: current,
-                value_epoch: ve,
-                value_seq: vs,
+                value: slot.value.clone(),
+                value_epoch: slot.value_epoch,
+                value_seq: slot.value_seq,
             }))));
         }
-        let seq = if ve == epoch { vs + 1 } else { 1 };
-        leases.values.insert(key.to_owned(), (epoch, seq, value));
+        let seq = if slot.value_epoch == epoch { slot.value_seq + 1 } else { 1 };
+        slot.value_epoch = epoch;
+        slot.value_seq = seq;
+        slot.value = value;
         Box::pin(std::future::ready(Ok(LeaseCasOutcome::Updated { epoch, seq })))
     }
 }

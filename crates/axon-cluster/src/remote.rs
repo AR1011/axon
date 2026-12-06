@@ -466,6 +466,7 @@ pub struct ServiceRef<P>(Arc<ServiceInner<P>>);
 struct ServiceInner<P> {
     cluster: WeakCluster,
     name: String,
+    name_prefix: u64,
     placement: Placement,
     resend_on_lost_reply: bool,
     spread: AtomicUsize,
@@ -502,6 +503,7 @@ impl<P: WireProtocol> ServiceRef<P> {
         Self(Arc::new(ServiceInner {
             cluster,
             name: name.to_owned(),
+            name_prefix: crate::placement::scope_prefix(name),
             placement: placement.clone(),
             resend_on_lost_reply: false,
             spread: AtomicUsize::new(0),
@@ -515,6 +517,7 @@ impl<P: WireProtocol> ServiceRef<P> {
         Self(Arc::new(ServiceInner {
             cluster: self.0.cluster.clone(),
             name: self.0.name.clone(),
+            name_prefix: self.0.name_prefix,
             placement: self.0.placement.clone(),
             resend_on_lost_reply: allow,
             spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
@@ -536,12 +539,13 @@ impl<P: WireProtocol> ServiceRef<P> {
 
     fn ranked(&self, cluster: &Cluster, key: Option<&str>) -> Vec<Arc<str>> {
         let view = cluster.view();
-        let admitted = view.admitted_cached(&self.0.placement);
-        if admitted.is_empty() {
+        let admitted = view.admitted_set_cached(&self.0.placement);
+        if admitted.nodes.is_empty() {
             return Vec::new();
         }
         if let Some(key) = key {
-            let mut ranked = crate::placement::order_arcs_with(&self.0.name, key, &admitted);
+            let prefix = crate::placement::key_prefix_from(self.0.name_prefix, key);
+            let mut ranked = admitted.order_with_prefix(prefix);
             if let Strategy::RendezvousTopK { k } = self.0.placement.strategy {
                 let top = k.max(1).min(ranked.len());
                 if top > 1 {
@@ -551,16 +555,16 @@ impl<P: WireProtocol> ServiceRef<P> {
             }
             return ranked;
         }
-        let mut nodes = admitted.to_vec();
         match self.0.placement.strategy {
             Strategy::Spread => {
+                let mut nodes = admitted.nodes.to_vec();
                 let start = self.0.spread.fetch_add(1, Relaxed) % nodes.len();
                 nodes.rotate_left(start);
                 nodes
             }
             Strategy::RendezvousTopK { k } => {
-                let mut ranked =
-                    crate::placement::order_arcs_with(&self.0.name, &cluster.identity().node_id, &admitted);
+                let prefix = crate::placement::key_prefix_from(self.0.name_prefix, &cluster.identity().node_id);
+                let mut ranked = admitted.order_with_prefix(prefix);
                 let top = k.max(1).min(ranked.len());
                 if top > 1 {
                     let start = self.0.spread.fetch_add(1, Relaxed) % top;
@@ -569,6 +573,7 @@ impl<P: WireProtocol> ServiceRef<P> {
                 ranked
             }
             Strategy::Nearest { slack } => {
+                let nodes = admitted.nodes.to_vec();
                 let mut measured: Vec<(Duration, Arc<str>)> = Vec::with_capacity(nodes.len());
                 let mut unknown: Vec<Arc<str>> = Vec::new();
                 for node in nodes {
@@ -599,6 +604,7 @@ impl<P: WireProtocol> ServiceRef<P> {
                 out
             }
             Strategy::Any | Strategy::LeastLoaded => {
+                let mut nodes = admitted.nodes.to_vec();
                 let start = random_u64() as usize % nodes.len();
                 nodes.rotate_left(start);
                 nodes
@@ -816,10 +822,38 @@ impl<P: WireProtocol> ServiceRef<P> {
     where
         P::Message: Clone,
     {
-        let candidates = match timeout_at(deadline, self.route_candidates(cluster, key)).await {
-            Ok(candidates) => candidates,
-            Err(_) => return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
-        };
+        if !self.0.placement.required_principals.is_empty()
+            && timeout_at(deadline, cluster.verify_placement_principals(None, &self.0.placement)).await.is_err()
+        {
+            return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
+        }
+        let view = cluster.view();
+        let admitted = view.admitted_set_cached(&self.0.placement);
+        if admitted.nodes.is_empty() {
+            return Err(ClusterError::NotFound);
+        }
+        // Fast path when only a single healthy replica is admitted: skip ranking and Vec allocation.
+        if admitted.nodes.len() == 1 {
+            let node = &admitted.nodes[0];
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
+            }
+            let target = match cluster.0.route_cached(node, &self.0.name, P::ID, P::SCHEMA) {
+                Some(res) => res?,
+                None => match timeout_at(deadline, cluster.0.route_on(node, &self.0.name, P::ID, P::SCHEMA)).await {
+                    Ok(res) => res?,
+                    Err(_) => return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                },
+            };
+            let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
+            if within.is_zero() {
+                return Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)));
+            }
+            let remote = RemoteRef::<P>::new(cluster.0.engine.clone(), target, None);
+            return remote.request_within(message, within).await.map_err(ClusterError::Call);
+        }
+        let candidates = self.ranked(cluster, key);
         if candidates.is_empty() {
             return Err(ClusterError::NotFound);
         }
@@ -829,16 +863,24 @@ impl<P: WireProtocol> ServiceRef<P> {
             if left.is_zero() {
                 return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
             }
-            let target = match timeout_at(deadline, cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA)).await {
-                Ok(Ok(target)) => target,
-                Ok(Err(e)) if can_failover(&e, self.0.resend_on_lost_reply) => {
+            let target = match cluster.0.route_cached(&node, &self.0.name, P::ID, P::SCHEMA) {
+                Some(Ok(target)) => target,
+                Some(Err(e)) if can_failover(&e, self.0.resend_on_lost_reply) => {
                     last = Some(e);
                     continue;
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
-                }
+                Some(Err(e)) => return Err(e),
+                None => match timeout_at(deadline, cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA)).await {
+                    Ok(Ok(target)) => target,
+                    Ok(Err(e)) if can_failover(&e, self.0.resend_on_lost_reply) => {
+                        last = Some(e);
+                        continue;
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                    }
+                },
             };
             let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
             if within.is_zero() {

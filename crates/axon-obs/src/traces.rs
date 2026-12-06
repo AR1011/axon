@@ -90,8 +90,88 @@ pub struct DeadLetterPage {
     pub letters: Vec<DeadLetterRecord>,
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
 pub fn hex(id: u64) -> String {
-    format!("{id:016x}")
+    let bytes = id.to_be_bytes();
+    let mut buf = [0u8; 16];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX_DIGITS[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(&buf).expect("ascii hex").to_owned()
+}
+
+#[inline]
+fn hex_trace(id: TraceId) -> String {
+    let bytes = id.get().to_be_bytes();
+    let mut buf = [0u8; 32];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX_DIGITS[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+    }
+    std::str::from_utf8(&buf).expect("ascii hex").to_owned()
+}
+
+#[inline]
+fn write_u64_bytes(buf: &mut [u8], pos: &mut usize, mut n: u64) {
+    let mut tmp = [0u8; 20];
+    let mut start = tmp.len();
+    loop {
+        start -= 1;
+        tmp[start] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let slice = &tmp[start..];
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
+}
+
+#[inline]
+fn format_incarnation(id: axon::ActorIncarnation) -> String {
+    let mut buf = [0u8; 64];
+    let mut pos = 0;
+    write_u64_bytes(&mut buf, &mut pos, id.runtime);
+    buf[pos] = b':';
+    pos += 1;
+    write_u64_bytes(&mut buf, &mut pos, id.slot);
+    buf[pos] = b':';
+    pos += 1;
+    write_u64_bytes(&mut buf, &mut pos, id.generation);
+    std::str::from_utf8(&buf[..pos]).expect("ascii digits").to_owned()
+}
+
+#[inline]
+fn attr_to_string(v: &axon::Attr) -> String {
+    match v {
+        axon::Attr::U64(n) => crate::otlp::u64_to_string(*n),
+        axon::Attr::I64(n) => {
+            if *n >= 0 {
+                crate::otlp::u64_to_string(*n as u64)
+            } else {
+                let mut buf = [0u8; 21];
+                let mut pos = buf.len();
+                let mut mag = n.unsigned_abs();
+                loop {
+                    pos -= 1;
+                    buf[pos] = b'0' + (mag % 10) as u8;
+                    mag /= 10;
+                    if mag == 0 {
+                        break;
+                    }
+                }
+                pos -= 1;
+                buf[pos] = b'-';
+                std::str::from_utf8(&buf[pos..]).expect("ascii digits").to_owned()
+            }
+        }
+        axon::Attr::Bool(b) => (if *b { "true" } else { "false" }).to_owned(),
+        axon::Attr::Str(s) => s.as_ref().to_owned(),
+    }
 }
 
 /// 32 hex digits, or 16 for an id stored before wire v8, whose high half is 0.
@@ -104,14 +184,34 @@ pub fn parse_id(text: &str) -> Result<TraceId, String> {
 /// The forms `trace` may be stored in: its 32 digits, and the 16 it had before wire v8 when its high half is 0 (else
 /// the 32 again).
 pub fn stored_ids(trace: TraceId) -> [String; 2] {
-    let old = if trace.get() >> 64 == 0 { hex(trace.get() as u64) } else { trace.to_string() };
-    [trace.to_string(), old]
+    let old = if trace.get() >> 64 == 0 { hex(trace.get() as u64) } else { hex_trace(trace) };
+    [hex_trace(trace), old]
 }
 
 impl SpanRecord {
     pub fn new(span: &Span, node_id: &str, actor_name: &str) -> Self {
+        let mut attrs = BTreeMap::new();
+        if let Some(span_attrs) = &span.attrs {
+            for (k, v) in span_attrs.iter() {
+                attrs.insert((*k).to_owned(), attr_to_string(v));
+            }
+        }
+        let links = match &span.links {
+            Some(span_links) if !span_links.is_empty() => {
+                let mut out = Vec::with_capacity(span_links.len());
+                for &(t, s) in span_links.iter() {
+                    out.push((hex_trace(t), hex(s)));
+                }
+                out
+            }
+            _ => Vec::new(),
+        };
+        let (actor, actor_type) = match span.actor {
+            Some((id, kind)) => (format_incarnation(id), kind.to_owned()),
+            None => (String::new(), String::new()),
+        };
         Self {
-            trace: span.trace.to_string(),
+            trace: hex_trace(span.trace),
             span: hex(span.span),
             parent: if span.parent == 0 { String::new() } else { hex(span.parent) },
             kind: match span.kind {
@@ -120,25 +220,20 @@ impl SpanRecord {
                 SpanKind::Stream => "stream",
                 SpanKind::App => "app",
             }
-            .into(),
-            name: span.name.to_string(),
-            node_id: node_id.into(),
-            actor: span.actor.map(|(id, _)| id.to_string()).unwrap_or_default(),
-            actor_name: actor_name.into(),
-            actor_type: span.actor.map(|(_, kind)| kind.to_owned()).unwrap_or_default(),
-            peer: span.peer.as_deref().unwrap_or_default().into(),
+            .to_owned(),
+            name: span.name.as_ref().to_owned(),
+            node_id: node_id.to_owned(),
+            actor,
+            actor_name: actor_name.to_owned(),
+            actor_type,
+            peer: span.peer.as_deref().unwrap_or_default().to_owned(),
             start_us: span.start_us,
             wait_ns: span.wait.as_nanos() as u64,
             busy_ns: span.busy.as_nanos() as u64,
             failed: span.error.is_some(),
-            error: span.error.unwrap_or_default().into(),
-            attrs: span
-                .attrs
-                .iter()
-                .flat_map(|attrs| attrs.iter())
-                .map(|(k, v)| ((*k).into(), v.to_string()))
-                .collect(),
-            links: span.links.iter().flat_map(|links| links.iter()).map(|(t, s)| (t.to_string(), hex(*s))).collect(),
+            error: span.error.unwrap_or_default().to_owned(),
+            attrs,
+            links,
         }
     }
 

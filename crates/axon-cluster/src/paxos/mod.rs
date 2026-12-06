@@ -6,9 +6,11 @@ mod core;
 #[cfg(test)]
 mod sim;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
+use std::task::Poll;
 use std::time::Duration;
 
 use axon::Lane;
@@ -22,8 +24,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use self::core::{
     Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, META_SCHEMA, MetaRep, MetaReq, Out,
     Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
-    decode_meta_rep, decode_meta_req, encode_answers, encode_held, encode_held_ask, encode_items, encode_meta_rep,
-    encode_meta_req, node_of,
+    decode_meta_rep, decode_meta_req, encode_answers, encode_held, encode_held_ask, encode_items, encode_meta_inspect,
+    encode_meta_put_value, encode_meta_rep, node_of,
 };
 use crate::ownership::{LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, lease_hold, lease_wait};
 use crate::{
@@ -113,8 +115,8 @@ struct Shared {
     gone: Mutex<BTreeSet<Arc<str>>>,
     /// Last `(epoch, seq)` written locally per key for monotonic fenced metadata writes.
     meta_seq: Mutex<HashMap<Arc<str>, (u64, u64)>>,
-    /// Per-key serialization locks for concurrent local metadata writes / CAS operations.
-    meta_locks: Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::Mutex<()>>>>,
+    /// Striped serialization locks for concurrent local metadata writes / CAS operations.
+    meta_locks: Box<[tokio::sync::Mutex<()>]>,
     links: Vec<Mutex<Link>>,
     acquired: AtomicU64,
     held_by_other: AtomicU64,
@@ -226,7 +228,7 @@ impl PaxosLeases {
             renewal: Mutex::new(None),
             gone: Mutex::default(),
             meta_seq: Mutex::default(),
-            meta_locks: Mutex::default(),
+            meta_locks: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
             links,
             acquired: AtomicU64::new(0),
             held_by_other: AtomicU64::new(0),
@@ -598,6 +600,52 @@ impl Shared {
         Ok(())
     }
 
+    /// Synchronous local acceptor inspect without channel allocation or task spawn.
+    fn inspect_local_inline(&self, key: &str) -> Option<MetaRep> {
+        let now = self.now();
+        let mut acceptor = self.acceptor.get()?.lock();
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            self.writes.notify_one();
+        }
+        Some(core.inspect_key(key, now))
+    }
+
+    /// Synchronous local acceptor metadata write, returning either an immediate reply or a sync waiter.
+    fn put_value_local_inline(
+        &self,
+        key: &str,
+        epoch: u64,
+        node: &str,
+        seq: u64,
+        value: Option<Bytes>,
+    ) -> Result<Result<MetaRep, oneshot::Receiver<MetaRep>>, &'static str> {
+        let now = self.now();
+        let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
+        let Accepting { core, swept, meta_waiting, held_cache, .. } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            self.writes.notify_one();
+        }
+        let (rep, frame) = core.put_value(key, epoch, node, seq, value, now);
+        let Some(frame) = frame else {
+            return Ok(Ok(rep));
+        };
+        let (tx, rx) = oneshot::channel();
+        meta_waiting.push((frame, MetaTo::Local(tx), rep));
+        self.writes.notify_one();
+        Ok(Err(rx))
+    }
+
     /// Handles a `MetaReq` at this node's acceptor, holding `PutValue` replies until synced.
     fn accept_meta(&self, req: MetaReq, to: MetaTo) -> Result<(), &'static str> {
         let now = self.now();
@@ -625,17 +673,9 @@ impl Shared {
         Ok(())
     }
 
-    async fn ask_meta(&self, acceptor: usize, req: MetaReq) -> Option<MetaRep> {
+    async fn ask_meta_remote(&self, acceptor: usize, body: Bytes) -> Option<MetaRep> {
         let target = &self.cfg.acceptors[acceptor];
-        if self.local.get() == Some(target) {
-            let (tx, rx) = oneshot::channel();
-            if self.accept_meta(req, MetaTo::Local(tx)).is_err() {
-                return None;
-            }
-            return tokio::time::timeout(self.cfg.patience(), rx).await.ok()?.ok();
-        }
         let cluster = self.cluster.get()?.upgrade()?;
-        let body = encode_meta_req(&req);
         let call = cluster.request(target, META, self.protocol, META_SCHEMA, body);
         let reply = tokio::time::timeout(self.cfg.patience(), call).await.ok()?.ok()?;
         decode_meta_rep(reply)
@@ -653,26 +693,24 @@ impl Shared {
             .ok_or_else(|| OwnershipError::Unavailable("not attached to a cluster".into()))
     }
 
-    fn meta_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.meta_locks.lock();
-        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
-            return lock;
+    #[inline]
+    fn meta_lock(&self, key: &str) -> &tokio::sync::Mutex<()> {
+        let mut h = 0u64;
+        for &b in key.as_bytes() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
-        if locks.len() > 256 {
-            locks.retain(|_, w| w.strong_count() > 0);
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        locks.insert(key.clone(), Arc::downgrade(&lock));
-        lock
+        &self.meta_locks[(h as usize) & (self.meta_locks.len() - 1)]
     }
 
-    fn next_meta_seq(&self, key: &Arc<str>, epoch: u64, floor_seq: u64) -> u64 {
+    fn next_meta_seq(&self, key: &str, epoch: u64, floor_seq: u64) -> u64 {
         let mut seqs = self.meta_seq.lock();
-        let seq = match seqs.get(key).copied() {
-            Some((prev_epoch, prev_seq)) if prev_epoch == epoch => prev_seq.max(floor_seq) + 1,
-            _ => floor_seq + 1,
-        };
-        seqs.insert(key.clone(), (epoch, seq));
+        if let Some(entry) = seqs.get_mut(key) {
+            let seq = if entry.0 == epoch { entry.1.max(floor_seq) + 1 } else { floor_seq + 1 };
+            *entry = (epoch, seq);
+            return seq;
+        }
+        let seq = floor_seq + 1;
+        seqs.insert(Arc::from(key), (epoch, seq));
         seq
     }
 
@@ -681,40 +719,81 @@ impl Shared {
             return Err(OwnershipError::Unavailable("key longer than 64 KiB".into()));
         }
         let _ = self.ballot_node()?;
-        let key_arc: Arc<str> = Arc::from(key);
         let acceptors = self.cfg.acceptors.len();
         let majority = acceptors / 2 + 1;
-        let mut asks = JoinSet::new();
-        for acceptor in 0..acceptors {
-            let (shared, k) = (self.clone(), key_arc.clone());
-            asks.spawn(async move { shared.ask_meta(acceptor, MetaReq::Inspect { key: k }).await });
-        }
         let mut answered = 0usize;
         let mut warming = 0usize;
         let mut max_promise = 0u64;
         let mut best_live: Option<(u64, Arc<str>)> = None;
         let mut best_value: Option<StoredValue> = None;
-        while let Some(res) = asks.join_next().await {
-            match res {
-                Ok(Some(MetaRep::Inspected { live_holder, promise_epoch, value })) => {
-                    answered += 1;
-                    max_promise = max_promise.max(promise_epoch);
+        fn record(
+            rep: Option<MetaRep>,
+            answered: &mut usize,
+            warming: &mut usize,
+            max_promise: &mut u64,
+            best_live: &mut Option<(u64, Arc<str>)>,
+            best_value: &mut Option<StoredValue>,
+        ) {
+            match rep {
+                Some(MetaRep::Inspected { live_holder, promise_epoch, value }) => {
+                    *answered += 1;
+                    *max_promise = (*max_promise).max(promise_epoch);
                     if let Some((e, n)) = live_holder
                         && best_live.as_ref().is_none_or(|(be, _)| e > *be)
                     {
-                        best_live = Some((e, n));
+                        *best_live = Some((e, n));
                     }
                     if let Some(v) = value
                         && best_value.as_ref().is_none_or(|cur| (v.epoch, v.seq) > (cur.epoch, cur.seq))
                     {
-                        best_value = Some(v);
-                    }
-                    if answered >= majority {
-                        break;
+                        *best_value = Some(v);
                     }
                 }
-                Ok(Some(MetaRep::Warming)) => warming += 1,
+                Some(MetaRep::Warming) => *warming += 1,
                 _ => {}
+            }
+        }
+
+        let local = self.local.get();
+        let mut remotes: Vec<usize> = Vec::with_capacity(acceptors);
+        for acceptor in 0..acceptors {
+            if local == Some(&self.cfg.acceptors[acceptor]) {
+                record(
+                    self.inspect_local_inline(key),
+                    &mut answered,
+                    &mut warming,
+                    &mut max_promise,
+                    &mut best_live,
+                    &mut best_value,
+                );
+            } else {
+                remotes.push(acceptor);
+            }
+        }
+        if answered < majority && !remotes.is_empty() {
+            type MetaFuture<'a> = Pin<Box<dyn Future<Output = Option<MetaRep>> + Send + 'a>>;
+            let body = encode_meta_inspect(key);
+            let mut futs: Vec<Option<MetaFuture<'_>>> = Vec::with_capacity(remotes.len());
+            for acceptor in remotes {
+                let body = body.clone();
+                futs.push(Some(Box::pin(self.ask_meta_remote(acceptor, body))));
+            }
+            let mut remaining = futs.len();
+            while remaining > 0 && answered < majority {
+                let rep = std::future::poll_fn(|cx| {
+                    for slot in &mut futs {
+                        if let Some(fut) = slot.as_mut()
+                            && let Poll::Ready(res) = fut.as_mut().poll(cx)
+                        {
+                            *slot = None;
+                            return Poll::Ready(res);
+                        }
+                    }
+                    Poll::Pending
+                })
+                .await;
+                remaining -= 1;
+                record(rep, &mut answered, &mut warming, &mut max_promise, &mut best_live, &mut best_value);
             }
         }
         if answered < majority {
@@ -738,25 +817,82 @@ impl Shared {
 
     async fn put_value_quorum(
         self: &Arc<Self>,
-        key: &Arc<str>,
+        key: &str,
         epoch: u64,
-        node: &Arc<str>,
+        node: &str,
         seq: u64,
         value: Option<Bytes>,
     ) -> Result<(), OwnershipError> {
+        type MetaFuture<'a> = Pin<Box<dyn Future<Output = Option<MetaRep>> + Send + 'a>>;
         let acceptors = self.cfg.acceptors.len();
         let majority = acceptors / 2 + 1;
-        let mut asks = JoinSet::new();
-        for acceptor in 0..acceptors {
-            let req = MetaReq::PutValue { key: key.clone(), epoch, node: node.clone(), seq, value: value.clone() };
-            let shared = self.clone();
-            asks.spawn(async move { shared.ask_meta(acceptor, req).await });
-        }
+        let local = self.local.get();
+        let mut futs: Vec<Option<MetaFuture<'_>>> = Vec::with_capacity(acceptors);
         let (mut accepted, mut refused, mut warming, mut full, mut done) = (0usize, 0usize, 0usize, 0usize, 0usize);
-        while let Some(res) = asks.join_next().await {
+
+        let body = if acceptors > 1 || local != Some(&self.cfg.acceptors[0]) {
+            Some(encode_meta_put_value(key, epoch, node, seq, value.as_ref()))
+        } else {
+            None
+        };
+        let mut local_waiter: Option<MetaFuture<'_>> = None;
+        for acceptor in 0..acceptors {
+            if local == Some(&self.cfg.acceptors[acceptor]) {
+                match self.put_value_local_inline(key, epoch, node, seq, value.clone()) {
+                    Ok(Ok(rep)) => {
+                        done += 1;
+                        match rep {
+                            MetaRep::Accepted => accepted += 1,
+                            MetaRep::Refused(promised) => {
+                                refused += 1;
+                                if promised > epoch {
+                                    return Err(OwnershipError::Lost);
+                                }
+                            }
+                            MetaRep::Warming => warming += 1,
+                            MetaRep::Full => full += 1,
+                            _ => {}
+                        }
+                    }
+                    Ok(Err(rx)) => {
+                        let patience = self.cfg.patience();
+                        local_waiter =
+                            Some(Box::pin(async move { tokio::time::timeout(patience, rx).await.ok()?.ok() }));
+                    }
+                    Err(_) => {
+                        done += 1;
+                    }
+                }
+            } else {
+                let body = body.as_ref().expect("encoded for remote acceptors").clone();
+                futs.push(Some(Box::pin(self.ask_meta_remote(acceptor, body))));
+            }
+        }
+        // Poll remote quorum writes before the local sync waiter so remote RPCs start immediately.
+        if let Some(waiter) = local_waiter {
+            futs.push(Some(waiter));
+        }
+        if accepted >= majority {
+            return if self.holds_local(key) == Some(epoch) { Ok(()) } else { Err(OwnershipError::Lost) };
+        }
+        let mut remaining = futs.len();
+        while remaining > 0 && accepted + (acceptors - done) >= majority {
+            let rep = std::future::poll_fn(|cx| {
+                for slot in &mut futs {
+                    if let Some(fut) = slot.as_mut()
+                        && let Poll::Ready(res) = fut.as_mut().poll(cx)
+                    {
+                        *slot = None;
+                        return Poll::Ready(res);
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            remaining -= 1;
             done += 1;
-            match res {
-                Ok(Some(MetaRep::Accepted)) => {
+            match rep {
+                Some(MetaRep::Accepted) => {
                     accepted += 1;
                     if accepted >= majority {
                         if self.holds_local(key) == Some(epoch) {
@@ -765,18 +901,15 @@ impl Shared {
                         return Err(OwnershipError::Lost);
                     }
                 }
-                Ok(Some(MetaRep::Refused(promised))) => {
+                Some(MetaRep::Refused(promised)) => {
                     refused += 1;
                     if promised > epoch {
                         return Err(OwnershipError::Lost);
                     }
                 }
-                Ok(Some(MetaRep::Warming)) => warming += 1,
-                Ok(Some(MetaRep::Full)) => full += 1,
+                Some(MetaRep::Warming) => warming += 1,
+                Some(MetaRep::Full) => full += 1,
                 _ => {}
-            }
-            if accepted + (acceptors - done) < majority {
-                break;
             }
         }
         if refused > 0 {
@@ -808,14 +941,12 @@ impl Shared {
         if self.holds_local(key) != Some(epoch) {
             return Err(OwnershipError::Lost);
         }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self.meta_lock(&key_arc);
-        let _guard = lock.lock().await;
+        let _guard = self.meta_lock(key).lock().await;
         if self.holds_local(key) != Some(epoch) {
             return Err(OwnershipError::Lost);
         }
-        let seq = self.next_meta_seq(&key_arc, epoch, 0);
-        self.put_value_quorum(&key_arc, epoch, &node, seq, value).await?;
+        let seq = self.next_meta_seq(key, epoch, 0);
+        self.put_value_quorum(key, epoch, &node, seq, value).await?;
         Ok(seq)
     }
 
@@ -836,9 +967,7 @@ impl Shared {
         if self.holds_local(key) != Some(epoch) {
             return Err(OwnershipError::Lost);
         }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self.meta_lock(&key_arc);
-        let _guard = lock.lock().await;
+        let _guard = self.meta_lock(key).lock().await;
         if self.holds_local(key) != Some(epoch) {
             return Err(OwnershipError::Lost);
         }
@@ -850,8 +979,8 @@ impl Shared {
             return Ok(LeaseCasOutcome::Mismatch(snap));
         }
         let floor_seq = if snap.value_epoch == epoch { snap.value_seq } else { 0 };
-        let seq = self.next_meta_seq(&key_arc, epoch, floor_seq);
-        self.put_value_quorum(&key_arc, epoch, &node, seq, value).await?;
+        let seq = self.next_meta_seq(key, epoch, floor_seq);
+        self.put_value_quorum(key, epoch, &node, seq, value).await?;
         Ok(LeaseCasOutcome::Updated { epoch, seq })
     }
 

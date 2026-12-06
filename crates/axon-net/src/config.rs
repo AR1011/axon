@@ -68,26 +68,36 @@ impl PeerPrincipal {
     /// - A trailing `"*"` (such as `"spiffe://cluster.local/ns/default/*"`) matches by prefix.
     /// - A leading `"*."` (such as `"*.backend.example"`) matches a single left-most DNS label
     ///   on non-URI principals.
+    #[inline]
     pub fn matches(&self, pattern: &str) -> bool {
-        let s = self.as_str();
-        if s.is_empty() {
-            return false;
-        }
-        if pattern == "*" || s == pattern {
+        principal_matches_str(self.as_str(), pattern)
+    }
+}
+
+#[inline]
+pub(crate) fn principal_matches_str(s: &str, pattern: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = pattern.as_bytes();
+    if sb.is_empty() || pb.is_empty() {
+        return false;
+    }
+    let last = pb[pb.len() - 1];
+    if last == b'*' {
+        return pb.len() == 1 || sb.starts_with(&pb[..pb.len() - 1]);
+    }
+    if pb[0] == b'*' {
+        if sb == pb {
             return true;
         }
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            return !prefix.is_empty() && s.starts_with(prefix);
-        }
-        if let Some(suffix) = pattern.strip_prefix('*')
-            && suffix.starts_with('.')
-            && !s.contains("://")
-            && let Some(label) = s.strip_suffix(suffix)
+        let suffix = &pb[1..];
+        if suffix.first() == Some(&b'.')
+            && let Some(label) = sb.strip_suffix(suffix)
         {
-            return !label.is_empty() && !label.contains('.');
+            return !label.is_empty() && !label.contains(&b'.') && !s.contains("://");
         }
-        false
+        return false;
     }
+    sb == pb
 }
 
 impl Deref for PeerPrincipal {
@@ -170,6 +180,7 @@ impl PeerAuth {
     }
 
     /// True when `expires_at` is set and has passed at `now_unix_micros`.
+    #[inline]
     pub fn is_expired_at(&self, now_unix_micros: u64) -> bool {
         let Some(exp) = self.expires_at else { return false };
         let exp_us = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
@@ -177,11 +188,13 @@ impl PeerAuth {
     }
 
     /// True when `expires_at` is set and has passed on the node's wall clock (`axon::trace::unix_micros`).
+    #[inline]
     pub fn is_expired(&self) -> bool {
         self.is_expired_at(axon::trace::unix_micros())
     }
 
     /// Remaining certificate lifetime at `now_unix_micros`, saturating at zero when expired.
+    #[inline]
     pub fn remaining_at(&self, now_unix_micros: u64) -> Option<Duration> {
         let exp = self.expires_at?;
         let exp_us = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
@@ -336,28 +349,6 @@ impl WorkloadCertIdentity {
         self.allow_dns_fallback = allow;
         self
     }
-
-    fn select_principal(&self, info: &crate::CertInfo) -> Option<PeerPrincipal> {
-        if let Some(prefix) = &self.uri_prefix {
-            if let Some(uri) = info.uris.iter().find(|u| u.starts_with(prefix.as_str())) {
-                return Some(PeerPrincipal::new(uri.as_str()));
-            }
-            if self.allow_dns_fallback {
-                return info.dns_names.first().map(|dns| PeerPrincipal::new(dns.as_str()));
-            }
-            return None;
-        }
-        if let Some(spiffe) = info.uris.iter().find(|u| u.starts_with("spiffe://")) {
-            return Some(PeerPrincipal::new(spiffe.as_str()));
-        }
-        if let Some(uri) = info.uris.first() {
-            return Some(PeerPrincipal::new(uri.as_str()));
-        }
-        if self.allow_dns_fallback {
-            return info.dns_names.first().map(|dns| PeerPrincipal::new(dns.as_str()));
-        }
-        None
-    }
 }
 
 impl Authenticator for WorkloadCertIdentity {
@@ -370,16 +361,50 @@ impl Authenticator for WorkloadCertIdentity {
             return None;
         }
         let leaf = peer.certificates.first()?;
-        let info = crate::x509::parse_cert_info(leaf)?;
-        let principal = self.select_principal(&info)?;
-        if !self.allowed_principals.is_empty() && !self.allowed_principals.iter().any(|pat| principal.matches(pat)) {
+        let mut matched_uri: Option<&str> = None;
+        let mut first_uri: Option<&str> = None;
+        let mut first_dns: Option<&str> = None;
+        let uri_prefix = self.uri_prefix.as_deref();
+        let allow_dns = self.allow_dns_fallback;
+        let (_, not_after) = crate::x509::parse_cert_fields(
+            leaf.as_ref(),
+            &mut |u| {
+                if let Some(prefix) = uri_prefix {
+                    if matched_uri.is_none() && u.starts_with(prefix) {
+                        matched_uri = Some(u);
+                    }
+                } else {
+                    if first_uri.is_none() {
+                        first_uri = Some(u);
+                    }
+                    if matched_uri.is_none() && u.starts_with("spiffe://") {
+                        matched_uri = Some(u);
+                    }
+                }
+            },
+            &mut |d| {
+                if allow_dns && first_dns.is_none() {
+                    first_dns = Some(d);
+                }
+            },
+        )?;
+        let principal_str = if uri_prefix.is_some() {
+            matched_uri.or(if allow_dns { first_dns } else { None })?
+        } else {
+            matched_uri.or(first_uri).or(if allow_dns { first_dns } else { None })?
+        };
+        if !self.allowed_principals.is_empty()
+            && !self.allowed_principals.iter().any(|pat| principal_matches_str(principal_str, pat))
+        {
             return None;
         }
-        let auth = PeerAuth { principal: Some(principal), expires_at: info.not_after };
-        if auth.is_expired() {
-            return None;
+        if let Some(exp) = not_after {
+            let exp_us = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+            if axon::trace::unix_micros() >= exp_us {
+                return None;
+            }
         }
-        Some(auth)
+        Some(PeerAuth { principal: Some(PeerPrincipal::new(principal_str)), expires_at: not_after })
     }
 }
 

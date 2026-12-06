@@ -476,7 +476,8 @@ fn put_opt_bytes(out: &mut BytesMut, value: Option<&Bytes>) {
     }
 }
 
-fn take_opt_bytes(buf: &mut &[u8]) -> Option<Option<Bytes>> {
+#[inline]
+fn take_opt_bytes_ref(body: &Bytes, buf: &mut &[u8]) -> Option<Option<Bytes>> {
     match take_u8(buf)? {
         0 => Some(None),
         1 => {
@@ -484,28 +485,29 @@ fn take_opt_bytes(buf: &mut &[u8]) -> Option<Option<Bytes>> {
             if len > MAX_LEASE_VALUE_BYTES {
                 return None;
             }
-            Some(Some(Bytes::copy_from_slice(take_slice(buf, len)?)))
+            Some(Some(body.slice_ref(take_slice(buf, len)?)))
         }
         _ => None,
     }
 }
 
-pub(crate) fn encode_meta_req(req: &MetaReq) -> Bytes {
-    let mut out = BytesMut::new();
-    match req {
-        MetaReq::Inspect { key } => {
-            out.put_u8(META_INSPECT);
-            put_str(&mut out, key);
-        }
-        MetaReq::PutValue { key, epoch, node, seq, value } => {
-            out.put_u8(META_PUT_VALUE);
-            put_str(&mut out, key);
-            out.put_u64(*epoch);
-            put_str(&mut out, node);
-            out.put_u64(*seq);
-            put_opt_bytes(&mut out, value.as_ref());
-        }
-    }
+pub(crate) fn encode_meta_inspect(key: &str) -> Bytes {
+    let mut out = BytesMut::with_capacity(3 + key.len());
+    out.put_u8(META_INSPECT);
+    put_str(&mut out, key);
+    out.freeze()
+}
+
+pub(crate) fn encode_meta_put_value(key: &str, epoch: u64, node: &str, seq: u64, value: Option<&Bytes>) -> Bytes {
+    let val_len = value.map_or(1, |v| 3 + v.len());
+    let cap = 1 + (2 + key.len()) + 8 + (2 + node.len()) + 8 + val_len;
+    let mut out = BytesMut::with_capacity(cap);
+    out.put_u8(META_PUT_VALUE);
+    put_str(&mut out, key);
+    out.put_u64(epoch);
+    put_str(&mut out, node);
+    out.put_u64(seq);
+    put_opt_bytes(&mut out, value);
     out.freeze()
 }
 
@@ -518,7 +520,7 @@ pub(crate) fn decode_meta_req(body: Bytes) -> Option<MetaReq> {
             let epoch = take_u64(&mut buf)?;
             let node = Arc::from(take_str_slice(&mut buf)?);
             let seq = take_u64(&mut buf)?;
-            let value = take_opt_bytes(&mut buf)?;
+            let value = take_opt_bytes_ref(&body, &mut buf)?;
             MetaReq::PutValue { key, epoch, node, seq, value }
         }
         _ => return None,
@@ -527,9 +529,11 @@ pub(crate) fn decode_meta_req(body: Bytes) -> Option<MetaReq> {
 }
 
 pub(crate) fn encode_meta_rep(rep: &MetaRep) -> Bytes {
-    let mut out = BytesMut::new();
     match rep {
         MetaRep::Inspected { live_holder, promise_epoch, value } => {
+            let holder_len = live_holder.as_ref().map_or(1, |(_, n)| 1 + 8 + 2 + n.len());
+            let val_len = value.as_ref().map_or(1, |v| 1 + 8 + 8 + v.data.as_ref().map_or(1, |d| 3 + d.len()));
+            let mut out = BytesMut::with_capacity(1 + holder_len + 8 + val_len);
             out.put_u8(META_INSPECTED);
             match live_holder {
                 Some((epoch, node)) => {
@@ -549,16 +553,18 @@ pub(crate) fn encode_meta_rep(rep: &MetaRep) -> Bytes {
                 }
                 None => out.put_u8(0),
             }
+            out.freeze()
         }
-        MetaRep::Accepted => out.put_u8(META_ACCEPTED),
+        MetaRep::Accepted => Bytes::from_static(&[META_ACCEPTED]),
         MetaRep::Refused(epoch) => {
+            let mut out = BytesMut::with_capacity(9);
             out.put_u8(META_REFUSED);
             out.put_u64(*epoch);
+            out.freeze()
         }
-        MetaRep::Warming => out.put_u8(META_WARMING),
-        MetaRep::Full => out.put_u8(META_FULL),
+        MetaRep::Warming => Bytes::from_static(&[META_WARMING]),
+        MetaRep::Full => Bytes::from_static(&[META_FULL]),
     }
-    out.freeze()
 }
 
 pub(crate) fn decode_meta_rep(body: Bytes) -> Option<MetaRep> {
@@ -580,7 +586,7 @@ pub(crate) fn decode_meta_rep(body: Bytes) -> Option<MetaRep> {
                 1 => {
                     let epoch = take_u64(&mut buf)?;
                     let seq = take_u64(&mut buf)?;
-                    let data = take_opt_bytes(&mut buf)?;
+                    let data = take_opt_bytes_ref(&body, &mut buf)?;
                     Some(StoredValue { epoch, seq, data })
                 }
                 _ => return None,
@@ -807,6 +813,8 @@ fn put_top(out: &mut BytesMut, epoch: u64) {
 
 #[inline]
 fn put_value(out: &mut BytesMut, key: &str, value: &StoredValue) {
+    let val_len = value.data.as_ref().map_or(1, |d| 3 + d.len());
+    out.reserve(8 + 1 + 2 + key.len() + 16 + val_len);
     put_frame(out, |out| {
         out.put_u8(LOG_VALUE);
         put_str(out, key);

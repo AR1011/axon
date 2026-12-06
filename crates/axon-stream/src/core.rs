@@ -771,6 +771,38 @@ impl Wakes {
         }
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        !self.reconcile && self.local_order.is_empty() && self.peers.is_empty() && self.demand.is_empty()
+    }
+
+    /// Zero-allocation fast path when only `1..=8` local wakes are pending.
+    /// Returns `Some(count)` if handled in `out`, or `None` if empty or non-local/larger wakes exist.
+    #[inline]
+    fn take_local_only_small(&mut self, out: &mut [u64; 8]) -> Option<usize> {
+        let n = self.local_order.len();
+        if n == 0 || n > out.len() || self.reconcile || !self.peers.is_empty() || !self.demand.is_empty() {
+            return None;
+        }
+        for (i, id) in self.local_order.drain(..).enumerate() {
+            out[i] = id;
+            if id >= self.local_base {
+                let off = id - self.local_base;
+                if off < Self::LOCAL_BITS_MAX {
+                    let word = (off >> 6) as usize;
+                    if word < self.local_bits.len() {
+                        self.local_bits[word] &= !(1u64 << (off & 63));
+                    }
+                    continue;
+                }
+            }
+            if !self.local_overflow.is_empty() {
+                self.local_overflow.remove(&id);
+            }
+        }
+        Some(n)
+    }
+
     fn take(&mut self) -> Vec<Wake> {
         let cap = usize::from(self.reconcile) + self.local_order.len() + self.peers.len() + self.demand.len();
         if cap == 0 {
@@ -1479,9 +1511,23 @@ impl<A: Authorizer> RelayCore<A> {
         })
     }
 
+    #[inline]
+    pub(crate) fn has_wakes(&self) -> bool {
+        !self.wakes.is_empty() || self.hub.has_crossed()
+    }
+
+    /// Zero-allocation fast path when only `1..=8` local wakes are pending and no watched demand crossed.
+    #[inline]
+    pub(crate) fn take_local_wakes_small(&mut self, out: &mut [u64; 8]) -> Option<usize> {
+        if self.hub.has_crossed() {
+            return None;
+        }
+        self.wakes.take_local_only_small(out)
+    }
+
     pub fn take_wakes(&mut self) -> Vec<Wake> {
-        let crossed = self.hub.take_crossed();
-        if !crossed.is_empty() {
+        if self.hub.has_crossed() {
+            let crossed = self.hub.take_crossed();
             self.crossed.extend(crossed);
             self.wakes.reconcile();
         }
@@ -1791,7 +1837,34 @@ impl<A: Authorizer> RelayCore<A> {
     }
 
     pub fn publish(&mut self, key: &StreamKey, records: Vec<Payload>) -> Result<Cursor, PublishError<Vec<Payload>>> {
-        self.publish_admitted(key, records, None, |_| Ok(()))
+        self.publish_unrated(key, records, None)
+    }
+
+    /// Fast path for [`publish_admitted`](Self::publish_admitted) when no external rate quota applies.
+    pub(crate) fn publish_unrated(
+        &mut self,
+        key: &StreamKey,
+        records: Vec<Payload>,
+        trace: Option<axon::TraceContext>,
+    ) -> Result<Cursor, PublishError<Vec<Payload>>> {
+        if !self.originated.contains(key) {
+            return Err(PublishError { error: StreamError::UnknownStream, returned: records });
+        }
+        let mut store = lock(&self.store);
+        let room = store.ring_room(key);
+        if room.is_none() && self.disk.as_ref().is_none_or(|d| !d.holds(key)) {
+            let (batch, state_bytes) = self.hub.publish_unadmitted(&self.local, key, records, trace)?;
+            if let Some(state) = state_bytes {
+                store.hold_state(key, state);
+            }
+            let cursor = batch.cursor();
+            let _ = store.append(key, &batch);
+            drop(store);
+            self.wake_key(key);
+            return Ok(cursor);
+        }
+        drop(store);
+        self.publish_admitted(key, records, trace, |_| Ok(()))
     }
 
     /// Publishes once the batch has passed every check of the hub and the ring, and then `admit`.
@@ -1987,10 +2060,6 @@ impl<A: Authorizer> RelayCore<A> {
     /// Current queued bytes, records, and events for local subscription `id`, or `None` if unknown.
     pub fn subscription_usage(&self, id: u64) -> Option<QueueUsage> {
         self.hub.subscription_usage(id)
-    }
-
-    pub(crate) fn is_pollable(&self, id: u64) -> bool {
-        self.hub.is_pollable(id)
     }
 
     pub fn close_stream(&mut self, key: &StreamKey) -> Result<(), StreamError> {
@@ -2234,6 +2303,18 @@ impl<A: Authorizer> RelayCore<A> {
         }
         self.wakes.reconcile();
         Ok(id)
+    }
+
+    /// Single-lookup poll for [`StreamMux`](crate::StreamMux), returning `(event, has_more, open)`.
+    #[inline]
+    pub(crate) fn poll_mux(&mut self, id: u64) -> (Option<StreamEvent>, bool, bool) {
+        if let Ok(res) = self.hub.poll_mux_fast(id) {
+            return res;
+        }
+        let event = self.poll(id);
+        let open = self.hub.contains(id);
+        let has_more = open && self.hub.is_pollable(id);
+        (event, has_more, open)
     }
 
     /// `None` means nothing yet; check [`is_subscribed`](Self::is_subscribed) to tell that from the end.

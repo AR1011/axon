@@ -78,8 +78,16 @@ pub const MAX_NAME: usize = 256;
 
 /// Not empty, at most `max` bytes, and no control characters: the names and ids every crate takes.
 #[doc(hidden)]
+#[inline]
 pub fn valid_text(s: &str, max: usize) -> bool {
-    (1..=max).contains(&s.len()) && !s.chars().any(char::is_control)
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > max {
+        return false;
+    }
+    if bytes.is_ascii() {
+        return !bytes.iter().any(|&b| b < 0x20 || b == 0x7f);
+    }
+    !s.chars().any(char::is_control)
 }
 
 /// What the unit tests share.

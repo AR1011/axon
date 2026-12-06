@@ -1,15 +1,56 @@
 //! Who may do what, per principal: a verified TLS certificate principal (SPIFFE URI or DNS SAN)
 //! when present, or the node id after its first DNS label otherwise.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
-use axon_net::{Peer, PeerPrincipal};
+use axon_net::Peer;
 
 use crate::engine::{Action, Authorizer};
+
+#[derive(Clone, Copy, Debug, Default)]
+struct StrFxBuildHasher;
+
+struct StrFxHasher(u64);
+
+impl BuildHasher for StrFxBuildHasher {
+    type Hasher = StrFxHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        StrFxHasher(0)
+    }
+}
+
+impl Hasher for StrFxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        }
+        let mut tail = 0u64;
+        for &b in rem {
+            tail = (tail << 8) | u64::from(b);
+        }
+        if !rem.is_empty() {
+            h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
 
 /// The principal a node id belongs to: the id after its first DNS label, so `n3.svc-a.example` is `svc-a.example`.
 /// An id with no dot is its own principal. One wildcard certificate per deployable (`*.svc-a.example`) then binds
 /// each of its nodes to the principal; under `SharedSecret` the id is a claim, and so is its principal.
+#[inline]
 pub fn principal(node_id: &str) -> &str {
     node_id.split_once('.').map_or(node_id, |(_, rest)| rest)
 }
@@ -39,18 +80,55 @@ impl Allow {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StreamGrant {
+    namespace: Box<str>,
+    /// Bitmask for access codes `0..64` (covers all `axon_stream::Access` values in O(1)).
+    low_mask: u64,
+    /// Overflow access codes `>= 64`.
+    high: Vec<u8>,
+}
+
+impl StreamGrant {
+    fn new(namespace: String, access: impl IntoIterator<Item = u8>) -> Self {
+        let mut low_mask = 0u64;
+        let mut high = Vec::new();
+        for a in access {
+            if a < 64 {
+                low_mask |= 1u64 << a;
+            } else {
+                high.push(a);
+            }
+        }
+        Self { namespace: namespace.into_boxed_str(), low_mask, high }
+    }
+
+    #[inline]
+    fn allows(&self, namespace: &str, access: u8) -> bool {
+        if &*self.namespace != "*" && &*self.namespace != namespace {
+            return false;
+        }
+        if access < 64 { (self.low_mask & (1u64 << access)) != 0 } else { self.high.contains(&access) }
+    }
+}
+
 /// What one principal may do; [`Allow`] starts one.
 #[derive(Clone, Debug, Default)]
 pub struct Grants {
     calls: Vec<String>,
     spawns: Vec<String>,
     watches: Vec<String>,
-    streams: Vec<(String, Vec<u8>)>,
+    streams: Vec<StreamGrant>,
+    has_axon_call: bool,
 }
 
 impl Grants {
     pub fn call(mut self, prefix: impl Into<String>) -> Self {
-        self.calls.push(prefix.into());
+        let prefix = prefix.into();
+        if prefix.starts_with("axon.") {
+            self.has_axon_call = true;
+        }
+        self.calls.push(prefix);
         self
     }
 
@@ -65,43 +143,95 @@ impl Grants {
     }
 
     pub fn stream<A: Into<u8>>(mut self, namespace: impl Into<String>, access: impl IntoIterator<Item = A>) -> Self {
-        self.streams.push((namespace.into(), access.into_iter().map(Into::into).collect()));
+        self.streams.push(StreamGrant::new(namespace.into(), access.into_iter().map(Into::into)));
         self
     }
 
     fn merge(&mut self, more: Grants) {
+        self.has_axon_call |= more.has_axon_call;
         self.calls.extend(more.calls);
         self.spawns.extend(more.spawns);
         self.watches.extend(more.watches);
         self.streams.extend(more.streams);
     }
 
+    #[inline]
     fn names_axon(&self) -> bool {
-        self.calls.iter().any(|p| p.starts_with("axon."))
+        self.has_axon_call
     }
 
+    #[inline]
     fn calls_explicit(&self, name: &str) -> bool {
         self.calls.iter().any(|p| p == "*" || name.starts_with(p.as_str()))
     }
 
+    #[inline]
     fn allows_stream(&self, namespace: &str, access: u8) -> bool {
-        self.streams.iter().any(|(ns, granted)| (ns == "*" || ns == namespace) && granted.contains(&access))
+        self.streams.iter().any(|g| g.allows(namespace, access))
     }
 }
 
+#[inline]
 fn names(kinds: &[String], kind: &str) -> bool {
     kinds.iter().any(|k| k == "*" || k == kind)
 }
 
-/// Matches a verified peer principal against a rule pattern.
-/// For non-URI (DNS SAN) verified principals such as `*.svc-a.example` or `n1.svc-a.example`,
-/// also matches its verified DNS deployable principal (`svc-a.example`).
-fn verified_matches(p: &PeerPrincipal, pattern: &str) -> bool {
-    if p.matches(pattern) {
-        return true;
+#[derive(Clone, Debug)]
+enum WildcardKind {
+    Any,
+    Prefix(Box<str>),
+    DnsSuffix(Box<str>),
+    Literal,
+}
+
+#[derive(Clone, Debug)]
+struct WildcardRule {
+    pattern: Box<str>,
+    kind: WildcardKind,
+    grants: Grants,
+}
+
+impl WildcardRule {
+    fn new(pattern: String, grants: Grants) -> Self {
+        let kind = if pattern == "*" {
+            WildcardKind::Any
+        } else if let Some(prefix) = pattern.strip_suffix('*') {
+            WildcardKind::Prefix(prefix.into())
+        } else if let Some(suffix) = pattern.strip_prefix('*')
+            && suffix.starts_with('.')
+        {
+            WildcardKind::DnsSuffix(suffix.into())
+        } else {
+            WildcardKind::Literal
+        };
+        Self { pattern: pattern.into_boxed_str(), kind, grants }
     }
-    let s = p.as_str();
-    !s.contains("://") && principal(s) == pattern
+
+    #[inline]
+    fn matches_verified(&self, s: &str, is_uri: bool, derived: Option<&str>) -> bool {
+        if !s.is_empty() {
+            let direct = match &self.kind {
+                WildcardKind::Any => true,
+                WildcardKind::Prefix(prefix) => s.starts_with(&**prefix),
+                WildcardKind::DnsSuffix(suffix) => {
+                    s == &*self.pattern
+                        || (!is_uri
+                            && s.strip_suffix(&**suffix).is_some_and(|label| !label.is_empty() && !label.contains('.')))
+                }
+                WildcardKind::Literal => s == &*self.pattern,
+            };
+            if direct {
+                return true;
+            }
+        }
+        derived.is_some_and(|d| d == &*self.pattern)
+    }
+}
+
+#[inline]
+fn is_wildcard_pattern(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    !bytes.is_empty() && (bytes[0] == b'*' || bytes[bytes.len() - 1] == b'*')
 }
 
 /// A table of [`Grants`] per principal or principal pattern (`PeerPrincipal::matches`): what each deployable or
@@ -116,7 +246,10 @@ fn verified_matches(p: &PeerPrincipal, pattern: &str) -> bool {
 /// feature, the stream one.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
-    principals: BTreeMap<String, Grants>,
+    /// Exact non-wildcard rules for O(1) lookup (never iterated in hash order).
+    exact: HashMap<Box<str>, Grants, StrFxBuildHasher>,
+    /// Wildcard rules (`*`, trailing `*`, or leading `*.`) scanned in insertion order.
+    wildcards: Vec<WildcardRule>,
 }
 
 impl Rules {
@@ -127,88 +260,119 @@ impl Rules {
     /// Adds `grants` to what `principal` (an exact principal, a trailing `*` prefix pattern such as
     /// `"spiffe://cluster.local/ns/default/*"`, or a DNS principal such as `"svc-a.example"`) may do.
     pub fn allow(mut self, principal: impl Into<String>, grants: Grants) -> Self {
-        self.principals.entry(principal.into()).or_default().merge(grants);
+        let pat = principal.into();
+        if is_wildcard_pattern(&pat) {
+            if let Some(existing) = self.wildcards.iter_mut().find(|w| &*w.pattern == pat.as_str()) {
+                existing.grants.merge(grants);
+            } else {
+                self.wildcards.push(WildcardRule::new(pat, grants));
+            }
+        } else if let Some(existing) = self.exact.get_mut(pat.as_str()) {
+            existing.merge(grants);
+        } else {
+            self.exact.insert(pat.into_boxed_str(), grants);
+        }
         self
     }
 
-    /// All grant entries matching a verified TLS principal.
-    fn matching_verified<'a>(&'a self, p: &'a PeerPrincipal) -> impl Iterator<Item = &'a Grants> + 'a {
-        self.principals.iter().filter(move |(pat, _)| verified_matches(p, pat)).map(|(_, g)| g)
+    #[inline]
+    fn exact_node_grants(&self, node_id: &str) -> Option<&Grants> {
+        let derived = principal(node_id);
+        if is_wildcard_pattern(derived) {
+            self.wildcards.iter().find(|w| &*w.pattern == derived).map(|w| &w.grants)
+        } else {
+            self.exact.get(derived)
+        }
     }
 
-    /// All grant entries matching an unverified node id via [`principal`].
-    fn matching_node<'a>(&'a self, node_id: &'a str) -> impl Iterator<Item = &'a Grants> + 'a {
-        let derived = principal(node_id);
-        self.principals.iter().filter(move |(pat, _)| pat.as_str() == derived).map(|(_, g)| g)
+    /// Visits every [`Grants`] entry matching a verified principal `s`, stopping early if `f` returns `true`.
+    #[inline]
+    fn any_verified(&self, s: &str, mut f: impl FnMut(&Grants) -> bool) -> bool {
+        let is_uri = s.contains("://");
+        let derived = (!is_uri).then(|| principal(s));
+        if !s.is_empty()
+            && let Some(g) = self.exact.get(s)
+            && f(g)
+        {
+            return true;
+        }
+        if let Some(d) = derived
+            && (s.is_empty() || d != s)
+            && let Some(g) = self.exact.get(d)
+            && f(g)
+        {
+            return true;
+        }
+        for w in &self.wildcards {
+            if w.matches_verified(s, is_uri, derived) && f(&w.grants) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether node `node_id` (without a verified TLS principal) may have `access` (axon-stream's `Access`)
     /// to the streams of `namespace`.
     pub fn allows_stream(&self, node_id: &str, namespace: &str, access: impl Into<u8>) -> bool {
         let access = access.into();
-        self.matching_node(node_id).any(|g| g.allows_stream(namespace, access))
+        self.exact_node_grants(node_id).is_some_and(|g| g.allows_stream(namespace, access))
     }
 
     /// Whether a peer carrying verified TLS principal `principal` may have `access` (axon-stream's `Access`)
     /// to the streams of `namespace`.
     pub fn allows_stream_principal(&self, principal: &str, namespace: &str, access: impl Into<u8>) -> bool {
         let access = access.into();
-        let p = PeerPrincipal::new(principal);
-        self.matching_verified(&p).any(|g| g.allows_stream(namespace, access))
+        self.any_verified(principal, |g| g.allows_stream(namespace, access))
     }
 
-    fn check_grants<'a>(&self, grants: impl Iterator<Item = &'a Grants>, action: Action<'_>) -> bool {
+    #[inline]
+    fn authorize_verified(&self, s: &str, action: Action<'_>) -> bool {
         match action {
             Action::Call { name } => {
-                let mut explicit = false;
                 let mut names_axon = false;
-                for g in grants {
+                let explicit = self.any_verified(s, |g| {
                     if g.calls_explicit(name) {
-                        explicit = true;
-                        break;
+                        return true;
                     }
                     if g.names_axon() {
                         names_axon = true;
                     }
-                }
+                    false
+                });
                 explicit || (name.starts_with("axon.") && !names_axon)
             }
-            Action::Spawn { kind } => {
-                let mut allowed = false;
-                for g in grants {
-                    if names(&g.spawns, kind) {
-                        allowed = true;
-                        break;
-                    }
-                }
-                allowed
+            Action::Spawn { kind } => self.any_verified(s, |g| names(&g.spawns, kind)),
+            Action::Watch { kind } => self.any_verified(s, |g| names(&g.watches, kind)),
+        }
+    }
+
+    #[inline]
+    fn authorize_node(&self, node_id: &str, action: Action<'_>) -> bool {
+        match (self.exact_node_grants(node_id), action) {
+            (Some(g), Action::Call { name }) => {
+                g.calls_explicit(name) || (name.starts_with("axon.") && !g.names_axon())
             }
-            Action::Watch { kind } => {
-                let mut allowed = false;
-                for g in grants {
-                    if names(&g.watches, kind) {
-                        allowed = true;
-                        break;
-                    }
-                }
-                allowed
-            }
+            (None, Action::Call { name }) => name.starts_with("axon."),
+            (Some(g), Action::Spawn { kind }) => names(&g.spawns, kind),
+            (Some(g), Action::Watch { kind }) => names(&g.watches, kind),
+            (None, Action::Spawn { .. } | Action::Watch { .. }) => false,
         }
     }
 }
 
 impl Authorizer for Rules {
+    #[inline]
     fn authorize(&self, peer: &Peer, action: Action<'_>) -> bool {
         match peer.auth.principal.as_ref() {
-            Some(verified) => self.check_grants(self.matching_verified(verified), action),
-            None => self.check_grants(self.matching_node(&peer.identity.node_id), action),
+            Some(verified) => self.authorize_verified(verified.as_str(), action),
+            None => self.authorize_node(&peer.identity.node_id, action),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use axon_net::{Compression, Identity, Lane, PeerAuth};
+    use axon_net::{Compression, Identity, Lane, PeerAuth, PeerPrincipal};
 
     use super::*;
 

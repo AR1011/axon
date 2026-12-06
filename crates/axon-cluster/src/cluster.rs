@@ -389,7 +389,8 @@ impl<M> Schema<M> {
 #[derive(Default)]
 struct Routes {
     stale_mark: u64,
-    entries: HashMap<(Arc<str>, String), (Instant, Route)>,
+    total: usize,
+    by_node: HashMap<Arc<str>, HashMap<String, (Instant, Route)>>,
 }
 
 #[derive(Default)]
@@ -1608,6 +1609,30 @@ impl Inner {
         Ok(endpoint)
     }
 
+    /// Synchronous zero-allocation route cache lookup; returns `None` on miss or schema mismatch.
+    pub(crate) fn route_cached(
+        &self,
+        node: &Arc<str>,
+        name: &str,
+        protocol: u64,
+        schema: u16,
+    ) -> Option<Result<Target, ClusterError>> {
+        let mut routes = self.routes.lock();
+        let mark = self.engine.stale_routes.load(Relaxed);
+        if std::mem::replace(&mut routes.stale_mark, mark) != mark {
+            routes.by_node.clear();
+            routes.total = 0;
+        }
+        let cached = routes.by_node.get(node.as_ref())?.get(name).filter(|(expires, _)| *expires > Instant::now());
+        match cached.map(|(_, route)| route.target(node.clone(), protocol, schema)) {
+            None | Some(Err(ClusterError::SchemaMismatch { .. })) => None,
+            Some(target) => {
+                self.counters.route_hits.fetch_add(1, Relaxed);
+                Some(target)
+            }
+        }
+    }
+
     /// Where `name` on `node` takes `schema` of `protocol`, from the route cache or the node's directory.
     pub(crate) async fn route_on(
         &self,
@@ -1616,25 +1641,11 @@ impl Inner {
         protocol: u64,
         schema: u16,
     ) -> Result<Target, ClusterError> {
-        let key = (node.clone(), name.to_owned());
-        {
-            let mut routes = self.routes.lock();
-            let mark = self.engine.stale_routes.load(Relaxed);
-            if std::mem::replace(&mut routes.stale_mark, mark) != mark {
-                routes.entries.clear();
-            }
-            // A route that lacks the schema is asked again: it may have been cached before the node published it.
-            let cached = routes.entries.get(&key).filter(|(expires, _)| *expires > Instant::now());
-            match cached.map(|(_, route)| route.target(node.clone(), protocol, schema)) {
-                None | Some(Err(ClusterError::SchemaMismatch { .. })) => {}
-                Some(target) => {
-                    self.counters.route_hits.fetch_add(1, Relaxed);
-                    return target;
-                }
-            }
+        if let Some(target) = self.route_cached(node, name, protocol, schema) {
+            return target;
         }
         self.counters.route_misses.fetch_add(1, Relaxed);
-        let asked = self.engine.ask(node.clone(), DIRECTORY, Bytes::from(key.1.clone())).await;
+        let asked = self.engine.ask(node.clone(), DIRECTORY, Bytes::copy_from_slice(name.as_bytes())).await;
         let (incarnation, answer) = asked.map_err(crate::CallError::of_lookup)?;
         let answer = answer.unwrap_or_default();
         let found = (answer.first() == Some(&1)).then(|| answer.slice(1..));
@@ -1647,10 +1658,14 @@ impl Inner {
         if !current {
             return target;
         }
-        if routes.entries.len() >= 4096 {
-            routes.entries.clear();
+        if routes.total >= 4096 {
+            routes.by_node.clear();
+            routes.total = 0;
         }
-        routes.entries.insert(key, (Instant::now() + self.route_ttl, route));
+        let per_node = routes.by_node.entry(node.clone()).or_default();
+        if per_node.insert(name.to_owned(), (Instant::now() + self.route_ttl, route)).is_none() {
+            routes.total += 1;
+        }
         target
     }
 
@@ -1793,8 +1808,11 @@ impl Inner {
         }
         if !invalidate_peers.is_empty() {
             let mut routes = self.routes.lock();
-            #[expect(clippy::disallowed_methods, reason = "pure predicate; order cannot affect which routes remain")]
-            routes.entries.retain(|(node, _), _| !invalidate_peers.contains(&node.as_ref()));
+            for peer in invalidate_peers {
+                if let Some(removed) = routes.by_node.remove(peer) {
+                    routes.total = routes.total.saturating_sub(removed.len());
+                }
+            }
         }
         self.rebalance.notify_one();
         true

@@ -84,7 +84,12 @@ impl Placement {
     /// beside the new one, so every caller reaches a key placed there. Every node reads the same view, so all pick the
     /// same.
     pub fn candidates<'a>(&self, view: &'a View, kind: &str) -> Vec<&'a Member> {
-        self.candidate_indices(view, kind).into_iter().map(|i| &view.members[i]).collect()
+        let known = view.known(kind, self);
+        let mut out = Vec::with_capacity(known.len());
+        for &(idx, _) in known.iter() {
+            out.push(&view.members[idx]);
+        }
+        out
     }
 
     /// Indices into `view.members` of [`Self::candidates`], avoiding per-member `Vec<u16>` schema allocations.
@@ -178,15 +183,187 @@ impl Placement {
 #[derive(Default)]
 pub(crate) struct Candidates {
     maps: RwLock<CandidateMaps>,
+    /// Fast-path cache for admitted nodes when both `required` and `required_principals` are empty.
+    all_admitted: OnceLock<Arc<AdmittedSet>>,
     /// Indices of `!m.available()` members in `View::members`, worked out once on first `unavailable_ahead`.
     unavailable: OnceLock<Box<[usize]>>,
 }
 
+/// Contiguously packed admitted node ids for cache-friendly rendezvous scoring.
+pub(crate) struct AdmittedSet {
+    pub(crate) nodes: Arc<[Arc<str>]>,
+    packed: Box<[u8]>,
+    spans: Box<[(u32, u16)]>,
+    /// True when every node id has exact length 8 bytes (unrolled 4-way ILP fast path).
+    all_len_8: bool,
+}
+
+impl AdmittedSet {
+    fn from_nodes(nodes: Arc<[Arc<str>]>) -> Self {
+        let total_bytes: usize = nodes.iter().map(|n| n.len()).sum();
+        let can_pack = total_bytes <= u32::MAX as usize && nodes.iter().all(|n| n.len() <= u16::MAX as usize);
+        if !can_pack {
+            return Self { nodes, packed: Box::new([]), spans: Box::new([]), all_len_8: false };
+        }
+        let mut packed = Vec::with_capacity(total_bytes);
+        let mut spans = Vec::with_capacity(nodes.len());
+        let mut all_len_8 = !nodes.is_empty();
+        for n in nodes.iter() {
+            let off = packed.len() as u32;
+            let len = n.len() as u16;
+            if len != 8 {
+                all_len_8 = false;
+            }
+            packed.extend_from_slice(n.as_bytes());
+            spans.push((off, len));
+        }
+        Self { nodes, packed: packed.into_boxed_slice(), spans: spans.into_boxed_slice(), all_len_8 }
+    }
+
+    /// Ranks all admitted nodes for a precomputed `(scope, key)` FNV prefix, highest rendezvous rank first.
+    pub(crate) fn order_with_prefix(&self, prefix: u64) -> Vec<Arc<str>> {
+        let n = self.nodes.len();
+        if n <= 1 {
+            return self.nodes.to_vec();
+        }
+        if n <= 256 {
+            let mut buf = [(0u64, 0u32); 256];
+            self.fill_scores(prefix, &mut buf[..n]);
+            let sorted: &[(u64, u32)] = if n <= 40 {
+                buf[..n].sort_unstable();
+                &buf[..n]
+            } else {
+                let mut out_buf = [(0u64, 0u32); 256];
+                bucket_sort_32(&buf[..n], &mut out_buf[..n]);
+                let mut out = Vec::with_capacity(n);
+                for &(_, inv_idx) in &out_buf[..n] {
+                    out.push(self.nodes[(!inv_idx) as usize].clone());
+                }
+                return out;
+            };
+            let mut out = Vec::with_capacity(n);
+            for &(_, inv_idx) in sorted {
+                out.push(self.nodes[(!inv_idx) as usize].clone());
+            }
+            return out;
+        }
+        let mut ranked = vec![(0u64, 0u32); n];
+        self.fill_scores(prefix, &mut ranked);
+        ranked.sort_unstable();
+        let mut out = Vec::with_capacity(n);
+        for (_, inv_idx) in ranked {
+            out.push(self.nodes[(!inv_idx) as usize].clone());
+        }
+        out
+    }
+
+    /// Computes `(!score, !(idx as u32))` for every node using 4-way interleaved FNV-1a + splitmix64.
+    /// Since `self.nodes` is sorted ascending by node id, ascending `(!score, !idx)` matches descending `(score, node_id)`.
+    #[inline]
+    fn fill_scores(&self, prefix: u64, dst: &mut [(u64, u32)]) {
+        let packed = &self.packed;
+        let spans = &self.spans;
+        let n = self.nodes.len();
+        if spans.is_empty() {
+            for (i, node) in self.nodes.iter().enumerate() {
+                dst[i] = (!mix(fnv_slice(prefix, node.as_bytes())), !(i as u32));
+            }
+            return;
+        }
+        if self.all_len_8 {
+            let (chunks, _) = packed.as_chunks::<8>();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let (c0, c1, c2, c3) = (&chunks[i], &chunks[i + 1], &chunks[i + 2], &chunks[i + 3]);
+                let (mut h0, mut h1, mut h2, mut h3) = (prefix, prefix, prefix, prefix);
+                for k in 0..8 {
+                    h0 = (h0 ^ c0[k] as u64).wrapping_mul(FNV_PRIME);
+                    h1 = (h1 ^ c1[k] as u64).wrapping_mul(FNV_PRIME);
+                    h2 = (h2 ^ c2[k] as u64).wrapping_mul(FNV_PRIME);
+                    h3 = (h3 ^ c3[k] as u64).wrapping_mul(FNV_PRIME);
+                }
+                dst[i] = (!mix(h0), !(i as u32));
+                dst[i + 1] = (!mix(h1), !((i + 1) as u32));
+                dst[i + 2] = (!mix(h2), !((i + 2) as u32));
+                dst[i + 3] = (!mix(h3), !((i + 3) as u32));
+                i += 4;
+            }
+            while i < n {
+                dst[i] = (!mix(fnv_slice(prefix, &chunks[i])), !(i as u32));
+                i += 1;
+            }
+            return;
+        }
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let (o0, l0) = spans[i];
+            let (o1, l1) = spans[i + 1];
+            let (o2, l2) = spans[i + 2];
+            let (o3, l3) = spans[i + 3];
+            let s0 = &packed[o0 as usize..o0 as usize + l0 as usize];
+            let s1 = &packed[o1 as usize..o1 as usize + l1 as usize];
+            let s2 = &packed[o2 as usize..o2 as usize + l2 as usize];
+            let s3 = &packed[o3 as usize..o3 as usize + l3 as usize];
+            let (h0, h1, h2, h3) = score4(prefix, s0, s1, s2, s3);
+            dst[i] = (!h0, !(i as u32));
+            dst[i + 1] = (!h1, !((i + 1) as u32));
+            dst[i + 2] = (!h2, !((i + 2) as u32));
+            dst[i + 3] = (!h3, !((i + 3) as u32));
+            i += 4;
+        }
+        while i < n {
+            let (o, l) = spans[i];
+            let s = &packed[o as usize..o as usize + l as usize];
+            dst[i] = (!mix(fnv_slice(prefix, s)), !(i as u32));
+            i += 1;
+        }
+    }
+}
+
+/// 5-bit MSB bucket distribution + tiny insertion sort per bucket for `40 < n <= 256`.
+#[inline]
+fn bucket_sort_32(src: &[(u64, u32)], dst: &mut [(u64, u32)]) {
+    const BUCKETS: usize = 32;
+    let mut counts = [0u16; BUCKETS];
+    for &(k, _) in src {
+        counts[(k >> 59) as usize] += 1;
+    }
+    let mut starts = [0usize; BUCKETS];
+    let mut sum = 0usize;
+    for b in 0..BUCKETS {
+        starts[b] = sum;
+        sum += counts[b] as usize;
+    }
+    let mut cursors = starts;
+    for &item in src {
+        let b = (item.0 >> 59) as usize;
+        let p = cursors[b];
+        dst[p] = item;
+        cursors[b] = p + 1;
+    }
+    for b in 0..BUCKETS {
+        let s = starts[b];
+        let e = cursors[b];
+        if e - s > 1 {
+            // Insertion sort over average ~3 elements per bucket.
+            for idx in (s + 1)..e {
+                let val = dst[idx];
+                let mut j = idx;
+                while j > s && dst[j - 1] > val {
+                    dst[j] = dst[j - 1];
+                    j -= 1;
+                }
+                dst[j] = val;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct CandidateMaps {
-    known: HashMap<u64, Vec<KnownEntry>>,
+    known: HashMap<u64, Vec<KnownEntry>, axon::IdHash>,
     known_count: usize,
-    admitted: HashMap<u64, Vec<AdmittedEntry>>,
+    admitted: HashMap<u64, Vec<AdmittedEntry>, axon::IdHash>,
     admitted_count: usize,
 }
 
@@ -204,13 +381,44 @@ struct KnownEntry {
 struct AdmittedEntry {
     required: BTreeMap<String, String>,
     required_principals: BTreeSet<String>,
-    nodes: Arc<[Arc<str>]>,
+    set: Arc<AdmittedSet>,
 }
 
 const MAX_CACHED_CANDIDATES: usize = 1024;
 
+#[derive(Default)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+}
+
+#[inline]
 fn hash_known(kind: &str, placement: &Placement) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = FastKeyHasher::default();
     kind.hash(&mut h);
     placement.required.hash(&mut h);
     placement.preferred.hash(&mut h);
@@ -218,8 +426,9 @@ fn hash_known(kind: &str, placement: &Placement) -> u64 {
     h.finish()
 }
 
+#[inline]
 fn hash_required(required: &BTreeMap<String, String>, required_principals: &BTreeSet<String>) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = FastKeyHasher::default();
     required.hash(&mut h);
     required_principals.hash(&mut h);
     h.finish()
@@ -350,7 +559,25 @@ impl View {
     }
 
     /// Cached sorted admitted node ids for `placement.required` and `placement.required_principals`.
+    #[inline]
     pub(crate) fn admitted_cached(&self, placement: &Placement) -> Arc<[Arc<str>]> {
+        self.admitted_set_cached(placement).nodes.clone()
+    }
+
+    /// Cached packed admitted node set for `placement.required` and `placement.required_principals`.
+    #[inline]
+    pub(crate) fn admitted_set_cached(&self, placement: &Placement) -> Arc<AdmittedSet> {
+        if placement.required.is_empty() && placement.required_principals.is_empty() {
+            return self
+                .candidates
+                .all_admitted
+                .get_or_init(|| {
+                    let nodes: Arc<[Arc<str>]> =
+                        self.admitted(placement).map(|m| Arc::<str>::from(m.record.id.as_str())).collect();
+                    Arc::new(AdmittedSet::from_nodes(nodes))
+                })
+                .clone();
+        }
         let h = hash_required(&placement.required, &placement.required_principals);
         {
             let maps = self.candidates.maps.read();
@@ -359,17 +586,18 @@ impl View {
                     if entry.required == placement.required
                         && entry.required_principals == placement.required_principals
                     {
-                        return entry.nodes.clone();
+                        return entry.set.clone();
                     }
                 }
             }
         }
         let nodes: Arc<[Arc<str>]> = self.admitted(placement).map(|m| Arc::<str>::from(m.record.id.as_str())).collect();
+        let set = Arc::new(AdmittedSet::from_nodes(nodes));
         let mut maps = self.candidates.maps.write();
         if let Some(bucket) = maps.admitted.get(&h) {
             for entry in bucket {
                 if entry.required == placement.required && entry.required_principals == placement.required_principals {
-                    return entry.nodes.clone();
+                    return entry.set.clone();
                 }
             }
         }
@@ -378,21 +606,30 @@ impl View {
             maps.admitted.entry(h).or_default().push(AdmittedEntry {
                 required: placement.required.clone(),
                 required_principals: placement.required_principals.clone(),
-                nodes: nodes.clone(),
+                set: set.clone(),
             });
         }
-        nodes
+        set
     }
+}
+
+/// Precomputes the FNV-1a prefix for `scope` followed by a zero separator byte.
+#[inline]
+pub(crate) fn scope_prefix(scope: &str) -> u64 {
+    fnv_byte(fnv_slice(FNV_OFFSET, scope.as_bytes()), 0)
+}
+
+/// Extends a precomputed `scope_prefix` with `key` and a zero separator byte.
+#[inline]
+pub(crate) fn key_prefix_from(scope_prefix: u64, key: &str) -> u64 {
+    fnv_byte(fnv_slice(scope_prefix, key.as_bytes()), 0)
 }
 
 /// [`hash`] of `kind`, `key` and a node id, in two steps: FNV reads a byte at a time, so the kind and key are hashed
 /// once for all the nodes.
 #[inline]
 fn prefix(kind: &str, key: &str) -> u64 {
-    let h = fnv_slice(FNV_OFFSET, kind.as_bytes());
-    let h = fnv_byte(h, 0);
-    let h = fnv_slice(h, key.as_bytes());
-    fnv_byte(h, 0)
+    key_prefix_from(scope_prefix(kind), key)
 }
 
 #[inline]
@@ -400,17 +637,45 @@ fn score(prefix: u64, node: &str) -> u64 {
     mix(fnv_slice(prefix, node.as_bytes()))
 }
 
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+/// Computes four independent FNV-1a + splitmix64 scores in parallel to exploit instruction-level parallelism.
+#[inline]
+fn score4(prefix: u64, s0: &[u8], s1: &[u8], s2: &[u8], s3: &[u8]) -> (u64, u64, u64, u64) {
+    let min_len = s0.len().min(s1.len()).min(s2.len()).min(s3.len());
+    let (mut h0, mut h1, mut h2, mut h3) = (prefix, prefix, prefix, prefix);
+    for i in 0..min_len {
+        h0 = (h0 ^ s0[i] as u64).wrapping_mul(FNV_PRIME);
+        h1 = (h1 ^ s1[i] as u64).wrapping_mul(FNV_PRIME);
+        h2 = (h2 ^ s2[i] as u64).wrapping_mul(FNV_PRIME);
+        h3 = (h3 ^ s3[i] as u64).wrapping_mul(FNV_PRIME);
+    }
+    if s0.len() > min_len {
+        h0 = fnv_slice(h0, &s0[min_len..]);
+    }
+    if s1.len() > min_len {
+        h1 = fnv_slice(h1, &s1[min_len..]);
+    }
+    if s2.len() > min_len {
+        h2 = fnv_slice(h2, &s2[min_len..]);
+    }
+    if s3.len() > min_len {
+        h3 = fnv_slice(h3, &s3[min_len..]);
+    }
+    (mix(h0), mix(h1), mix(h2), mix(h3))
+}
+
 #[inline]
 fn fnv_slice(mut h: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
-        h = (h ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+        h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
     }
     h
 }
 
 #[inline]
 fn fnv_byte(h: u64, byte: u8) -> u64 {
-    (h ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    (h ^ byte as u64).wrapping_mul(FNV_PRIME)
 }
 
 /// FNV-1a from `seed`, finished with `mix`, as FNV's high bits mix poorly: the same on every node, whatever the process.
@@ -423,7 +688,7 @@ const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a's rounds from `h`, unfinished.
 pub(crate) fn fnv(mut h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
     for byte in bytes {
-        h = (h ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+        h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
     }
     h
 }
@@ -432,7 +697,34 @@ pub(crate) fn fnv(mut h: u64, bytes: impl Iterator<Item = u8>) -> u64 {
 /// keys whose winner changed.
 pub fn rendezvous<'a>(kind: &str, key: &str, candidates: &[&'a Member]) -> Option<&'a Member> {
     let prefix = prefix(kind, key);
-    candidates.iter().copied().max_by_key(|m| rank(prefix, &m.record.id))
+    let mut best: Option<(u64, &'a Member)> = None;
+    let mut i = 0usize;
+    let n = candidates.len();
+    while i + 4 <= n {
+        let (m0, m1, m2, m3) = (candidates[i], candidates[i + 1], candidates[i + 2], candidates[i + 3]);
+        let (h0, h1, h2, h3) = score4(
+            prefix,
+            m0.record.id.as_bytes(),
+            m1.record.id.as_bytes(),
+            m2.record.id.as_bytes(),
+            m3.record.id.as_bytes(),
+        );
+        for (h, m) in [(h0, m0), (h1, m1), (h2, m2), (h3, m3)] {
+            if best.is_none_or(|(bh, bm)| h > bh || (h == bh && m.record.id > bm.record.id)) {
+                best = Some((h, m));
+            }
+        }
+        i += 4;
+    }
+    while i < n {
+        let m = candidates[i];
+        let h = score(prefix, &m.record.id);
+        if best.is_none_or(|(bh, bm)| h > bh || (h == bh && m.record.id > bm.record.id)) {
+            best = Some((h, m));
+        }
+        i += 1;
+    }
+    best.map(|(_, m)| m)
 }
 
 /// Every node ranked for `key`, first choice first: [`rendezvous`]'s order for no kind, so a node leaving moves only the
