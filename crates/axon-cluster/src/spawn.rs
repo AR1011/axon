@@ -946,7 +946,7 @@ impl Inner {
         ];
         for (id, name, admit) in system {
             let (protocol, schema, lane) = (CONTROL_PROTOCOL, SYSTEM_SCHEMA, Lane::Control);
-            let entry = Entry { name: name.into(), protocol, schema, lane, admit };
+            let entry = Entry { name: name.into(), protocol, schema, lane, epoch: 0, admit };
             self.engine.register(Some(id), false, entry)?;
         }
         Ok(())
@@ -1188,7 +1188,7 @@ impl Inner {
             self.verify_placement_principals(Some(&request.kind), &request.placement).await;
         }
         let incarnation = self.engine.local.identity.incarnation;
-        let route = |endpoints| Route { incarnation, protocol: kind.protocol, endpoints };
+        let route = |endpoints| Route { incarnation, epoch: 0, protocol: kind.protocol, endpoints };
         let placed = |u: &Unique| Placed { route: route(u.endpoints.to_arc()), epoch: u.epoch, started: false };
 
         let slot = request.key.as_deref().map(|key| (kind.name.clone(), Arc::<str>::from(key)));
@@ -1716,6 +1716,7 @@ impl Inner {
             let placed = state.unique.lock().get(key.as_str()).filter(|u| u.live()).map(|u| Placed {
                 route: Route {
                     incarnation: self.engine.local.identity.incarnation,
+                    epoch: 0,
                     protocol,
                     endpoints: u.endpoints.to_arc(),
                 },
@@ -3327,7 +3328,7 @@ mod tests {
             &request.encode()[..],
             [1, 0, 1, b'k', 0, 1, b'7', 0, 1, 0, 1, b'z', 0, 1, b'a', 0, 0, 0, 1, 0, 1, b'p', b'x']
         );
-        let route = Route { incarnation: 9, protocol: 3, endpoints: [(17, 2, Lane::Bulk)].into() };
+        let route = Route { incarnation: 9, epoch: 0, protocol: 3, endpoints: [(17, 2, Lane::Bulk)].into() };
         let placed = Placed { route, epoch: Some(5), started: true }.encode();
         assert_eq!(&placed[..], [0, 0, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 17, 0, 2, 2]);
         let back = Placed::decode(9, placed.clone()).unwrap();

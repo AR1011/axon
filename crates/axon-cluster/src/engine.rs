@@ -32,8 +32,9 @@ use axon_net::rustls::pki_types::ServerName;
 use axon_net::rustls::{ClientConfig, ServerConfig};
 use axon_net::{
     AcceptLimits, Backoff, ClientTls, DialError, Error, Frame, Lane, Listener, ListenerStatsReader, Peer, PeerAuth,
-    PeerContext, PeerPrincipal, Receiver, Redial, Sender, ServerTls, SessionStats, SubmitReason, Timeout,
+    Receiver, Redial, Sender, ServerTls, SessionStats, SubmitReason, Timeout,
 };
+pub use axon_net::{Tls, TlsFiles};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use tokio::runtime::Handle;
@@ -66,72 +67,9 @@ pub trait Authorizer: Send + Sync + 'static {
     fn authorize(&self, peer: &Peer, action: Action<'_>) -> bool;
 }
 
-#[derive(Clone)]
-pub struct Tls {
-    pub server: Arc<ServerConfig>,
-    pub client: Arc<ClientConfig>,
-}
-
-impl Tls {
-    /// Certificates that fail a handshake with themselves under `name`, what peers dial this node by, or that this
-    /// node's authenticator would not take as its own, would make it another node.
-    /// Returns this node's verified [`PeerPrincipal`] when accepted.
-    fn check(
-        &self,
-        transport: &axon_net::Config,
-        name: ServerName<'static>,
-    ) -> Result<Option<PeerPrincipal>, &'static str> {
-        use axon_net::rustls::{ClientConnection, Connection, ServerConnection};
-        let refused = Err("the certificates do not pass a TLS handshake under this node's id");
-        let client = ClientConnection::new(self.client.clone(), name).map(Connection::from);
-        let server = ServerConnection::new(self.server.clone()).map(Connection::from);
-        let (Ok(mut client), Ok(mut server)) = (client, server) else { return refused };
-        // TLS 1.2 with a client certificate takes two round trips, TLS 1.3 after a HelloRetryRequest three.
-        for _ in 0..4 {
-            if !client.is_handshaking() && !server.is_handshaking() {
-                break;
-            }
-            if shuttle(&mut client, &mut server).and_then(|()| shuttle(&mut server, &mut client)).is_none() {
-                return refused;
-            }
-        }
-        if client.is_handshaking() || server.is_handshaking() {
-            return refused;
-        }
-        let takes = |certificates: Option<&[_]>| {
-            let (identity, namespace) = (&transport.identity, &transport.namespace);
-            let certificates = certificates.unwrap_or_default();
-            let peer = PeerContext { identity, namespace, remote: None, secure: true, certificates };
-            catch_unwind(AssertUnwindSafe(|| transport.auth.authenticate(&peer))).ok().flatten()
-        };
-        let (Some(client_auth), Some(server_auth)) =
-            (takes(client.peer_certificates()), takes(server.peer_certificates()))
-        else {
-            return Err("this node's authenticator does not take the certificates as this node's id");
-        };
-        if transport.enforce_cert_expiry && (client_auth.is_expired() || server_auth.is_expired()) {
-            return Err("the certificates are expired");
-        }
-        Ok(server_auth.principal.or(client_auth.principal))
-    }
-}
-
 /// A node is dialled by its id when that is a server name, else by its address.
 fn dial_name(id: &str, address: SocketAddr) -> ServerName<'static> {
     ServerName::try_from(id.to_owned()).unwrap_or_else(|_| address.ip().into())
-}
-
-fn shuttle(from: &mut axon_net::rustls::Connection, to: &mut axon_net::rustls::Connection) -> Option<()> {
-    let mut bytes = Vec::new();
-    while from.wants_write() {
-        from.write_tls(&mut bytes).ok()?;
-    }
-    let mut rest = &bytes[..];
-    while !rest.is_empty() {
-        to.read_tls(&mut rest).ok()?;
-        to.process_new_packets().ok()?;
-    }
-    Some(())
 }
 
 /// The longest a call's budget runs: a longer one is cut to it, rather than overflow an `Instant` or the wire's
@@ -289,6 +227,8 @@ pub(crate) struct Entry {
     pub schema: u16,
     /// Where callers send: a call that comes on another lane is served all the same.
     pub lane: Lane,
+    /// Monotonic publication fencing epoch (`0` for plain `publish` / `serve`).
+    pub epoch: u64,
     pub admit: Admit,
 }
 
@@ -2033,15 +1973,21 @@ impl Engine {
         authorizer.is_none_or(|authorizer| authorizer.authorize(peer, action))
     }
 
-    /// `1 | route`, or `0`.
+    /// `1 | route` (epoch 0), `2 | epoch u64 | route` (epoch > 0), or `0`.
     fn lookup(&self, name: &[u8]) -> Bytes {
         let registry = self.registry.read();
         let found = std::str::from_utf8(name).ok().filter(|_| self.open.load(Relaxed));
         let Some(ids) = found.and_then(|n| registry.by_name.get(n)) else {
             return Bytes::from_static(&[0]);
         };
-        let mut out = BytesMut::with_capacity(9 + 11 * ids.len());
-        out.put_u8(1);
+        let epoch = ids.iter().map(|id| registry.by_id[id].epoch).max().unwrap_or(0);
+        let mut out = BytesMut::with_capacity(if epoch > 0 { 17 } else { 9 } + 11 * ids.len());
+        if epoch > 0 {
+            out.put_u8(2);
+            out.put_u64(epoch);
+        } else {
+            out.put_u8(1);
+        }
         let endpoints = ids.iter().map(|id| (*id, registry.by_id[id].schema, registry.by_id[id].lane));
         crate::cluster::Route::put(&mut out, registry.by_id[&ids[0]].protocol, endpoints);
         out.freeze()

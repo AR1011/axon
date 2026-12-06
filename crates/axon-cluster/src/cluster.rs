@@ -28,7 +28,7 @@ use crate::spawn::{ExitJob, Kind, LeaseShards, SlotKey};
 pub(crate) type TakingMap = HashMap<SlotKey, usize>;
 pub(crate) type WatchMap = BTreeMap<Arc<str>, BTreeMap<Arc<str>, Arc<Notify>>>;
 use crate::wire::*;
-use crate::{ClusterError, DiscoveryError, NamedRef, Nodes, Placement, Rejection, RemoteRef, ServiceRef};
+use crate::{ClusterError, DiscoveryError, FallbackRef, NamedRef, Nodes, Placement, Rejection, RemoteRef, ServiceRef};
 
 const MAX_CONTROL_REQUEST: usize = 64 << 10;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -276,7 +276,7 @@ impl<'a> EndpointBuilder<'a> {
             cluster.register_protocol_name(protocol, label);
         }
         let admit: Admit = Arc::new(move |peer, body, reply| handler(&peer.identity, body, reply).map(|()| None));
-        cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, admit })
+        cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, epoch: 0, admit })
     }
 
     /// Like [`serve`](Self::serve), exposing the authenticated session's [`Peer`] metadata
@@ -293,7 +293,7 @@ impl<'a> EndpointBuilder<'a> {
             cluster.register_protocol_name(protocol, label);
         }
         let admit: Admit = Arc::new(move |peer, body, reply| handler(peer, body, reply).map(|()| None));
-        cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, admit })
+        cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, epoch: 0, admit })
     }
 }
 
@@ -307,6 +307,7 @@ pub struct ControlRequest {
 
 pub(crate) struct Route {
     pub incarnation: u128,
+    pub epoch: u64,
     pub protocol: u64,
     /// Each schema the name is served at, the endpoint that takes it and the lane it is served on.
     pub endpoints: Arc<[Endpoint]>,
@@ -342,7 +343,11 @@ impl Route {
     }
 
     /// `None` for a malformed route, one with a lane this build does not know among them.
-    pub fn decode(incarnation: u128, mut body: Bytes) -> Option<Self> {
+    pub fn decode(incarnation: u128, body: Bytes) -> Option<Self> {
+        Self::decode_with_epoch(incarnation, 0, body)
+    }
+
+    fn decode_with_epoch(incarnation: u128, epoch: u64, mut body: Bytes) -> Option<Self> {
         if body.len() < 19 || body.len() % 11 != 8 {
             return None;
         }
@@ -350,7 +355,20 @@ impl Route {
         let endpoints = std::iter::from_fn(|| {
             body.has_remaining().then(|| Some((body.get_u64(), body.get_u16(), Lane::from_byte(body.get_u8())?)))
         });
-        Some(Self { incarnation, protocol, endpoints: endpoints.collect::<Option<_>>()? })
+        Some(Self { incarnation, epoch, protocol, endpoints: endpoints.collect::<Option<_>>()? })
+    }
+
+    /// Decodes a `DIRECTORY` reply: `1 | route` (epoch 0) or `2 | epoch u64 | route`.
+    pub fn decode_answer(incarnation: u128, answer: Bytes) -> Option<Self> {
+        match answer.first() {
+            Some(&1) => Self::decode_with_epoch(incarnation, 0, answer.slice(1..)),
+            Some(&2) if answer.len() >= 9 => {
+                let mut rest = answer.slice(1..);
+                let epoch = rest.get_u64();
+                Self::decode_with_epoch(incarnation, epoch, rest)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -890,13 +908,26 @@ impl Cluster {
         actor: &ActorHandle<P::Mailbox>,
         name: &str,
     ) -> Result<RemoteRef<P>, ClusterError> {
+        self.publish_epoch(actor, name, 0)
+    }
+
+    /// Like [`publish`](Self::publish), tagging the publication with a monotonic fencing `epoch`.
+    /// During failover overlap where multiple nodes publish `name` with distinct epochs, [`resolve`](Self::resolve)
+    /// and [`NamedRef`] deterministically select the single highest-epoch publisher instead of returning
+    /// [`ClusterError::Ambiguous`]. Equal highest epochs still return `Ambiguous`.
+    pub fn publish_epoch<P: ActorProtocol>(
+        &self,
+        actor: &ActorHandle<P::Mailbox>,
+        name: &str,
+        epoch: u64,
+    ) -> Result<RemoteRef<P>, ClusterError> {
         if name.is_empty() || name.len() > 256 {
             return Err(ClusterError::Config("name must be 1..=256 bytes"));
         }
-        let endpoint = self.0.expose(actor, Schema::of::<P>(), name.into(), true, true)?;
+        let endpoint = self.0.expose_epoch(actor, Schema::of::<P>(), name.into(), true, true, epoch)?;
         let (node, incarnation) = (self.0.local_node().into(), self.0.engine.local.identity.incarnation);
         let target = Target { node, incarnation, endpoint, protocol: P::ID, schema: P::SCHEMA, lane: P::LANE };
-        Ok(RemoteRef::new(self.0.engine.clone(), target, None))
+        Ok(RemoteRef::new(self.0.engine.clone(), target, (epoch > 0).then_some(epoch)))
     }
 
     /// Fenced: once this returns, nothing more is admitted through the reference.
@@ -908,8 +939,8 @@ impl Cluster {
     }
 
     pub async fn resolve_on<P: WireProtocol>(&self, node: &str, name: &str) -> Result<RemoteRef<P>, ClusterError> {
-        let target = self.0.route_on(&node.into(), name, P::ID, P::SCHEMA).await?;
-        Ok(RemoteRef::new(self.0.engine.clone(), target, None))
+        let (target, epoch) = self.0.route_on_epoch(&node.into(), name, P::ID, P::SCHEMA).await?;
+        Ok(RemoteRef::new(self.0.engine.clone(), target, (epoch > 0).then_some(epoch)))
     }
 
     /// Every instance published under `name` on an available node, and each node that could not be asked with why:
@@ -932,7 +963,7 @@ impl Cluster {
             let (mut lookups, mut asked) = (tokio::task::JoinSet::new(), Vec::new());
             for node in chunk {
                 let (inner, at, name) = (self.0.clone(), node.clone(), name.to_owned());
-                let lookup = async move { inner.route_on(&at, &name, P::ID, P::SCHEMA).await };
+                let lookup = async move { inner.route_on_epoch(&at, &name, P::ID, P::SCHEMA).await };
                 asked.push((lookups.spawn(lookup).id(), node));
             }
             while let Some(done) = lookups.join_next_with_id().await {
@@ -940,7 +971,9 @@ impl Cluster {
                 let (id, target) = done.unwrap_or_else(|e| (e.id(), Err(ClusterError::Closed)));
                 let node = asked.iter().find(|&&(i, _)| i == id).map(|&(_, n)| n.clone()).expect("spawned above");
                 match target {
-                    Ok(target) => found.push(RemoteRef::new(self.0.engine.clone(), target, None)),
+                    Ok((target, epoch)) => {
+                        found.push(RemoteRef::new(self.0.engine.clone(), target, (epoch > 0).then_some(epoch)));
+                    }
                     Err(ClusterError::NotFound) => {}
                     Err(error) => failed.push((node.to_string(), error)),
                 }
@@ -949,7 +982,8 @@ impl Cluster {
         (found, failed)
     }
 
-    /// The single instance published under `name` anywhere in the cluster. A node that cannot be asked fails it.
+    /// The single instance published under `name` anywhere in the cluster (or the unique highest-epoch publisher
+    /// when multiple nodes publish with distinct epochs). A node that cannot be asked fails it.
     pub async fn resolve<P: WireProtocol>(&self, name: &str) -> Result<RemoteRef<P>, ClusterError> {
         self.resolve_among(name, &Placement::default()).await
     }
@@ -959,13 +993,18 @@ impl Cluster {
         name: &str,
         placement: &Placement,
     ) -> Result<RemoteRef<P>, ClusterError> {
-        let (mut found, failed) = self.resolve_all_among(name, placement).await;
+        let (found, failed) = self.resolve_all_among::<P>(name, placement).await;
         if let Some((_, error)) = failed.into_iter().next() {
             return Err(error);
         }
-        match found.len() {
-            0 => Err(ClusterError::NotFound),
-            1 => Ok(found.remove(0)),
+        if found.is_empty() {
+            return Err(ClusterError::NotFound);
+        }
+        let max_epoch = found.iter().map(|r| r.epoch().unwrap_or(0)).max().unwrap_or(0);
+        let mut winners: Vec<RemoteRef<P>> =
+            found.into_iter().filter(|r| r.epoch().unwrap_or(0) == max_epoch).collect();
+        match winners.len() {
+            1 => Ok(winners.remove(0)),
             n => Err(ClusterError::Ambiguous(n)),
         }
     }
@@ -980,6 +1019,16 @@ impl Cluster {
     /// [`Retry::Resolve`](crate::Retry::Resolve). [`among`](NamedRef::among) narrows the nodes it asks. No I/O here.
     pub fn named<P: WireProtocol>(&self, name: &str) -> NamedRef<P> {
         NamedRef::new(self.downgrade(), name, &Placement::default())
+    }
+
+    /// Client-side rolling-upgrade reference for `name`: calls `New` first, falls back to `Old` on
+    /// `SchemaMismatch`, caches the downgraded mark, and probes `New` at most once per `probe_every` until upgraded.
+    pub fn named_with_fallback<New: WireProtocol, Old: WireProtocol>(
+        &self,
+        name: &str,
+        probe_every: Duration,
+    ) -> FallbackRef<New, Old> {
+        FallbackRef::new(self.downgrade(), name, &Placement::default(), probe_every)
     }
 
     /// A multi-replica ranked failover client for endpoints published under `name` on healthy,
@@ -1034,7 +1083,7 @@ impl Cluster {
             Ok(None)
         });
         let (name, protocol, schema) = (service.into(), CONTROL_PROTOCOL, SYSTEM_SCHEMA);
-        let entry = Entry { name, protocol, schema, lane: Lane::Live, admit };
+        let entry = Entry { name, protocol, schema, lane: Lane::Live, epoch: 0, admit };
         self.0.engine.register(None, true, entry).map(drop)
     }
 
@@ -1551,9 +1600,21 @@ impl Inner {
         published: bool,
         watch_exit: bool,
     ) -> Result<u64, ClusterError> {
+        self.expose_epoch(actor, schema, name, published, watch_exit, 0)
+    }
+
+    pub fn expose_epoch<M: Send + 'static>(
+        &self,
+        actor: &ActorHandle<M>,
+        schema: Schema<M>,
+        name: Arc<str>,
+        published: bool,
+        watch_exit: bool,
+        epoch: u64,
+    ) -> Result<u64, ClusterError> {
         let address = actor.address.clone();
         let admit = move |message| address.try_tell(message).map(|_| None).map_err(refused);
-        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit)
+        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit, epoch)
     }
 
     /// An endpoint on whichever generation of a supervised actor is running. Between two, a send or a request waits
@@ -1576,9 +1637,10 @@ impl Inner {
             }
             told => told.map(|_| None).map_err(refused),
         };
-        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit)
+        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit, 0)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal helper shared by expose variants")]
     fn expose_to<M: Send + 'static>(
         &self,
         admit: impl Fn(M) -> Result<Option<Waiting>, Rejection> + Send + Sync + 'static,
@@ -1587,6 +1649,7 @@ impl Inner {
         name: Arc<str>,
         published: bool,
         watch_exit: bool,
+        epoch: u64,
     ) -> Result<u64, ClusterError> {
         if protocol == 0 {
             return Err(ClusterError::Config("protocol ID 0 is reserved for Unaddressed"));
@@ -1596,7 +1659,7 @@ impl Inner {
             self.engine.meters.register_protocol_name(protocol, protocol_name);
         }
         let admit: Admit = Arc::new(move |_, body, reply| admit(decode(body, reply)?));
-        let endpoint = self.engine.register(None, published, Entry { name, protocol, schema, lane, admit })?;
+        let endpoint = self.engine.register(None, published, Entry { name, protocol, schema, lane, epoch, admit })?;
         if watch_exit {
             Arc::new(UnregisterOnExit {
                 engine: self.engine.clone(),
@@ -1609,6 +1672,34 @@ impl Inner {
         Ok(endpoint)
     }
 
+    /// Evicts cached directory routes for `name` (on `node`, or across all nodes when `node` is `None`).
+    pub(crate) fn invalidate_route(&self, node: Option<&str>, name: &str) {
+        let mut routes = self.routes.lock();
+        match node {
+            Some(node) => {
+                if let Some(per_node) = routes.by_node.get_mut(node)
+                    && per_node.remove(name).is_some()
+                {
+                    routes.total = routes.total.saturating_sub(1);
+                }
+            }
+            None => {
+                let mut removed = 0usize;
+                #[expect(
+                    clippy::disallowed_methods,
+                    clippy::iter_over_hash_type,
+                    reason = "removing one key per node; iteration order cannot matter"
+                )]
+                for per_node in routes.by_node.values_mut() {
+                    if per_node.remove(name).is_some() {
+                        removed += 1;
+                    }
+                }
+                routes.total = routes.total.saturating_sub(removed);
+            }
+        }
+    }
+
     /// Synchronous zero-allocation route cache lookup; returns `None` on miss or schema mismatch.
     pub(crate) fn route_cached(
         &self,
@@ -1617,6 +1708,16 @@ impl Inner {
         protocol: u64,
         schema: u16,
     ) -> Option<Result<Target, ClusterError>> {
+        self.route_cached_epoch(node, name, protocol, schema).map(|res| res.map(|(target, _)| target))
+    }
+
+    pub(crate) fn route_cached_epoch(
+        &self,
+        node: &Arc<str>,
+        name: &str,
+        protocol: u64,
+        schema: u16,
+    ) -> Option<Result<(Target, u64), ClusterError>> {
         let mut routes = self.routes.lock();
         let mark = self.engine.stale_routes.load(Relaxed);
         if std::mem::replace(&mut routes.stale_mark, mark) != mark {
@@ -1624,7 +1725,7 @@ impl Inner {
             routes.total = 0;
         }
         let cached = routes.by_node.get(node.as_ref())?.get(name).filter(|(expires, _)| *expires > Instant::now());
-        match cached.map(|(_, route)| route.target(node.clone(), protocol, schema)) {
+        match cached.map(|(_, route)| route.target(node.clone(), protocol, schema).map(|t| (t, route.epoch))) {
             None | Some(Err(ClusterError::SchemaMismatch { .. })) => None,
             Some(target) => {
                 self.counters.route_hits.fetch_add(1, Relaxed);
@@ -1641,16 +1742,26 @@ impl Inner {
         protocol: u64,
         schema: u16,
     ) -> Result<Target, ClusterError> {
-        if let Some(target) = self.route_cached(node, name, protocol, schema) {
+        self.route_on_epoch(node, name, protocol, schema).await.map(|(target, _)| target)
+    }
+
+    pub(crate) async fn route_on_epoch(
+        &self,
+        node: &Arc<str>,
+        name: &str,
+        protocol: u64,
+        schema: u16,
+    ) -> Result<(Target, u64), ClusterError> {
+        if let Some(target) = self.route_cached_epoch(node, name, protocol, schema) {
             return target;
         }
         self.counters.route_misses.fetch_add(1, Relaxed);
         let asked = self.engine.ask(node.clone(), DIRECTORY, Bytes::copy_from_slice(name.as_bytes())).await;
         let (incarnation, answer) = asked.map_err(crate::CallError::of_lookup)?;
         let answer = answer.unwrap_or_default();
-        let found = (answer.first() == Some(&1)).then(|| answer.slice(1..));
-        let route = found.and_then(|body| Route::decode(incarnation, body)).ok_or(ClusterError::NotFound)?;
-        let target = route.target(node.clone(), protocol, schema);
+        let route = Route::decode_answer(incarnation, answer).ok_or(ClusterError::NotFound)?;
+        let epoch = route.epoch;
+        let target = route.target(node.clone(), protocol, schema).map(|t| (t, epoch));
         let mut routes = self.routes.lock();
         // Read under the lock `apply` clears the routes under, after it has taken the new view: an answer from a boot
         // the view has replaced meanwhile is not kept past that clear.

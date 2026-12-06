@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axon::trace::random_u64;
@@ -14,6 +17,90 @@ use crate::engine::{Engine, LONGEST, LinkCache, Parts, Target};
 use crate::placement::Strategy;
 use crate::wire::{REQUEST, SEND, WireProtocol};
 use crate::{CallError, Cluster, ClusterError, Placement, Rejection, Retry, WeakCluster};
+
+type BoxedFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Polls up to `concurrency` boxed futures at a time in one task and returns results in exact input order.
+struct BoundedConcurrent<T> {
+    pending: Vec<(usize, BoxedFut<T>)>,
+    active: Vec<(usize, BoxedFut<T>)>,
+    results: Vec<Option<T>>,
+    concurrency: usize,
+}
+
+impl<T> BoundedConcurrent<T> {
+    fn new(futures: Vec<BoxedFut<T>>, concurrency: usize) -> Self {
+        let len = futures.len();
+        let concurrency = concurrency.max(1);
+        let mut results = Vec::with_capacity(len);
+        results.resize_with(len, || None);
+        let mut pending: Vec<_> = futures.into_iter().enumerate().collect();
+        pending.reverse();
+        let mut this = Self { pending, active: Vec::with_capacity(concurrency.min(len)), results, concurrency };
+        this.fill();
+        this
+    }
+
+    fn fill(&mut self) {
+        while self.active.len() < self.concurrency {
+            let Some(next) = self.pending.pop() else { break };
+            self.active.push(next);
+        }
+    }
+}
+
+impl<T: Unpin> Future for BoundedConcurrent<T> {
+    type Output = Vec<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < this.active.len() {
+                match this.active[i].1.as_mut().poll(cx) {
+                    Poll::Ready(out) => {
+                        let (idx, _) = this.active.swap_remove(i);
+                        this.results[idx] = Some(out);
+                        progressed = true;
+                    }
+                    Poll::Pending => i += 1,
+                }
+            }
+            this.fill();
+            if this.active.is_empty() && this.pending.is_empty() {
+                let out = this.results.drain(..).map(|slot| slot.expect("all futures completed")).collect();
+                return Poll::Ready(out);
+            }
+            if !progressed {
+                return Poll::Pending;
+            }
+        }
+    }
+}
+
+/// Decision returned by a retry predicate passed to [`NamedRef::request_until_with`] or
+/// [`KeyedRef::request_until_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetryAction {
+    /// Stop retrying and return the error immediately.
+    Stop,
+    /// Back off and retry against the current target until the deadline.
+    Retry,
+    /// Drop the cached target (and route cache entry), back off, re-resolve, and retry until the deadline.
+    ReResolve,
+}
+
+impl RetryAction {
+    /// Default classification matching [`ClusterError::retry`].
+    pub fn from_error(error: &ClusterError) -> Self {
+        match error.retry() {
+            Retry::Later => Self::Retry,
+            Retry::Resolve => Self::ReResolve,
+            Retry::IfIdempotent | Retry::Never => Self::Stop,
+        }
+    }
+}
 
 /// A typed reference to one endpoint on one boot of one node. It never retargets: after the
 /// actor or the node is gone, calls fail and the holder resolves again.
@@ -234,6 +321,44 @@ impl<P: WireProtocol> KeyedRefs<P> {
         }
         found
     }
+
+    /// Concurrently sends `message` to each `(key, init_bytes)` pair within one shared `within` deadline,
+    /// returning `(key, result)` pairs in exact input order.
+    pub async fn scatter_request<I, K>(
+        &self,
+        keys: I,
+        message: P::Message,
+        within: Duration,
+    ) -> Vec<(String, Result<P::Reply, ClusterError>)>
+    where
+        I: IntoIterator<Item = (K, Bytes)>,
+        K: Into<String>,
+        P::Reply: Send + Unpin + 'static,
+    {
+        let items: Vec<(String, Bytes)> = keys.into_iter().map(|(k, b)| (k.into(), b)).collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let encoded = match P::encode(message) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return items.into_iter().map(|(k, _)| (k, Err(ClusterError::Call(err.clone())))).collect();
+            }
+        };
+        let deadline = Instant::now() + within.min(LONGEST);
+        let futures: Vec<BoxedFut<_>> = items
+            .into_iter()
+            .map(|(key, init)| {
+                let target = self.get(&key, init);
+                let body = encoded.clone();
+                Box::pin(async move {
+                    let res = target.0.request_encoded_by(body, deadline).await;
+                    (key, res)
+                }) as BoxedFut<_>
+            })
+            .collect();
+        BoundedConcurrent::new(futures, 64).await
+    }
 }
 
 impl<P> KeyedRefs<P> {
@@ -264,6 +389,7 @@ pub struct NamedRef<P>(Arc<Follow<P>>);
 struct Follow<P> {
     cluster: WeakCluster,
     lookup: Lookup,
+    answer_margin: Duration,
     current: Mutex<Option<RemoteRef<P>>>,
 }
 
@@ -278,24 +404,26 @@ const REFUSED: Backoff = Backoff { initial: Duration::from_millis(10), max: Dura
 impl<P: WireProtocol> KeyedRef<P> {
     pub(crate) fn new(cluster: WeakCluster, kind: &str, key: &str, args: Bytes, placement: &Placement) -> Self {
         let (kind, key, placement) = (kind.to_owned(), key.to_owned(), placement.clone());
-        Self(Follow::new(cluster, Lookup::Key { kind, key, args, placement }))
+        Self(Follow::new(cluster, Lookup::Key { kind, key, args, placement }, Duration::ZERO))
     }
 
-    /// The node of the reference it keeps: `None` before its first call, and after a call failed with `Resolve`.
-    /// It and [`epoch`](Self::epoch) are separate reads, so a clone that asks again in between can change it.
-    pub fn node(&self) -> Option<Arc<str>> {
-        self.0.current.lock().as_ref().map(|r| r.target.node.clone())
-    }
-
-    /// The epoch of the reference it keeps, when keyed actors are strictly owned.
-    pub fn epoch(&self) -> Option<u64> {
-        self.0.current.lock().as_ref().and_then(RemoteRef::epoch)
+    /// Requires at least `margin` remaining before `deadline` to start another retry attempt in
+    /// [`request_until`](Self::request_until) / [`request_until_with`](Self::request_until_with).
+    pub fn with_answer_margin(self, margin: Duration) -> Self {
+        let Lookup::Key { kind, key, args, placement } = &self.0.lookup else {
+            unreachable!("a KeyedRef looks up a key")
+        };
+        Self(Follow::new(
+            self.0.cluster.clone(),
+            Lookup::Key { kind: kind.clone(), key: key.clone(), args: args.clone(), placement: placement.clone() },
+            margin,
+        ))
     }
 }
 
 impl<P: WireProtocol> NamedRef<P> {
     pub(crate) fn new(cluster: WeakCluster, name: &str, among: &Placement) -> Self {
-        Self(Follow::new(cluster, Lookup::Name(name.to_owned(), among.clone())))
+        Self(Follow::new(cluster, Lookup::Name(name.to_owned(), among.clone()), Duration::ZERO))
     }
 
     /// Looks the name up only on the nodes that carry every `required` label of `placement`, as
@@ -303,13 +431,53 @@ impl<P: WireProtocol> NamedRef<P> {
     /// leaves out holds no call up. It keeps no reference found before. No I/O here.
     pub fn among(self, placement: &Placement) -> Self {
         let Lookup::Name(name, _) = &self.0.lookup else { unreachable!("a NamedRef looks up a name") };
-        Self::new(self.0.cluster.clone(), name, placement)
+        Self(Follow::new(self.0.cluster.clone(), Lookup::Name(name.clone(), placement.clone()), self.0.answer_margin))
+    }
+
+    /// Requires at least `margin` remaining before `deadline` to start another retry attempt in
+    /// [`request_until`](Self::request_until) / [`request_until_with`](Self::request_until_with).
+    pub fn with_answer_margin(self, margin: Duration) -> Self {
+        let Lookup::Name(name, among) = &self.0.lookup else { unreachable!("a NamedRef looks up a name") };
+        Self(Follow::new(self.0.cluster.clone(), Lookup::Name(name.clone(), among.clone()), margin))
     }
 }
 
 impl<P: WireProtocol> Follow<P> {
-    fn new(cluster: WeakCluster, lookup: Lookup) -> Arc<Self> {
-        Arc::new(Self { cluster, lookup, current: Mutex::new(None) })
+    fn new(cluster: WeakCluster, lookup: Lookup, answer_margin: Duration) -> Arc<Self> {
+        Arc::new(Self { cluster, lookup, answer_margin, current: Mutex::new(None) })
+    }
+
+    fn invalidate(&self, failed_node: Option<&str>) {
+        {
+            let mut current = self.current.lock();
+            let drop_it = match (failed_node, current.as_ref()) {
+                (None, Some(_)) => true,
+                (Some(node), Some(cur)) => cur.node() == node,
+                (_, None) => false,
+            };
+            if drop_it {
+                *current = None;
+            }
+        }
+        if let Lookup::Name(name, _) = &self.lookup
+            && let Some(cluster) = self.cluster.upgrade()
+        {
+            cluster.0.invalidate_route(failed_node, name);
+        }
+    }
+
+    async fn request_encoded_by(&self, encoded: Bytes, deadline: Instant) -> Result<P::Reply, ClusterError> {
+        let (remote, left) = self.remote_by(deadline).await?;
+        let within = left.min(remote.engine.cfg.request_timeout);
+        let res = match remote
+            .engine
+            .call_fast(&remote.target, &remote.cached, remote.local, REQUEST, encoded, Some(within))
+            .await
+        {
+            Ok(body) => P::decode_reply(body.ok_or(CallError::NoReply)?),
+            Err(e) => Err(e),
+        };
+        self.settle(&remote, res)
     }
 
     async fn remote(&self) -> Result<RemoteRef<P>, ClusterError> {
@@ -372,6 +540,22 @@ macro_rules! follows {
         }
 
         impl<P: WireProtocol> $t<P> {
+            /// The node of the reference it keeps: `None` before its first call, and after invalidation or a `Resolve` error.
+            pub fn node(&self) -> Option<Arc<str>> {
+                self.0.current.lock().as_ref().map(|r| r.target.node.clone())
+            }
+
+            /// The fencing epoch of the reference it keeps, when published with `publish_epoch` or strictly owned.
+            pub fn epoch(&self) -> Option<u64> {
+                self.0.current.lock().as_ref().and_then(RemoteRef::epoch)
+            }
+
+            /// Drops the cached target (if `failed_node` is `None` or matches the cached node) and evicts its
+            /// directory route cache entry so the next call re-resolves immediately.
+            pub fn invalidate(&self, failed_node: Option<&str>) {
+                self.0.invalidate(failed_node);
+            }
+
             /// A far node never refuses a tell, but it says when the actor it went to is gone: the tells sent
             /// meanwhile go to dead letters, and the first after that fails with `Resolve`, so the call after it
             /// looks again.
@@ -435,19 +619,194 @@ macro_rules! follows {
             where
                 P::Message: Clone,
             {
-                let (follow, message) = (&self.0, &message);
-                let again = |e: &ClusterError| matches!(e.retry(), Retry::Later | Retry::Resolve);
-                retry_until(deadline, again, || async move {
-                    let remote = timeout_at(deadline, follow.remote()).await.map_err(|_| None)?.map_err(Some)?;
+                self.request_until_with(message, deadline, RetryAction::from_error).await
+            }
+
+            /// Like [`request_until`](Self::request_until), letting `retry_policy` decide per error whether to
+            /// [`RetryAction::Stop`], [`RetryAction::Retry`] against the current target, or [`RetryAction::ReResolve`]
+            /// after invalidating the cached route.
+            pub async fn request_until_with<F>(
+                &self,
+                message: P::Message,
+                deadline: Instant,
+                mut retry_policy: F,
+            ) -> Result<P::Reply, ClusterError>
+            where
+                P::Message: Clone,
+                F: FnMut(&ClusterError) -> RetryAction,
+            {
+                let follow = &self.0;
+                let margin = follow.answer_margin;
+                let (mut failures, mut last) = (0u32, None);
+                loop {
+                    let now = Instant::now();
+                    if deadline.saturating_duration_since(now) <= margin {
+                        return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
+                    }
+                    let remote = match timeout_at(deadline, follow.remote()).await {
+                        Ok(Ok(remote)) => remote,
+                        Ok(Err(err)) => {
+                            match retry_policy(&err) {
+                                RetryAction::Stop => return Err(err),
+                                RetryAction::ReResolve => follow.invalidate(None),
+                                RetryAction::Retry => {}
+                            }
+                            failures += 1;
+                            let next = Instant::now() + REFUSED.delay(failures);
+                            if deadline.saturating_duration_since(next) <= margin {
+                                return Err(err);
+                            }
+                            last = Some(err);
+                            sleep_until(next).await;
+                            continue;
+                        }
+                        Err(_) => {
+                            return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
+                        }
+                    };
                     let within = deadline.saturating_duration_since(Instant::now()).min(remote.engine.cfg.request_timeout);
-                    follow.settle(&remote, remote.request_within(message.clone(), within).await).map_err(Some)
-                })
-                .await
+                    if within.is_zero() {
+                        return Err(last.unwrap_or_else(|| CallError::NotSent(SubmitReason::Deadline).into()));
+                    }
+                    match follow.settle(&remote, remote.request_within(message.clone(), within).await) {
+                        Ok(reply) => return Ok(reply),
+                        Err(err) => {
+                            match retry_policy(&err) {
+                                RetryAction::Stop => return Err(err),
+                                RetryAction::ReResolve => follow.invalidate(Some(remote.node())),
+                                RetryAction::Retry => {}
+                            }
+                            failures += 1;
+                            let next = Instant::now() + REFUSED.delay(failures);
+                            if deadline.saturating_duration_since(next) <= margin {
+                                return Err(err);
+                            }
+                            last = Some(err);
+                            sleep_until(next).await;
+                        }
+                    }
+                }
             }
         }
     )*};
 }
 follows!(KeyedRef, NamedRef);
+
+/// Policy governing how [`ServiceRef`] fails over across replicas on transport errors,
+/// timeouts, lost replies, and application-level soft refusals.
+pub struct FailoverPolicy<R> {
+    /// Retry at most once on another replica after `CallError::NoReply` or `CallError::OutcomeUnknown`
+    /// (never on `CallError::Timeout`).
+    pub resend_once_on_lost_reply: bool,
+    /// Fail over to the next replica on `CallError::Timeout`.
+    pub retry_on_timeout: bool,
+    /// Retry ranking rounds with backoff until deadline when all replicas fail with pre-delivery refusals.
+    pub relook: bool,
+    /// When `Some(pred)` and `pred(&reply)` is true, hold the soft refusal and try the next ranked replica once;
+    /// return the held reply if all remaining replicas fail or also soft-refuse.
+    pub try_next: Option<fn(&R) -> bool>,
+    /// When `Some(pred)` and a resend after a lost reply returns a reply where `pred(&reply)` is true,
+    /// discard the reply and surface the original lost-reply error instead.
+    pub distrust_resend: Option<fn(&R) -> bool>,
+}
+
+impl<R> Clone for FailoverPolicy<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R> Copy for FailoverPolicy<R> {}
+
+impl<R> Default for FailoverPolicy<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> std::fmt::Debug for FailoverPolicy<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FailoverPolicy")
+            .field("resend_once_on_lost_reply", &self.resend_once_on_lost_reply)
+            .field("retry_on_timeout", &self.retry_on_timeout)
+            .field("relook", &self.relook)
+            .field("try_next", &self.try_next.is_some())
+            .field("distrust_resend", &self.distrust_resend.is_some())
+            .finish()
+    }
+}
+
+impl<R> FailoverPolicy<R> {
+    pub const fn new() -> Self {
+        Self {
+            resend_once_on_lost_reply: false,
+            retry_on_timeout: false,
+            relook: false,
+            try_next: None,
+            distrust_resend: None,
+        }
+    }
+
+    pub const fn resend_once_on_lost_reply(mut self, allow: bool) -> Self {
+        self.resend_once_on_lost_reply = allow;
+        self
+    }
+
+    pub const fn retry_on_timeout(mut self, allow: bool) -> Self {
+        self.retry_on_timeout = allow;
+        self
+    }
+
+    pub const fn relook(mut self, allow: bool) -> Self {
+        self.relook = allow;
+        self
+    }
+
+    pub const fn try_next(mut self, pred: fn(&R) -> bool) -> Self {
+        self.try_next = Some(pred);
+        self
+    }
+
+    pub const fn distrust_resend(mut self, pred: fn(&R) -> bool) -> Self {
+        self.distrust_resend = Some(pred);
+        self
+    }
+}
+
+/// Options controlling [`ServiceRef::broadcast_tell`].
+#[derive(Clone, Debug)]
+pub struct BroadcastOptions {
+    /// Maximum time allowed per peer for route lookup + tell admission.
+    pub per_peer_timeout: Duration,
+    /// Duration to skip a peer after a lookup or tell failure to avoid lookup storms.
+    pub failure_cooldown: Duration,
+    /// Skip this local node when broadcasting.
+    pub skip_self: bool,
+    /// Maximum number of peers called concurrently.
+    pub max_concurrency: usize,
+}
+
+impl Default for BroadcastOptions {
+    fn default() -> Self {
+        Self {
+            per_peer_timeout: Duration::from_secs(2),
+            failure_cooldown: Duration::from_secs(5),
+            skip_self: false,
+            max_concurrency: 32,
+        }
+    }
+}
+
+/// Outcome of [`ServiceRef::broadcast_tell`].
+#[derive(Debug, Default)]
+pub struct BroadcastReport {
+    /// Peers whose outbox admitted the tell.
+    pub delivered: usize,
+    /// Peers skipped because of an active failure cooldown.
+    pub skipped_cooldown: usize,
+    /// Peers for which lookup or tell failed, along with the error.
+    pub failed: Vec<(Arc<str>, ClusterError)>,
+}
 
 /// A multi-replica ranked failover client for an endpoint published under one name across
 /// multiple nodes, created by [`Cluster::service`](crate::Cluster::service).
@@ -459,44 +818,60 @@ follows!(KeyedRef, NamedRef);
 ///
 /// By default, failover happens only on errors that prove the call did not run on the target
 /// (`NotFound`, `NotSent`, `Unreachable`, `NoRoute`, `StaleNode`, `Rejected(UnknownActor | Stopped | Full)`).
-/// Call [`resend_on_lost_reply(true)`](Self::resend_on_lost_reply) for idempotent operations that may
-/// also fail over on `Timeout` or `OutcomeUnknown`.
-pub struct ServiceRef<P>(Arc<ServiceInner<P>>);
+/// Call [`with_policy`](Self::with_policy) for response-aware failover, or
+/// [`resend_on_lost_reply(true)`](Self::resend_on_lost_reply) for idempotent operations.
+pub struct ServiceRef<P: WireProtocol>(Arc<ServiceInner<P>>);
 
-struct ServiceInner<P> {
+struct ServiceInner<P: WireProtocol> {
     cluster: WeakCluster,
     name: String,
     name_prefix: u64,
     placement: Placement,
-    resend_on_lost_reply: bool,
+    policy: FailoverPolicy<P::Reply>,
+    /// Legacy unbounded `OutcomeUnknown` resend when configured via `resend_on_lost_reply(true)`.
+    resend_unbounded: bool,
     spread: AtomicUsize,
     cached_admitted: Mutex<(u64, Option<Arc<crate::placement::AdmittedSet>>)>,
+    peer_cooldowns: Mutex<BTreeMap<Arc<str>, Instant>>,
     protocol: PhantomData<fn() -> P>,
 }
 
-impl<P> Clone for ServiceRef<P> {
+impl<P: WireProtocol> Clone for ServiceRef<P> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<P> std::fmt::Debug for ServiceRef<P> {
+impl<P: WireProtocol> std::fmt::Debug for ServiceRef<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ServiceRef({})", self.0.name)
     }
 }
 
-fn can_failover(error: &ClusterError, resend_on_lost_reply: bool) -> bool {
+fn is_pre_delivery_refusal(error: &ClusterError) -> bool {
     match error {
         ClusterError::NotFound => true,
-        ClusterError::Call(call) => match call {
-            CallError::NotSent(_) | CallError::Unreachable(_) | CallError::NoRoute | CallError::StaleNode => true,
-            CallError::Rejected(Rejection::UnknownActor | Rejection::Stopped | Rejection::Full) => true,
-            CallError::Timeout | CallError::OutcomeUnknown => resend_on_lost_reply,
-            _ => false,
-        },
+        ClusterError::Call(call) => matches!(
+            call,
+            CallError::NotSent(_)
+                | CallError::Unreachable(_)
+                | CallError::NoRoute
+                | CallError::StaleNode
+                | CallError::Rejected(Rejection::UnknownActor | Rejection::Stopped | Rejection::Full)
+        ),
         _ => false,
     }
+}
+
+fn is_lost_reply(error: &ClusterError) -> bool {
+    matches!(error, ClusterError::Call(CallError::NoReply | CallError::OutcomeUnknown))
+}
+
+fn can_failover_tell_send<R>(error: &ClusterError, policy: &FailoverPolicy<R>, resend_unbounded: bool) -> bool {
+    is_pre_delivery_refusal(error)
+        || (policy.retry_on_timeout && matches!(error, ClusterError::Call(CallError::Timeout)))
+        || ((policy.resend_once_on_lost_reply || resend_unbounded)
+            && matches!(error, ClusterError::Call(CallError::OutcomeUnknown)))
 }
 
 impl<P: WireProtocol> ServiceRef<P> {
@@ -506,9 +881,27 @@ impl<P: WireProtocol> ServiceRef<P> {
             name: name.to_owned(),
             name_prefix: crate::placement::scope_prefix(name),
             placement: placement.clone(),
-            resend_on_lost_reply: false,
+            policy: FailoverPolicy::new(),
+            resend_unbounded: false,
             spread: AtomicUsize::new(0),
             cached_admitted: Mutex::new((0, None)),
+            peer_cooldowns: Mutex::new(BTreeMap::new()),
+            protocol: PhantomData,
+        }))
+    }
+
+    /// Configures fine-grained response-aware failover via [`FailoverPolicy`].
+    pub fn with_policy(self, policy: FailoverPolicy<P::Reply>) -> Self {
+        Self(Arc::new(ServiceInner {
+            cluster: self.0.cluster.clone(),
+            name: self.0.name.clone(),
+            name_prefix: self.0.name_prefix,
+            placement: self.0.placement.clone(),
+            policy,
+            resend_unbounded: false,
+            spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
+            cached_admitted: Mutex::new((0, None)),
+            peer_cooldowns: Mutex::new(BTreeMap::new()),
             protocol: PhantomData,
         }))
     }
@@ -516,14 +909,19 @@ impl<P: WireProtocol> ServiceRef<P> {
     /// Whether `Timeout` and `OutcomeUnknown` errors may fail over to the next replica.
     /// Defaults to `false`; enable only for idempotent requests.
     pub fn resend_on_lost_reply(self, allow: bool) -> Self {
+        let mut policy = self.0.policy;
+        policy.resend_once_on_lost_reply = allow;
+        policy.retry_on_timeout = allow;
         Self(Arc::new(ServiceInner {
             cluster: self.0.cluster.clone(),
             name: self.0.name.clone(),
             name_prefix: self.0.name_prefix,
             placement: self.0.placement.clone(),
-            resend_on_lost_reply: allow,
+            policy,
+            resend_unbounded: allow,
             spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
             cached_admitted: Mutex::new((0, None)),
+            peer_cooldowns: Mutex::new(BTreeMap::new()),
             protocol: PhantomData,
         }))
     }
@@ -673,7 +1071,7 @@ impl<P: WireProtocol> ServiceRef<P> {
         for node in candidates {
             let target = match cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA).await {
                 Ok(target) => target,
-                Err(e) if can_failover(&e, self.0.resend_on_lost_reply) => {
+                Err(e) if can_failover_tell_send(&e, &self.0.policy, self.0.resend_unbounded) => {
                     last = Some(e);
                     continue;
                 }
@@ -684,7 +1082,7 @@ impl<P: WireProtocol> ServiceRef<P> {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let err = ClusterError::Call(e);
-                    if can_failover(&err, self.0.resend_on_lost_reply) {
+                    if can_failover_tell_send(&err, &self.0.policy, self.0.resend_unbounded) {
                         last = Some(err);
                         continue;
                     }
@@ -725,7 +1123,7 @@ impl<P: WireProtocol> ServiceRef<P> {
         for node in candidates {
             let target = match cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA).await {
                 Ok(target) => target,
-                Err(e) if can_failover(&e, self.0.resend_on_lost_reply) => {
+                Err(e) if can_failover_tell_send(&e, &self.0.policy, self.0.resend_unbounded) => {
                     last = Some(e);
                     continue;
                 }
@@ -736,7 +1134,7 @@ impl<P: WireProtocol> ServiceRef<P> {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let err = ClusterError::Call(e);
-                    if can_failover(&err, self.0.resend_on_lost_reply) {
+                    if can_failover_tell_send(&err, &self.0.policy, self.0.resend_unbounded) {
                         last = Some(err);
                         continue;
                     }
@@ -745,6 +1143,177 @@ impl<P: WireProtocol> ServiceRef<P> {
             }
         }
         Err(last.unwrap_or(ClusterError::NotFound))
+    }
+
+    /// Best-effort bounded-concurrency fan-out `tell` to all healthy replicas matching this service's placement.
+    ///
+    /// Reuses cached directory routes and applies a per-peer failure cooldown (`opts.failure_cooldown`) so
+    /// unreachable or non-serving peers do not trigger repeated lookup storms.
+    pub async fn broadcast_tell(&self, message: P::Message, opts: BroadcastOptions) -> BroadcastReport {
+        let Some(cluster) = self.0.cluster.upgrade() else {
+            return BroadcastReport::default();
+        };
+        let encoded = match P::encode(message) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let mut report = BroadcastReport::default();
+                let local_id = cluster.identity().node_id.as_str();
+                for node in self.route_candidates(&cluster, None).await {
+                    if opts.skip_self && node.as_ref() == local_id {
+                        continue;
+                    }
+                    report.failed.push((node, ClusterError::Call(err.clone())));
+                }
+                return report;
+            }
+        };
+        let candidates = self.route_candidates(&cluster, None).await;
+        let local_id = cluster.identity().node_id.as_str();
+        let now = Instant::now();
+        let mut report = BroadcastReport::default();
+        let mut active_peers = Vec::with_capacity(candidates.len());
+        {
+            let mut cooldowns = self.0.peer_cooldowns.lock();
+            if cooldowns.len() > 256 {
+                cooldowns.retain(|_, until| *until > now);
+            }
+            for node in candidates {
+                if opts.skip_self && node.as_ref() == local_id {
+                    continue;
+                }
+                if cooldowns.get(&node).is_some_and(|&until| until > now) {
+                    report.skipped_cooldown += 1;
+                    continue;
+                }
+                active_peers.push(node);
+            }
+        }
+        if active_peers.is_empty() {
+            return report;
+        }
+        let name = self.0.name.clone();
+        let per_peer = opts.per_peer_timeout.min(LONGEST);
+        let futures: Vec<BoxedFut<_>> = active_peers
+            .into_iter()
+            .map(|node| {
+                let cluster = cluster.clone();
+                let name = name.clone();
+                let body = encoded.clone();
+                Box::pin(async move {
+                    let deadline = Instant::now() + per_peer;
+                    let target = match cluster.0.route_cached(&node, &name, P::ID, P::SCHEMA) {
+                        Some(res) => res,
+                        None => match timeout_at(deadline, cluster.0.route_on(&node, &name, P::ID, P::SCHEMA)).await {
+                            Ok(res) => res,
+                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                        },
+                    };
+                    let target = match target {
+                        Ok(t) => t,
+                        Err(e) => return (node, Err(e)),
+                    };
+                    let local = cluster.0.engine.is_local(&target);
+                    let cache = LinkCache::default();
+                    let outcome =
+                        match timeout_at(deadline, cluster.0.engine.tell_cached(&target, &cache, local, body)).await {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) => Err(ClusterError::Call(e)),
+                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                        };
+                    (node, outcome)
+                }) as BoxedFut<_>
+            })
+            .collect();
+        let results: Vec<(Arc<str>, Result<(), ClusterError>)> =
+            BoundedConcurrent::new(futures, opts.max_concurrency.max(1)).await;
+        let finish = Instant::now();
+        let mut cooldowns = self.0.peer_cooldowns.lock();
+        for (node, outcome) in results {
+            match outcome {
+                Ok(()) => {
+                    cooldowns.remove(&node);
+                    report.delivered += 1;
+                }
+                Err(err) => {
+                    if !opts.failure_cooldown.is_zero() {
+                        cooldowns.insert(node.clone(), finish + opts.failure_cooldown);
+                    }
+                    report.failed.push((node, err));
+                }
+            }
+        }
+        report
+    }
+
+    /// Concurrently sends `message` to all healthy replicas matching this service's placement within one shared
+    /// `within` deadline, returning `(node, result)` pairs in ranking order.
+    pub async fn scatter_request(
+        &self,
+        message: P::Message,
+        within: Duration,
+    ) -> Vec<(Arc<str>, Result<P::Reply, ClusterError>)>
+    where
+        P::Reply: Send + Unpin + 'static,
+    {
+        let Some(cluster) = self.0.cluster.upgrade() else {
+            return Vec::new();
+        };
+        let deadline = Instant::now() + within.min(LONGEST);
+        if !self.0.placement.required_principals.is_empty()
+            && timeout_at(deadline, cluster.verify_placement_principals(None, &self.0.placement)).await.is_err()
+        {
+            return Vec::new();
+        }
+        let candidates = self.ranked(&cluster, None);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let encoded = match P::encode(message) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return candidates.into_iter().map(|n| (n, Err(ClusterError::Call(err.clone())))).collect();
+            }
+        };
+        let name = self.0.name.clone();
+        let futures: Vec<BoxedFut<_>> = candidates
+            .into_iter()
+            .map(|node| {
+                let cluster = cluster.clone();
+                let name = name.clone();
+                let body = encoded.clone();
+                Box::pin(async move {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return (node, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                    }
+                    let target = match cluster.0.route_cached(&node, &name, P::ID, P::SCHEMA) {
+                        Some(res) => res,
+                        None => match timeout_at(deadline, cluster.0.route_on(&node, &name, P::ID, P::SCHEMA)).await {
+                            Ok(res) => res,
+                            Err(_) => Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))),
+                        },
+                    };
+                    let target = match target {
+                        Ok(t) => t,
+                        Err(e) => return (node, Err(e)),
+                    };
+                    let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
+                    if within.is_zero() {
+                        return (node, Err(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                    }
+                    let local = cluster.0.engine.is_local(&target);
+                    let cache = LinkCache::default();
+                    let reply =
+                        match cluster.0.engine.call_fast(&target, &cache, local, REQUEST, body, Some(within)).await {
+                            Ok(Some(raw)) => P::decode_reply(raw),
+                            Ok(None) => Err(CallError::NoReply),
+                            Err(e) => Err(e),
+                        };
+                    (node, reply.map_err(ClusterError::Call))
+                }) as BoxedFut<_>
+            })
+            .collect();
+        BoundedConcurrent::new(futures, 64).await
     }
 
     /// Sends a request to the highest-ranked healthy replica, failing over across replicas
@@ -824,19 +1393,55 @@ impl<P: WireProtocol> ServiceRef<P> {
     where
         P::Message: Clone,
     {
-        let resend = self.0.resend_on_lost_reply;
-        let again = |e: &ClusterError| can_failover(e, resend) || matches!(e.retry(), Retry::Later | Retry::Resolve);
+        let policy = self.0.policy;
+        let resend_unbounded = self.0.resend_unbounded;
+        let again = |e: &ClusterError| {
+            is_pre_delivery_refusal(e)
+                || matches!(e.retry(), Retry::Later | Retry::Resolve)
+                || (policy.retry_on_timeout && matches!(e, ClusterError::Call(CallError::Timeout)))
+                || (resend_unbounded && matches!(e, ClusterError::Call(CallError::OutcomeUnknown)))
+        };
         retry_until(deadline, again, || async {
             let cluster = self.0.cluster.upgrade().ok_or(Some(ClusterError::Closed))?;
             if Instant::now() >= deadline {
                 return Err(None);
             }
-            self.request_ranked(&cluster, key, message.clone(), deadline).await.map_err(Some)
+            self.request_ranked_once(&cluster, key, message.clone(), deadline).await.map_err(Some)
         })
         .await
     }
 
     async fn request_ranked(
+        &self,
+        cluster: &Cluster,
+        key: Option<&str>,
+        message: P::Message,
+        deadline: Instant,
+    ) -> Result<P::Reply, ClusterError>
+    where
+        P::Message: Clone,
+    {
+        if !self.0.policy.relook {
+            return self.request_ranked_once(cluster, key, message, deadline).await;
+        }
+        let mut failures = 0u32;
+        loop {
+            match self.request_ranked_once(cluster, key, message.clone(), deadline).await {
+                Ok(reply) => return Ok(reply),
+                Err(err) if is_pre_delivery_refusal(&err) => {
+                    failures += 1;
+                    let next = Instant::now() + REFUSED.delay(failures);
+                    if next >= deadline {
+                        return Err(err);
+                    }
+                    sleep_until(next).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn request_ranked_once(
         &self,
         cluster: &Cluster,
         key: Option<&str>,
@@ -856,8 +1461,10 @@ impl<P: WireProtocol> ServiceRef<P> {
         if admitted.nodes.is_empty() {
             return Err(ClusterError::NotFound);
         }
-        // Fast path when only a single healthy replica is admitted: skip ranking and Vec allocation.
-        if admitted.nodes.len() == 1 {
+        let policy = self.0.policy;
+        let resend_unbounded = self.0.resend_unbounded;
+        // Fast path when only a single healthy replica is admitted and no response predicate is configured.
+        if admitted.nodes.len() == 1 && policy.try_next.is_none() && policy.distrust_resend.is_none() {
             let node = &admitted.nodes[0];
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -882,48 +1489,127 @@ impl<P: WireProtocol> ServiceRef<P> {
             return Err(ClusterError::NotFound);
         }
         let mut last: Option<ClusterError> = None;
+        let mut held: Option<P::Reply> = None;
+        let mut original_lost: Option<ClusterError> = None;
+        let mut lost_resends: usize = 0;
         for node in candidates {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                if let Some(reply) = held {
+                    return Ok(reply);
+                }
+                return Err(original_lost
+                    .or(last)
+                    .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
             }
             let target = match cluster.0.route_cached(&node, &self.0.name, P::ID, P::SCHEMA) {
                 Some(Ok(target)) => target,
-                Some(Err(e)) if can_failover(&e, self.0.resend_on_lost_reply) => {
+                Some(Err(e)) if is_pre_delivery_refusal(&e) => {
                     last = Some(e);
                     continue;
                 }
-                Some(Err(e)) => return Err(e),
+                Some(Err(e)) => {
+                    if let Some(reply) = held {
+                        return Ok(reply);
+                    }
+                    return Err(original_lost.unwrap_or(e));
+                }
                 None => match timeout_at(deadline, cluster.0.route_on(&node, &self.0.name, P::ID, P::SCHEMA)).await {
                     Ok(Ok(target)) => target,
-                    Ok(Err(e)) if can_failover(&e, self.0.resend_on_lost_reply) => {
+                    Ok(Err(e)) if is_pre_delivery_refusal(&e) => {
                         last = Some(e);
                         continue;
                     }
-                    Ok(Err(e)) => return Err(e),
+                    Ok(Err(e)) => {
+                        if let Some(reply) = held {
+                            return Ok(reply);
+                        }
+                        return Err(original_lost.unwrap_or(e));
+                    }
                     Err(_) => {
-                        return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                        if let Some(reply) = held {
+                            return Ok(reply);
+                        }
+                        return Err(original_lost
+                            .or(last)
+                            .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
                     }
                 },
             };
             let within = deadline.saturating_duration_since(Instant::now()).min(cluster.request_timeout());
             if within.is_zero() {
-                return Err(last.unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
+                if let Some(reply) = held {
+                    return Ok(reply);
+                }
+                return Err(original_lost
+                    .or(last)
+                    .unwrap_or(ClusterError::Call(CallError::NotSent(SubmitReason::Deadline))));
             }
             let remote = RemoteRef::<P>::new(cluster.0.engine.clone(), target, None);
+            let is_resend = original_lost.is_some();
             match remote.request_within(message.clone(), within).await {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    if is_resend && policy.distrust_resend.is_some_and(|pred| pred(&reply)) {
+                        return Err(original_lost.expect("checked is_resend"));
+                    }
+                    if policy.try_next.is_some_and(|pred| pred(&reply)) {
+                        if is_resend {
+                            return Ok(reply);
+                        }
+                        if held.is_none() {
+                            held = Some(reply);
+                            continue;
+                        }
+                        // Already tried the next ranked replica once and it also soft-refused.
+                        return Ok(held.expect("checked is_some"));
+                    }
+                    return Ok(reply);
+                }
                 Err(e) => {
                     let err = ClusterError::Call(e);
-                    if can_failover(&err, self.0.resend_on_lost_reply) {
+                    if is_pre_delivery_refusal(&err) {
                         last = Some(err);
                         continue;
                     }
-                    return Err(err);
+                    if matches!(err, ClusterError::Call(CallError::Timeout)) {
+                        if policy.retry_on_timeout && held.is_none() {
+                            last = Some(err);
+                            continue;
+                        }
+                        if let Some(reply) = held {
+                            return Ok(reply);
+                        }
+                        return Err(original_lost.unwrap_or(err));
+                    }
+                    if is_lost_reply(&err) {
+                        let may_resend = if resend_unbounded {
+                            matches!(err, ClusterError::Call(CallError::OutcomeUnknown))
+                        } else {
+                            policy.resend_once_on_lost_reply && lost_resends == 0
+                        };
+                        if may_resend && held.is_none() {
+                            if original_lost.is_none() {
+                                original_lost = Some(err);
+                            }
+                            lost_resends += 1;
+                            continue;
+                        }
+                        if let Some(reply) = held {
+                            return Ok(reply);
+                        }
+                        return Err(original_lost.unwrap_or(err));
+                    }
+                    if let Some(reply) = held {
+                        return Ok(reply);
+                    }
+                    return Err(original_lost.unwrap_or(err));
                 }
             }
         }
-        Err(last.unwrap_or(ClusterError::NotFound))
+        if let Some(reply) = held {
+            return Ok(reply);
+        }
+        Err(original_lost.or(last).unwrap_or(ClusterError::NotFound))
     }
 }
 

@@ -80,17 +80,23 @@ fn mtls_with(name: &str, issuer: &Ca, trusted: &[&Ca], provider: axon_net::rustl
     let mut roots = RootCertStore::empty();
     trusted.iter().for_each(|ca| roots.add(ca.cert.der().clone()).unwrap());
     let roots = Arc::new(roots);
+    let provider = Arc::new(provider);
+    let default_client_provider = Arc::new(axon_net::default_crypto_provider());
     Tls {
         server: Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(provider))
+            ServerConfig::builder_with_provider(provider.clone())
                 .with_safe_default_protocol_versions()
                 .unwrap()
-                .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build().unwrap())
+                .with_client_cert_verifier(
+                    WebPkiClientVerifier::builder_with_provider(roots.clone(), provider).build().unwrap(),
+                )
                 .with_single_cert(vec![cert.clone()], key.clone_key().into())
                 .unwrap(),
         ),
         client: Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(default_client_provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(roots)
                 .with_client_auth_cert(vec![cert], key.into())
                 .unwrap(),
@@ -337,16 +343,23 @@ fn spiffe_tls(spiffe_uri: &str, issuer: &Ca, trusted: &[&Ca], not_before_secs: u
     let mut roots = RootCertStore::empty();
     trusted.iter().for_each(|ca| roots.add(ca.cert.der().clone()).unwrap());
     let roots = Arc::new(roots);
+    let provider = Arc::new(axon_net::default_crypto_provider());
     let verifier = axon_net::WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
     Tls {
         server: Arc::new(
-            ServerConfig::builder()
-                .with_client_cert_verifier(WebPkiClientVerifier::builder(roots).build().unwrap())
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(
+                    WebPkiClientVerifier::builder_with_provider(roots, provider.clone()).build().unwrap(),
+                )
                 .with_single_cert(vec![cert.clone()], key.clone_key().into())
                 .unwrap(),
         ),
         client: Arc::new(
-            ClientConfig::builder()
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
                 .with_client_auth_cert(vec![cert], key.into())
@@ -513,4 +526,71 @@ async fn spiffe_workload_principals_authorize_rpc_control_and_placement_without_
 
     // Existing node continues serving normally after rotation and refused expired rotation.
     assert_eq!(number(keyed.request(Op::Get).await.unwrap()), 42);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_reloader_rotates_pem_files_rejects_bad_updates_and_shuts_down_cleanly() {
+    let dir = std::env::temp_dir().join(format!("axon-tls-reloader-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let ca1 = ca("ca-1");
+    let ca2 = ca("ca-2");
+
+    let write_files = |name: &str, issuer: &Ca, trusted: &[&Ca], files: &TlsFiles| {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        let cert = leaf.signed_by(&key, &issuer.cert, &issuer.key).unwrap();
+        let mut ca_pem = String::new();
+        for c in trusted {
+            ca_pem.push_str(&c.cert.pem());
+        }
+        std::fs::write(&files.cert_chain, cert.pem()).unwrap();
+        std::fs::write(&files.private_key, key.serialize_pem()).unwrap();
+        std::fs::write(&files.ca_bundle, ca_pem).unwrap();
+    };
+
+    let files_a = TlsFiles {
+        cert_chain: dir.join("a-cert.pem"),
+        private_key: dir.join("a-key.pem"),
+        ca_bundle: dir.join("a-ca.pem"),
+        trust_domain: None,
+        crypto_provider: None,
+    };
+    write_files("node-a", &ca1, &[&ca1], &files_a);
+    let initial_tls = Tls::from_pem_files(&files_a).unwrap();
+
+    let discovery = MemoryDiscovery::new();
+    let a = mtls_node("node-a", &discovery, initial_tls).await;
+    let b = mtls_node("node-b", &discovery, mtls("node-b", &ca1, &[&ca1, &ca2])).await;
+    sees(&a, 2).await;
+    sees(&b, 2).await;
+    assert!(calls(&b, &a).await);
+
+    let reloader =
+        TlsReloader::attach(&a.system, &a.cluster, None, files_a.clone(), Duration::from_millis(30)).unwrap();
+    assert_eq!(reloader.stats().reloads, 0);
+    assert_eq!(reloader.stats().failures, 0);
+
+    // Bad PEM update is rejected without disrupting active traffic.
+    std::fs::write(&files_a.private_key, "corrupt pem").unwrap();
+    eventually("reloader records bad PEM failure", || async { reloader.stats().failures >= 1 }).await;
+    assert_eq!(reloader.stats().reloads, 0);
+    assert!(reloader.stats().last_error.is_some());
+    assert!(calls(&b, &a).await, "existing cluster sessions unaffected by bad reload");
+
+    // Valid rotation to ca2 (trusting both ca1 + ca2) is picked up automatically!
+    write_files("node-a", &ca2, &[&ca1, &ca2], &files_a);
+    eventually("reloader applies rotated certs", || async { reloader.stats().reloads >= 1 }).await;
+    assert!(reloader.stats().last_error.is_none());
+
+    // A new probe trusting only ca2 can now reach node-a over fresh mTLS!
+    assert_eq!(joins("probe-ca2", &discovery, mtls("probe-ca2", &ca2, &[&ca2]), &[&a]).await, Some(true));
+
+    // Clean shutdown tears down the SystemExtension without error.
+    drop(a.cluster);
+    a.system.shutdown().await.unwrap();
+    drop(b.cluster);
+    b.system.shutdown().await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

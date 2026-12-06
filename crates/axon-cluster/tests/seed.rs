@@ -253,11 +253,23 @@ fn tls(names: &[&str]) -> Tls {
     let (cert, key) = (made.cert.der().clone(), PrivatePkcs8KeyDer::from(made.key_pair.serialize_der()));
     let mut roots = RootCertStore::empty();
     roots.add(cert.clone()).unwrap();
+    let provider = Arc::new(axon_net::default_crypto_provider());
     Tls {
         server: Arc::new(
-            ServerConfig::builder().with_no_client_auth().with_single_cert(vec![cert], key.into()).unwrap(),
+            ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key.into())
+                .unwrap(),
         ),
-        client: Arc::new(ClientConfig::builder().with_root_certificates(roots).with_no_client_auth()),
+        client: Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ),
     }
 }
 
