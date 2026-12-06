@@ -221,3 +221,134 @@ async fn bounded_scrape_defaults_avoid_peer_churn_expose_lane_rtt_and_namespace_
     sys_b.shutdown().await.unwrap();
     sys_a.shutdown().await.unwrap();
 }
+
+/// End-to-end mTLS SPIFFE stream trust: `require_upstream_principal` blocks label-spoofing upstreams,
+/// `Rules` authorizes stream subscribe/publish by verified SPIFFE principal, and Prometheus scrapes group
+/// connections by verified principal and expose cert expiry warning metrics.
+#[tokio::test(flavor = "multi_thread")]
+async fn spiffe_mtls_stream_upstream_principal_and_cert_expiry_metrics() {
+    use axon_cluster::{Allow, Cluster, ClusterConfig, MemoryDiscovery, Rules, Tls};
+    use axon_net::rustls::pki_types::PrivatePkcs8KeyDer;
+    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+    use axon_net::{PlaintextPolicy, WorkloadCertIdentity, WorkloadServerVerifier};
+    use axon_stream::{Access, DeliveryPolicy, StreamEvent, StreamKey, StreamNode, StreamNodeConfig, SubscribeOptions};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.distinguished_name.push(rcgen::DnType::CommonName, "stream-ca");
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let now_secs = axon::trace::unix_micros() / 1_000_000;
+    let make_tls = |spiffe_uri: &str, ttl_secs: u64| -> Tls {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        leaf.subject_alt_names.push(rcgen::SanType::URI(spiffe_uri.try_into().unwrap()));
+        leaf.not_before = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(now_secs.saturating_sub(60))).into();
+        leaf.not_after = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(now_secs + ttl_secs)).into();
+        let cert = leaf.signed_by(&key, &ca_cert, &ca_key).unwrap().der().clone();
+        let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_cert.der().clone()).unwrap();
+        let roots = Arc::new(roots);
+        let verifier = WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
+        Tls {
+            server: Arc::new(
+                ServerConfig::builder()
+                    .with_client_cert_verifier(WebPkiClientVerifier::builder(roots).build().unwrap())
+                    .with_single_cert(vec![cert.clone()], key.clone_key().into())
+                    .unwrap(),
+            ),
+            client: Arc::new(
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_client_auth_cert(vec![cert], key.into())
+                    .unwrap(),
+            ),
+        }
+    };
+
+    let origin_uri = "spiffe://cluster.local/ns/default/sa/origin";
+    let spoof_uri = "spiffe://cluster.local/ns/default/sa/guest";
+    let leaf_uri = "spiffe://cluster.local/ns/default/sa/frontend";
+
+    let discovery = MemoryDiscovery::new();
+    let start_cluster = async |id: &str, role: &str, tls: Tls| {
+        let mut transport = axon_net::Config::new(id, WorkloadCertIdentity::spiffe("cluster.local"));
+        transport.plaintext_policy = PlaintextPolicy::RequireVerifiedPeer;
+        // Short warning window (10 min) so the 120 s cert triggers cert_expiring_soon in metrics.
+        transport.cert_expiry_warning = Some(Duration::from_secs(600));
+        let mut cfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport, discovery.clone());
+        // Short discovery poll for fast test convergence.
+        cfg.poll_interval = Duration::from_millis(50);
+        cfg.tls = Some(tls);
+        cfg.labels.insert("role".into(), role.into());
+        let sys = ActorSystem::builder().build().unwrap();
+        let cluster = Cluster::start(&sys, cfg).await.unwrap();
+        (sys, cluster)
+    };
+
+    // Origin has a 120 s leaf cert (within the 600 s warning window).
+    let (sys_origin, cluster_origin) = start_cluster("origin-1", "origin", make_tls(origin_uri, 120)).await;
+    // Spoof advertises `role=origin` with a guest SPIFFE identity.
+    let (sys_spoof, cluster_spoof) = start_cluster("spoof-1", "origin", make_tls(spoof_uri, 3600)).await;
+    let (sys_leaf, cluster_leaf) = start_cluster("frontend-1", "leaf", make_tls(leaf_uri, 3600)).await;
+
+    let rules = Arc::new(
+        Rules::new()
+            .allow(origin_uri, Allow::stream("events", [Access::Publish]))
+            .allow(leaf_uri, Allow::stream("events", [Access::Subscribe, Access::Replay])),
+    );
+
+    let key = StreamKey::new("events", "updates");
+    let mut origin_scfg = StreamNodeConfig::new(vec![]);
+    origin_scfg.authorizer = rules.clone();
+    let stream_origin = StreamNode::start(&cluster_origin, origin_scfg).await.unwrap();
+    stream_origin.open_stream(&key, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    stream_origin.publish(&key, vec![bytes::Bytes::from_static(b"verified-origin")]).unwrap();
+
+    let stream_spoof = StreamNode::start(&cluster_spoof, StreamNodeConfig::new(vec![])).await.unwrap();
+    stream_spoof.open_stream(&key, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    stream_spoof.publish(&key, vec![bytes::Bytes::from_static(b"spoofed-origin")]).unwrap();
+
+    let tier: BTreeMap<String, String> = [("role".into(), "origin".into())].into();
+    let mut leaf_scfg = StreamNodeConfig::new(vec![tier]).require_upstream_principal(origin_uri);
+    leaf_scfg.authorizer = rules;
+    let stream_leaf = StreamNode::start(&cluster_leaf, leaf_scfg).await.unwrap();
+
+    let mut sub = stream_leaf.subscribe(&key, SubscribeOptions::default()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline && stream_leaf.parent_of(&key).as_deref() != Some("origin-1") {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(stream_leaf.parent_of(&key).as_deref(), Some("origin-1"));
+
+    stream_origin.publish(&key, vec![bytes::Bytes::from_static(b"live-verified")]).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(StreamEvent::Batch(batch)) = sub.next().await {
+                return batch.records()[0].clone();
+            }
+        }
+    })
+    .await
+    .expect("verified origin batch received");
+    assert_eq!(&got[..], b"live-verified");
+
+    // Prometheus scrape exposes cert_expiring_soon and verified SPIFFE principal grouping.
+    let agg_text = scrape_prometheus(&sys_leaf, Some(&cluster_leaf), Some(&stream_leaf), &ScrapeConfig::default());
+    assert!(agg_text.contains("axon_cluster_transport_cert_min_expiry_seconds"), "{agg_text}");
+    assert!(agg_text.contains("axon_cluster_transport_cert_expiring_soon"), "{agg_text}");
+    let by_principal =
+        ScrapeConfig { connections: ConnectionMetrics::ByPrincipal { max_groups: 8 }, ..Default::default() };
+    let principal_text = scrape_prometheus(&sys_leaf, Some(&cluster_leaf), Some(&stream_leaf), &by_principal);
+    assert!(principal_text.contains(origin_uri), "expected verified SPIFFE principal label: {principal_text}");
+
+    drop((sub, stream_leaf, stream_spoof, stream_origin));
+    sys_leaf.shutdown().await.unwrap();
+    sys_spoof.shutdown().await.unwrap();
+    sys_origin.shutdown().await.unwrap();
+}

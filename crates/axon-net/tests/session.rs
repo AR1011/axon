@@ -1081,3 +1081,214 @@ async fn an_encode_error_mid_batch_releases_credit_for_remaining_queued_frames()
     let s = a.sender.stats();
     assert_eq!((s.outbound_queued_frames, s.outbound_reserved_bytes), (0, 0));
 }
+
+fn spiffe_cert(
+    ca_cert: &rcgen::Certificate,
+    ca_key: &rcgen::KeyPair,
+    spiffe_uri: &str,
+    not_before_secs: u64,
+    not_after_secs: u64,
+) -> (axon_net::rustls::pki_types::CertificateDer<'static>, axon_net::rustls::pki_types::PrivatePkcs8KeyDer<'static>) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.subject_alt_names.push(rcgen::SanType::URI(spiffe_uri.try_into().unwrap()));
+    params.not_before = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(not_before_secs)).into();
+    params.not_after = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(not_after_secs)).into();
+    let cert = params.signed_by(&key, ca_cert, ca_key).unwrap().der().clone();
+    let key = axon_net::rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+    (cert, key)
+}
+
+fn test_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.distinguished_name.push(rcgen::DnType::CommonName, cn);
+    (params.self_signed(&key).unwrap(), key)
+}
+
+#[tokio::test]
+async fn spiffe_workload_cert_extracts_verified_principal_and_rejects_wrong_trust_domain() {
+    let (ca_cert, ca_key) = test_ca("test-ca");
+    let now_secs = axon::trace::unix_micros() / 1_000_000;
+    let (srv_cert, srv_key) = spiffe_cert(
+        &ca_cert,
+        &ca_key,
+        "spiffe://cluster.local/ns/default/sa/backend",
+        now_secs.saturating_sub(60),
+        now_secs + 7200,
+    );
+    let (cli_cert, cli_key) = spiffe_cert(
+        &ca_cert,
+        &ca_key,
+        "spiffe://cluster.local/ns/default/sa/frontend",
+        now_secs.saturating_sub(60),
+        now_secs + 7200,
+    );
+    let (wrong_cert, wrong_key) = spiffe_cert(
+        &ca_cert,
+        &ca_key,
+        "spiffe://other.local/ns/default/sa/worker",
+        now_secs.saturating_sub(60),
+        now_secs + 7200,
+    );
+
+    let mut roots = axon_net::rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let roots = Arc::new(roots);
+
+    let server_tls = Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build().unwrap())
+            .with_single_cert(vec![srv_cert], srv_key.into())
+            .unwrap(),
+    );
+    let verifier = axon_net::WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
+    let make_client_tls = |cert, key: axon_net::rustls::pki_types::PrivatePkcs8KeyDer<'static>| ClientTls {
+        name: ServerName::try_from("backend.local").unwrap(),
+        config: Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier.clone())
+                .with_client_auth_cert(vec![cert], key.into())
+                .unwrap(),
+        ),
+    };
+
+    let auth = axon_net::WorkloadCertIdentity::spiffe("cluster.local");
+    let mut srv_cfg = Config::new("backend-pod-1", auth.clone());
+    srv_cfg.plaintext_policy = axon_net::PlaintextPolicy::RequireVerifiedPeer;
+    let mut listener =
+        Listener::bind("127.0.0.1:0".parse().unwrap(), Some(server_tls), srv_cfg, AcceptLimits::default())
+            .await
+            .unwrap();
+    let addr = listener.local_addr();
+
+    let mut cli_cfg = Config::new("frontend-pod-2", auth.clone());
+    cli_cfg.plaintext_policy = axon_net::PlaintextPolicy::RequireVerifiedPeer;
+    let client_tls = make_client_tls(cli_cert, cli_key);
+    let session = connect(addr, Lane::Control, Some(&client_tls), &cli_cfg).await.unwrap();
+    let accepted = listener.accept().await.unwrap();
+
+    assert_eq!(session.peer().principal().map(|p| p.as_str()), Some("spiffe://cluster.local/ns/default/sa/backend"));
+    assert_eq!(accepted.peer().principal().map(|p| p.as_str()), Some("spiffe://cluster.local/ns/default/sa/frontend"));
+    assert!(session.peer().cert_expires_at().is_some());
+    assert!(session.sender.stats().cert_expires_in_secs.is_some_and(|s| s > 3600));
+    assert!(!session.sender.stats().cert_expiring_soon);
+
+    // A peer with a URI in another trust domain is rejected even though signed by the same CA.
+    let wrong_tls = make_client_tls(wrong_cert, wrong_key);
+    let wrong_cfg = Config::new("worker-wrong", axon_net::WorkloadCertIdentity::new());
+    assert!(matches!(connect(addr, Lane::Control, Some(&wrong_tls), &wrong_cfg).await, Err(Error::Auth)));
+
+    // Plaintext sessions cleanly report no verified principal or expiry.
+    let (plain_a, plain_b) = connected(&config("plain-a"), &config("plain-b")).await;
+    assert_eq!(plain_a.peer().principal(), None);
+    assert_eq!(plain_b.peer().cert_expires_at(), None);
+    assert_eq!(plain_a.sender.stats().cert_expires_in_secs, None);
+    assert!(!plain_a.sender.stats().cert_expiring_soon);
+}
+
+#[tokio::test]
+async fn plaintext_policy_refuses_plaintext_and_requires_verified_peer() {
+    let mut refuse = config("node-a");
+    refuse.allow_plaintext = true;
+    refuse.plaintext_policy = axon_net::PlaintextPolicy::Refuse;
+    assert!(matches!(refuse.validate(false), Err(Error::Config(_))));
+    assert!(refuse.validate(true).is_ok());
+
+    let mut require = config("node-a");
+    require.allow_plaintext = true;
+    require.plaintext_policy = axon_net::PlaintextPolicy::RequireVerifiedPeer;
+    assert!(matches!(require.validate(false), Err(Error::Config(_))));
+
+    // One-way TLS (server cert only, no client cert) is rejected when server sets RequireVerifiedPeer.
+    let (server_tls, client_tls) = one_way(&identity("node-a"), "node-a");
+    let mut srv = config("node-a");
+    srv.plaintext_policy = axon_net::PlaintextPolicy::RequireVerifiedPeer;
+    let listener =
+        Listener::bind("127.0.0.1:0".parse().unwrap(), Some(server_tls), srv, AcceptLimits::default()).await.unwrap();
+    let addr = listener.local_addr();
+    let cli = config("node-b");
+    assert!(matches!(connect(addr, Lane::Control, Some(&client_tls), &cli).await, Err(Error::Auth)));
+}
+
+#[tokio::test]
+async fn expired_peer_certificate_closes_live_session_and_warning_flag_fires_before_expiry() {
+    let (ca_cert, ca_key) = test_ca("short-lived-ca");
+    let now_secs = axon::trace::unix_micros() / 1_000_000;
+    let (srv_cert, srv_key) = spiffe_cert(
+        &ca_cert,
+        &ca_key,
+        "spiffe://cluster.local/ns/default/sa/backend",
+        now_secs.saturating_sub(60),
+        now_secs + 3600,
+    );
+    // Client cert expires in 2 seconds.
+    let (cli_cert, cli_key) = spiffe_cert(
+        &ca_cert,
+        &ca_key,
+        "spiffe://cluster.local/ns/default/sa/worker",
+        now_secs.saturating_sub(60),
+        now_secs + 2,
+    );
+
+    let mut roots = axon_net::rustls::RootCertStore::empty();
+    roots.add(ca_cert.der().clone()).unwrap();
+    let roots = Arc::new(roots);
+
+    let server_tls = Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build().unwrap())
+            .with_single_cert(vec![srv_cert], srv_key.into())
+            .unwrap(),
+    );
+    let verifier = axon_net::WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
+    let client_tls = ClientTls {
+        name: ServerName::try_from("backend.local").unwrap(),
+        config: Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(vec![cli_cert], cli_key.into())
+                .unwrap(),
+        ),
+    };
+
+    let mut srv_cfg = Config::new("backend-1", axon_net::WorkloadCertIdentity::spiffe("cluster.local"));
+    // Fast keepalive ticks so expiry enforcement runs within the test.
+    srv_cfg.keepalive_interval = Duration::from_millis(100);
+    srv_cfg.idle_timeout = Duration::from_secs(5);
+    srv_cfg.cert_expiry_warning = Some(Duration::from_secs(60));
+    srv_cfg.enforce_cert_expiry = true;
+
+    let mut listener =
+        Listener::bind("127.0.0.1:0".parse().unwrap(), Some(server_tls), srv_cfg, AcceptLimits::default())
+            .await
+            .unwrap();
+    let addr = listener.local_addr();
+
+    let mut cli_cfg = Config::new("worker-1", axon_net::WorkloadCertIdentity::spiffe("cluster.local"));
+    // Match short keepalive for test responsiveness.
+    cli_cfg.keepalive_interval = Duration::from_millis(100);
+    cli_cfg.idle_timeout = Duration::from_secs(5);
+
+    let client = connect(addr, Lane::Control, Some(&client_tls), &cli_cfg).await.unwrap();
+    let accepted = listener.accept().await.unwrap();
+
+    // Warning flag is set immediately while the short-lived peer cert is within the 60 s warning window.
+    let stats = accepted.sender.stats();
+    assert!(stats.cert_expiring_soon, "short-lived peer cert should set cert_expiring_soon");
+    assert!(stats.cert_expires_in_secs.is_some_and(|s| s <= 3));
+
+    // Once the peer cert expires, read_loop closes the session with Error::CertExpired.
+    let reason = tokio::time::timeout(Duration::from_secs(5), accepted.sender.closed())
+        .await
+        .expect("session closes promptly on cert expiry");
+    assert!(matches!(reason, Error::CertExpired), "expected CertExpired, got {reason:?}");
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.sender.closed()).await;
+
+    // A fresh connection presenting the expired cert is rejected.
+    let retry = connect(addr, Lane::Control, Some(&client_tls), &cli_cfg).await;
+    assert!(retry.is_err(), "expired peer cert must be rejected on new handshake");
+}

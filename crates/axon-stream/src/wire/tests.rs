@@ -37,21 +37,22 @@ fn fixtures() -> (Interest, Push) {
             (key.clone(), 3, Item::CaughtUp),
             (key.clone(), 3, Item::Snapshot(Snapshot::new(Cursor { generation: 1, sequence: 42 }, batch.records()))),
             (key.clone(), 3, Item::Reset(ResetReason::GlobalCapacity)),
-            (key.clone(), 3, Item::Path(vec!["o".into(), "relay-1".into()])),
+            (key.clone(), 3, Item::Path { path: vec!["o".into(), "relay-1".into()], origin: true }),
             (key, 3, Item::End(EndReason::UpstreamLost)),
         ],
     };
     (interest, push)
 }
 
-/// The bytes peers see for `SCHEMA` 8. When this fails you changed the protocol: bump `SCHEMA` in `node.rs`
+/// The bytes peers see for `SCHEMA` 9. When this fails you changed the protocol: bump `SCHEMA` in `node.rs`
 /// and re-pin, or nodes on the old schema refuse frames they cannot decode.
 #[test]
 fn wire_bytes_are_pinned_to_the_schema() {
     #[cfg(feature = "cluster")]
-    assert_eq!(crate::node::SCHEMA, 8, "SCHEMA moved: re-pin the bytes below");
+    assert_eq!(crate::node::SCHEMA, 9, "SCHEMA moved: re-pin the bytes below");
     let (interest, push) = fixtures();
-    let answers = [Answer { status: Status::Ok, path: vec!["o".into(), "r".into()] }, Status::Unavailable.into()];
+    let answers =
+        [Answer { status: Status::Ok, path: vec!["o".into(), "r".into()], origin: true }, Status::Unavailable.into()];
     const INTEREST_BYTES: &[u8] = &[
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x03,
         0x00, 0x02, 0x6d, 0x64, 0x00, 0x01, 0x61, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x6d, 0x64, 0x00, 0x03, 0x62,
@@ -75,11 +76,11 @@ fn wire_bytes_are_pinned_to_the_schema() {
         0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
         0x00, 0x01, 0x61, 0x00, 0x00, 0x00, 0x02, 0x62, 0x63, 0x00, 0x02, 0x6d, 0x64, 0x00, 0x03, 0x62, 0x74, 0x63,
         0x00, 0x00, 0x00, 0x03, 0x03, 0x05, 0x00, 0x02, 0x6d, 0x64, 0x00, 0x03, 0x62, 0x74, 0x63, 0x00, 0x00, 0x00,
-        0x03, 0x06, 0x02, 0x00, 0x01, 0x6f, 0x00, 0x07, 0x72, 0x65, 0x6c, 0x61, 0x79, 0x2d, 0x31, 0x00, 0x02, 0x6d,
+        0x03, 0x06, 0x82, 0x00, 0x01, 0x6f, 0x00, 0x07, 0x72, 0x65, 0x6c, 0x61, 0x79, 0x2d, 0x31, 0x00, 0x02, 0x6d,
         0x64, 0x00, 0x03, 0x62, 0x74, 0x63, 0x00, 0x00, 0x00, 0x03, 0x04, 0x06,
     ];
     const ANSWERS_BYTES: &[u8] =
-        &[0x00, 0x02, 0x02, 0x00, 0x01, 0x6f, 0x00, 0x01, 0x72, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01];
+        &[0x00, 0x02, 0x82, 0x00, 0x01, 0x6f, 0x00, 0x01, 0x72, 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01];
     const APPLIED_BYTES: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00, 0x01, 0x01, 0x2c];
     const SKIPPED_BYTES: &[u8] = &[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05];
     const RETIRED_BYTES: &[u8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -100,7 +101,7 @@ fn frames_round_trip_and_every_truncation_is_refused() {
         .iter()
         .map(|(k, _, i)| match i {
             Item::Batch(b) => item_len(k, b.bytes(), b.len()),
-            Item::Path(path) => item_len(k, path_len(path), 0),
+            Item::Path { path, .. } => item_len(k, path_len(path), 0),
             Item::Snapshot(s) => item_len(k, s.bytes(), 0),
             _ => item_len(k, 0, 0),
         })
@@ -133,7 +134,10 @@ fn frames_round_trip_and_every_truncation_is_refused() {
     }
     let path: Vec<Arc<str>> = vec!["origin".into(), "relay-1".into()];
     let mut answers: Vec<Answer> = STATUS.iter().map(|s| Answer::from(*s)).collect();
-    answers.extend([Answer { status: Status::Ok, path: path.clone() }, Answer { status: Status::Ok, path }]);
+    answers.extend([
+        Answer { status: Status::Ok, path: path.clone(), origin: true },
+        Answer { status: Status::Ok, path, origin: true },
+    ]);
     let c = encode_answers(&answers);
     assert_eq!(c.len(), 2 + 1 + (1 + 8 + 9) + 3 * answers.len(), "a shared path is sent once");
     assert_eq!(decode_answers(&mut c.clone()).as_ref(), Some(&answers));
@@ -141,7 +145,7 @@ fn frames_round_trip_and_every_truncation_is_refused() {
     for cut in 0..c.len() {
         assert!(decode_answers(&mut c.slice(..cut)).is_none_or(|short| short.len() < answers.len()));
     }
-    let deep = Answer { status: Status::Ok, path: vec!["n".into(); MAX_PATH + 1] };
+    let deep = Answer { status: Status::Ok, path: vec!["n".into(); MAX_PATH + 1], origin: true };
     assert_eq!(decode_answers(&mut encode_answers(&[deep])), None);
     assert_eq!(decode_answers(&mut encode_answers(&[Status::Loop.into()])), None);
     let pushes = [

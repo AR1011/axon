@@ -323,3 +323,194 @@ async fn a_name_two_labels_under_the_wildcard_fails_the_handshake() {
     assert_eq!(joins("n2.svc-a.example", &discovery, svc_a.clone(), &[&a1]).await, Some(true));
     assert_eq!(joins("x.n3.svc-a.example", &discovery, svc_a, &[&a1]).await, Some(false));
 }
+
+fn spiffe_tls(spiffe_uri: &str, issuer: &Ca, trusted: &[&Ca], not_before_secs: u64, not_after_secs: u64) -> Tls {
+    use axon_net::rustls::pki_types::PrivatePkcs8KeyDer;
+    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig, server::WebPkiClientVerifier};
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut leaf = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    leaf.subject_alt_names.push(rcgen::SanType::URI(spiffe_uri.try_into().unwrap()));
+    leaf.not_before = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(not_before_secs)).into();
+    leaf.not_after = (std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(not_after_secs)).into();
+    let cert = leaf.signed_by(&key, &issuer.cert, &issuer.key).unwrap().der().clone();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+    let mut roots = RootCertStore::empty();
+    trusted.iter().for_each(|ca| roots.add(ca.cert.der().clone()).unwrap());
+    let roots = Arc::new(roots);
+    let verifier = axon_net::WorkloadServerVerifier::spiffe(roots.clone(), "cluster.local").unwrap();
+    Tls {
+        server: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(WebPkiClientVerifier::builder(roots).build().unwrap())
+                .with_single_cert(vec![cert.clone()], key.clone_key().into())
+                .unwrap(),
+        ),
+        client: Arc::new(
+            ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(vec![cert], key.into())
+                .unwrap(),
+        ),
+    }
+}
+
+async fn spiffe_node(id: &str, role: &str, discovery: &MemoryDiscovery, tls: Tls) -> Node {
+    let mut transport = axon_net::Config::new(id, axon_net::WorkloadCertIdentity::spiffe("cluster.local"));
+    transport.plaintext_policy = axon_net::PlaintextPolicy::RequireVerifiedPeer;
+    node_from(transport, discovery.clone(), |cfg| {
+        cfg.tls = Some(tls);
+        cfg.labels.insert("role".into(), role.into());
+    })
+    .await
+}
+
+/// Verified SPIFFE workload principals authorize RPC endpoints, control endpoints (`AccessPolicy::Principals`),
+/// and actor placement (`Placement::require_principal`), preventing nodes with valid cluster certificates from
+/// spoofing labels or node ids, while live certificate rotation succeeds and expired cert rotation is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn spiffe_workload_principals_authorize_rpc_control_and_placement_without_label_spoofing() {
+    let root = ca("mesh-root");
+    let now_secs = axon::trace::unix_micros() / 1_000_000;
+    let valid_from = now_secs.saturating_sub(60);
+    let valid_until = now_secs + 3600;
+
+    let frontend_uri = "spiffe://cluster.local/ns/default/sa/frontend";
+    let backend_uri = "spiffe://cluster.local/ns/default/sa/backend";
+    let guest_uri = "spiffe://cluster.local/ns/default/sa/guest";
+
+    let discovery = MemoryDiscovery::new();
+    // All three advertise label `role=backend` and register kind `worker` to test anti-spoofing!
+    let frontend = spiffe_node(
+        "frontend-1",
+        "backend",
+        &discovery,
+        spiffe_tls(frontend_uri, &root, &[&root], valid_from, valid_until),
+    )
+    .await;
+    let backend = spiffe_node(
+        "backend-1",
+        "backend",
+        &discovery,
+        spiffe_tls(backend_uri, &root, &[&root], valid_from, valid_until),
+    )
+    .await;
+    // Guest tries to spoof a backend-looking node_id AND backend metadata label.
+    let rogue = spiffe_node(
+        "n1.backend.example",
+        "backend",
+        &discovery,
+        spiffe_tls(guest_uri, &root, &[&root], valid_from, valid_until),
+    )
+    .await;
+
+    sees(&frontend, 3).await;
+    sees(&backend, 3).await;
+    sees(&rogue, 3).await;
+
+    // Track which node actually hosts each spawned worker and what caller_principal it observed.
+    let seen_principals = Arc::new(std::sync::Mutex::new(Vec::<(String, Option<String>)>::new()));
+    for (name, n) in [("frontend-1", &frontend), ("backend-1", &backend), ("n1.backend.example", &rogue)] {
+        let seen = seen_principals.clone();
+        let host = name.to_owned();
+        n.cluster
+            .kind::<CounterApi>("worker")
+            .register(move |ctx: &SpawnContext, args: Bytes| {
+                seen.lock().unwrap().push((host.clone(), ctx.caller_principal.as_ref().map(|p| p.to_string())));
+                let start = u64::from_be_bytes(args.as_ref().try_into().map_err(|_| "bad seed")?);
+                Ok(Counter { total: start, tag: String::new() })
+            })
+            .await
+            .unwrap();
+    }
+
+    // Wait for all three nodes to advertise the `worker` kind.
+    eventually("frontend sees worker kind on all three", || async {
+        let view = frontend.cluster.view();
+        ["frontend-1", "backend-1", "n1.backend.example"]
+            .iter()
+            .all(|id| view.get(id).is_some_and(|m| m.record.has_kind("worker")))
+    })
+    .await;
+
+    // Authorize backend with SPIFFE Rules: only frontend may call `echo.v1` and spawn `worker`;
+    // a rule for `backend.example` must NOT match rogue's spoofed node_id.
+    // Grant rogue `call("admin")` in Rules so `AccessPolicy::Principals` is specifically tested below.
+    let rules = Rules::new()
+        .allow("backend.example", Allow::call("echo.v1").spawn("worker"))
+        .allow(frontend_uri, Allow::call("echo.v1").call("admin").call("worker").spawn("worker"))
+        .allow(guest_uri, Allow::call("admin"));
+    backend.cluster.set_authorizer(Some(Arc::new(rules)));
+
+    // Expose a raw endpoint via `serve_with_peer` that returns the caller's verified principal.
+    backend
+        .cluster
+        .endpoint("echo.v1", 0xEE01, 1)
+        .serve_with_peer(|peer, _body, reply| {
+            let text = peer.principal().map_or("none", |p| p.as_str());
+            if let Some(reply) = reply {
+                let _ = reply.send(Bytes::copy_from_slice(text.as_bytes()));
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Serve a control endpoint restricted via `AccessPolicy::Principals`.
+    let allowed_ctrl: std::collections::BTreeSet<String> = [frontend_uri.to_owned()].into();
+    backend
+        .cluster
+        .serve_control("admin", AccessPolicy::Principals(allowed_ctrl), |req| async move {
+            Ok(Bytes::from(req.principal.map(|p| p.to_string()).unwrap_or_default()))
+        })
+        .unwrap();
+
+    // Frontend calls echo.v1 and sees its own verified SPIFFE principal echoed back.
+    let echo = frontend.cluster.request("backend-1", "echo.v1", 0xEE01, 1, Bytes::new()).await.unwrap();
+    assert_eq!(std::str::from_utf8(&echo).unwrap(), frontend_uri);
+
+    // Rogue is refused Forbidden on echo.v1 despite claiming `n1.backend.example`.
+    let rogue_echo = rogue.cluster.request("backend-1", "echo.v1", 0xEE01, 1, Bytes::new()).await;
+    assert!(matches!(rogue_echo, Err(ClusterError::Call(CallError::Rejected(Rejection::Forbidden)))), "{rogue_echo:?}");
+
+    // Control endpoint permits frontend (and delivers verified principal) while refusing rogue.
+    let ctrl_ok = frontend.cluster.control("backend-1", "admin", Bytes::new()).await.unwrap();
+    assert_eq!(std::str::from_utf8(&ctrl_ok).unwrap(), frontend_uri);
+    let ctrl_denied = rogue.cluster.control("backend-1", "admin", Bytes::new()).await;
+    assert!(
+        matches!(ctrl_denied, Err(ClusterError::Call(CallError::Rejected(Rejection::Forbidden)))),
+        "{ctrl_denied:?}"
+    );
+
+    // Principal-bound placement MUST ignore rogue and frontend even though all three advertise `role=backend`.
+    let backend_only = Placement::default().require("role", "backend").require_principal(backend_uri);
+    for i in 0..10u64 {
+        let spawned = frontend.cluster.spawn::<CounterApi>("worker", seed(i), &backend_only).await.unwrap();
+        assert_eq!(number(spawned.request(Op::Get).await.unwrap()), i);
+    }
+    let keyed = frontend.cluster.get_or_spawn::<CounterApi>("worker", "key-1", seed(42), &backend_only).await.unwrap();
+    assert_eq!(number(keyed.request(Op::Get).await.unwrap()), 42);
+
+    let placed = seen_principals.lock().unwrap().clone();
+    assert_eq!(placed.len(), 11);
+    assert!(
+        placed.iter().all(|(host, caller)| host == "backend-1" && caller.as_deref() == Some(frontend_uri)),
+        "expected every placement on backend-1 with frontend caller principal: {placed:?}"
+    );
+
+    // Engine stats expose verified peer principal.
+    let stats = frontend.cluster.stats();
+    assert!(
+        stats.engine.peers.iter().any(|p| p.node == "backend-1" && p.principal.as_deref() == Some(backend_uri)),
+        "expected backend-1 verified principal in engine stats"
+    );
+
+    // Live SPIFFE cert rotation succeeds cleanly; rotating to an expired cert is refused without dropping the node.
+    let rotated_tls = spiffe_tls(backend_uri, &root, &[&root], valid_from, now_secs + 7200);
+    backend.cluster.set_tls(rotated_tls).unwrap();
+    let expired_tls =
+        spiffe_tls(backend_uri, &root, &[&root], now_secs.saturating_sub(3600), now_secs.saturating_sub(60));
+    assert!(matches!(backend.cluster.set_tls(expired_tls), Err(ClusterError::Config(_))));
+
+    // Existing node continues serving normally after rotation and refused expired rotation.
+    assert_eq!(number(keyed.request(Op::Get).await.unwrap()), 42);
+}

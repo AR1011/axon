@@ -10,7 +10,7 @@ use axon::{
     ActorHandle, ActorSystem, ExtensionFuture, LeaveReason, LifecycleHandle, Reject, RejectReason, SupervisedHandle,
     SystemExtension, WeakActorSystem,
 };
-use axon_net::{AcceptLimits, Backoff, Identity, Lane, LinkTimings};
+use axon_net::{AcceptLimits, Backoff, Identity, Lane, LinkTimings, Peer, PeerPrincipal};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{Notify, Semaphore};
@@ -169,6 +169,8 @@ pub enum AccessPolicy {
     #[default]
     Deny,
     Nodes(BTreeSet<String>),
+    /// Peers whose verified TLS principal matches at least one pattern (`axon_net::PeerPrincipal::matches`).
+    Principals(BTreeSet<String>),
     Cluster,
 }
 
@@ -210,10 +212,29 @@ impl<'a> EndpointBuilder<'a> {
         let admit: Admit = Arc::new(move |peer, body, reply| handler(&peer.identity, body, reply).map(|()| None));
         cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, admit })
     }
+
+    /// Like [`serve`](Self::serve), exposing the authenticated session's [`Peer`] metadata
+    /// (including verified [`Peer::principal`](axon_net::Peer::principal)) to the handler.
+    pub fn serve_with_peer<F>(self, handler: F) -> Result<u64, ClusterError>
+    where
+        F: Fn(&Peer, Bytes, Option<crate::Reply>) -> Result<(), Rejection> + Send + Sync + 'static,
+    {
+        let Self { cluster, name, protocol, protocol_name, schema, lane } = self;
+        if lane == Lane::Control && !name.starts_with("axon.") {
+            return Err(ClusterError::Config("Lane::Control takes only endpoints named axon.*"));
+        }
+        if let Some(label) = protocol_name {
+            cluster.register_protocol_name(protocol, label);
+        }
+        let admit: Admit = Arc::new(move |peer, body, reply| handler(peer, body, reply).map(|()| None));
+        cluster.0.engine.register(None, true, Entry { name: name.into(), protocol, schema, lane, admit })
+    }
 }
 
 pub struct ControlRequest {
     pub peer: Identity,
+    /// Verified TLS peer principal of the calling session, if authenticated via TLS certificate.
+    pub principal: Option<PeerPrincipal>,
     pub body: Bytes,
     pub max_response: usize,
 }
@@ -579,6 +600,7 @@ impl Cluster {
             engine.released().await;
             return Err(error.into());
         }
+        engine.init_local_principal(&record);
         let inner = Arc::new(Inner {
             engine,
             bound,
@@ -690,6 +712,21 @@ impl Cluster {
 
     pub fn identity(&self) -> &Identity {
         &self.0.engine.local.identity
+    }
+
+    /// Verified TLS principal of `node` learned from an authenticated session (or this node's own TLS cert).
+    pub fn peer_principal(&self, node: &str) -> Option<PeerPrincipal> {
+        self.view().principal(node).cloned()
+    }
+
+    /// Initiates a non-blocking TLS handshake to `node` if its verified principal is not yet known in the view.
+    pub fn probe_peer(&self, node: &str) {
+        self.0.engine.probe_peer(&Arc::from(node));
+    }
+
+    /// Ensures label-matching candidates have completed a TLS handshake before principal-bound placement runs.
+    pub(crate) async fn verify_placement_principals(&self, kind: Option<&str>, placement: &Placement) {
+        self.0.verify_placement_principals(kind, placement).await;
     }
 
     /// The address the listener is bound to, which `advertise` may hide from the record.
@@ -871,6 +908,9 @@ impl Cluster {
             let allowed = match &policy {
                 AccessPolicy::Deny => false,
                 AccessPolicy::Nodes(nodes) => nodes.contains(&peer.identity.node_id),
+                AccessPolicy::Principals(patterns) => {
+                    peer.auth.principal.as_ref().is_some_and(|p| patterns.iter().any(|pat| p.matches(pat)))
+                }
                 AccessPolicy::Cluster => true,
             };
             if !allowed {
@@ -881,14 +921,15 @@ impl Cluster {
                 reply.compress();
             }
             let max_response = reply.max_payload().min(max) - 1;
-            let (slots, handler, peer) = (slots.clone(), handler.clone(), peer.identity.clone());
+            let (slots, handler, peer, principal) =
+                (slots.clone(), handler.clone(), peer.identity.clone(), peer.auth.principal.clone());
             tokio.spawn(async move {
                 let queued = Instant::now();
                 let result = match timeout(queue_wait, slots.acquire_owned()).await {
                     Ok(Ok(_slot)) => {
                         // Waiting and working share one budget, inside the default 5 s `request_timeout`.
                         let budget = CONTROL_TIMEOUT.saturating_sub(queued.elapsed());
-                        let work = handler(ControlRequest { peer, body, max_response });
+                        let work = handler(ControlRequest { peer, principal, body, max_response });
                         timeout(budget, work).await.unwrap_or_else(|_| Err("handler timed out".into()))
                     }
                     _ => Err("busy: too many control requests in flight".into()),
@@ -1098,6 +1139,37 @@ pub(crate) fn decode_result(mut body: Bytes) -> Result<Bytes, (u8, String)> {
 impl Inner {
     pub fn local_node(&self) -> &str {
         &self.engine.local.identity.node_id
+    }
+
+    /// Ensures label-matching candidates have completed a TLS handshake before principal-bound placement runs.
+    pub(crate) async fn verify_placement_principals(&self, kind: Option<&str>, placement: &Placement) {
+        if placement.required_principals.is_empty() || !self.engine.has_tls() {
+            return;
+        }
+        let me = self.local_node();
+        let view = self.engine.membership.view();
+        let pending: Vec<Arc<str>> = view
+            .members
+            .iter()
+            .filter(|m| {
+                m.available()
+                    && m.record.id != me
+                    && m.record.has_labels(&placement.required)
+                    && kind.is_none_or(|k| m.record.has_kind(k))
+                    && view.principal(&m.record.id).is_none()
+            })
+            .map(|m| Arc::<str>::from(m.record.id.as_str()))
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + self.operation_timeout;
+        let mut tasks = tokio::task::JoinSet::new();
+        for node in pending {
+            let engine = self.engine.clone();
+            tasks.spawn(async move { engine.verify_peer(&node, deadline).await });
+        }
+        while tasks.join_next().await.is_some() {}
     }
 
     /// Registers an endpoint that decodes straight into the actor's mailbox.

@@ -338,7 +338,7 @@ async fn accept_loop(
                 }
                 Err(error) => {
                     let reason = match error {
-                        Error::Auth => 0,
+                        Error::Auth | Error::CertExpired => 0,
                         Error::Negotiation(Negotiation::Version { .. }) => 4,
                         Error::Negotiation(_) => 1,
                         Error::Timeout(_) => 2,

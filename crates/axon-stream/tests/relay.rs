@@ -594,3 +594,159 @@ async fn lagged_follower_resets_when_a_second_origin_does_not_carry_the_stream()
     );
     assert!(origin_b.stream.cursor(&key()).is_none());
 }
+
+/// A parent whose stream originates at a node unauthorized to publish the namespace feeds no follower
+/// (directly or via a permissive relay). Meanwhile, a relay that has no parent yet (`origin: false`) is
+/// not falsely refused and starts feeding as soon as an authorized origin connects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parent_whose_origin_may_not_publish_the_namespace_feeds_no_follower() {
+    let discovery = MemoryDiscovery::new();
+    let start_with_auth = async |id: &str,
+                                 role: &str,
+                                 upstream: Vec<std::collections::BTreeMap<String, String>>,
+                                 auth: Arc<dyn axon_stream::Authorizer + Send + Sync>| {
+        let mut transport = axon_net::Config::new(id, SharedSecret::new(*b"0123456789abcdef0123").unwrap());
+        transport.allow_plaintext = true;
+        let mut cfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport, discovery.clone());
+        common::short_cluster(&mut cfg);
+        cfg.labels = labels(&[("role", role)]);
+        let system = ActorSystem::builder().build().unwrap();
+        let cluster = Cluster::start(&system, cfg).await.unwrap();
+        let mut scfg = StreamNodeConfig::new(upstream);
+        common::short_stream(&mut scfg);
+        scfg.authorizer = auth;
+        let stream = StreamNode::start(&cluster, scfg).await.unwrap();
+        Node { stream, cluster, system }
+    };
+
+    let events_key = StreamKey::new("events", "feed");
+    let rules = Arc::new(
+        axon_cluster::Rules::new()
+            .allow("origin.example", axon_cluster::Allow::stream("events", [axon_stream::Access::Publish]))
+            .allow(
+                "relay.example",
+                axon_cluster::Allow::stream("events", [axon_stream::Access::Subscribe, axon_stream::Access::Replay]),
+            )
+            .allow(
+                "leaf.example",
+                axon_cluster::Allow::stream("events", [axon_stream::Access::Subscribe, axon_stream::Access::Replay]),
+            ),
+    );
+
+    // 1. Rogue origin opens the stream and publishes; leaf (enforcing `rules`) refuses it Forbidden and reads nothing.
+    let rogue = start_with_auth("n1.rogue.example", "origin", vec![], Arc::new(axon_stream::AllowAll)).await;
+    rogue.stream.open_stream(&events_key, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    rogue.stream.publish(&events_key, vec![Bytes::from_static(b"bad-1")]).unwrap();
+
+    // Permissive relay sits between rogue and leaf, forwarding rogue's path (`origin: true`, path `[n1.rogue.example, n1.relay.example]`).
+    let _relay = start_with_auth(
+        "n1.relay.example",
+        "relay",
+        vec![labels(&[("role", "origin")])],
+        Arc::new(axon_stream::AllowAll),
+    )
+    .await;
+    let leaf = start_with_auth("n1.leaf.example", "leaf", vec![labels(&[("role", "relay")])], rules.clone()).await;
+
+    let mut sub = leaf.stream.subscribe(&events_key, SubscribeOptions::default()).unwrap();
+    eventually("leaf refuses relay feeding from unauthorized rogue origin", || async {
+        leaf.stream.stats().refusals[Status::Forbidden as usize] >= 1
+    })
+    .await;
+    let unexpected = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match sub.next().await {
+                Some(StreamEvent::Batch(b)) => return Some(StreamEvent::Batch(b)),
+                Some(StreamEvent::Ready { start: Some(c) }) => return Some(StreamEvent::Ready { start: Some(c) }),
+                Some(_) => {}
+                None => return None,
+            }
+        }
+    })
+    .await;
+    assert!(unexpected.is_err(), "no record or position from unauthorized origin may reach follower: {unexpected:?}");
+    assert!(leaf.stream.cursor(&events_key).is_none());
+
+    // 2. Replace rogue with an authorized origin; relay switches and leaf receives records cleanly.
+    drop(rogue.stream);
+    drop(rogue.cluster);
+    rogue.system.shutdown().await.unwrap();
+
+    let origin = start_with_auth("n1.origin.example", "origin", vec![], rules).await;
+    origin.stream.open_stream(&events_key, 2, DeliveryPolicy::ReplayRequired).await.unwrap();
+    eventually("leaf follows relay once authorized origin feeds it", || async {
+        leaf.stream.cursor(&events_key).is_some()
+    })
+    .await;
+    origin.stream.publish(&events_key, vec![Bytes::from_static(b"good-1")]).unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(StreamEvent::Batch(batch)) = sub.next().await {
+                return batch.records()[0].clone();
+            }
+        }
+    })
+    .await
+    .expect("authorized origin record reaches leaf");
+    assert_eq!(&got[..], b"good-1");
+}
+
+/// `StreamNode::set_authorizer` revokes a live downstream child immediately without waiting for `downstream_expiry`.
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_node_set_authorizer_revokes_live_downstream_immediately() {
+    let discovery = MemoryDiscovery::new();
+    let origin = node("n1.origin.example", "origin", &discovery).await;
+    let leaf = node("n1.leaf.example", "leaf", &discovery).await;
+
+    let k = StreamKey::new("events", "live");
+    origin.stream.open_stream(&k, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    let mut sub = leaf.stream.subscribe(&k, SubscribeOptions::default()).unwrap();
+    eventually("leaf is positioned", || async { leaf.stream.cursor(&k).is_some() }).await;
+    origin.stream.publish(&k, vec![Bytes::from_static(b"first")]).unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(StreamEvent::Batch(batch)) = sub.next().await {
+                return batch.records()[0].clone();
+            }
+        }
+    })
+    .await
+    .expect("first batch delivered");
+    assert_eq!(&first[..], b"first");
+
+    // Revoke leaf via StreamNode::set_authorizer (empty Rules denies all remote stream access).
+    origin.stream.set_authorizer(Arc::new(axon_cluster::Rules::new()));
+    eventually("leaf records Forbidden refusal synchronously", || async {
+        leaf.stream.stats().refusals[Status::Forbidden as usize] >= 1
+    })
+    .await;
+    origin.stream.publish(&k, vec![Bytes::from_static(b"blocked")]).unwrap();
+    let blocked = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            match sub.next().await {
+                Some(StreamEvent::Batch(b)) => return Some(b),
+                None => return None,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(blocked.is_err(), "revoked leaf must not receive batches published after set_authorizer");
+
+    // Grant access back: leaf reconnects and catches up.
+    let allow = axon_cluster::Rules::new().allow(
+        "leaf.example",
+        axon_cluster::Allow::stream("events", [axon_stream::Access::Subscribe, axon_stream::Access::Replay]),
+    );
+    origin.stream.set_authorizer(Arc::new(allow));
+    let resumed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(StreamEvent::Batch(batch)) = sub.next().await {
+                return batch.records()[0].clone();
+            }
+        }
+    })
+    .await
+    .expect("leaf resumes after access restored");
+    assert_eq!(&resumed[..], b"blocked");
+}

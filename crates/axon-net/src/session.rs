@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axon::{AtomicHistogram, HistogramSnapshot};
 use bytes::BytesMut;
@@ -20,7 +20,10 @@ use crate::error::within;
 use crate::frame::{Compression, Control, Decoder, Encoder, HEADER_LEN};
 use crate::handshake::{self, Link, Role};
 use crate::queued::Queued;
-use crate::{Config, Error, Frame, Identity, Lane, LinkTimings, SubmitError, SubmitReason, TcpHealth, Timeout};
+use crate::{
+    Config, Error, Frame, Identity, Lane, LinkTimings, PeerAuth, PeerPrincipal, SubmitError, SubmitReason, TcpHealth,
+    Timeout,
+};
 
 const READ_INIT: usize = 256;
 const READ_CHUNK: usize = 64 << 10;
@@ -37,6 +40,8 @@ pub struct Peer {
     pub identity: Identity,
     pub remote: Option<SocketAddr>,
     pub secure: bool,
+    /// Verified authentication facts (principal and leaf certificate expiry) from the handshake.
+    pub auth: PeerAuth,
     /// Codec used for our outbound frames.
     pub compression: Compression,
     /// Largest payload we may send: `min(ours, theirs)`.
@@ -48,6 +53,20 @@ pub struct Peer {
     /// The lane's [`LaneConfig::congestion`](crate::LaneConfig::congestion) where this end's socket refused it, and
     /// runs the host's default instead.
     pub congestion_refused: Option<String>,
+}
+
+impl Peer {
+    /// Verified peer principal extracted during the handshake, if any.
+    #[inline]
+    pub fn principal(&self) -> Option<&PeerPrincipal> {
+        self.auth.principal.as_ref()
+    }
+
+    /// Peer leaf certificate expiry (`notAfter`), when verified over TLS.
+    #[inline]
+    pub fn cert_expires_at(&self) -> Option<SystemTime> {
+        self.auth.expires_at
+    }
 }
 
 const RECENT_RTTS: usize = 4;
@@ -138,6 +157,12 @@ pub struct SessionStats {
     pub closed: Option<&'static str>,
     /// `None` off TCP and on platforms without the socket option. Refreshed at each keepalive tick.
     pub tcp: Option<TcpHealth>,
+    /// Remaining lifetime of the peer's verified TLS leaf certificate in seconds, if known.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub cert_expires_in_secs: Option<u64>,
+    /// True when the peer's verified TLS leaf certificate is within `Config::cert_expiry_warning` of expiry.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "std::ops::Not::not"))]
+    pub cert_expiring_soon: bool,
     pub timings: SessionTimings,
 }
 
@@ -841,6 +866,8 @@ struct Shared {
     tcp: Mutex<TcpCache>,
     sample_every: u32,
     write_timeout: Duration,
+    enforce_cert_expiry: bool,
+    cert_expiry_warning: Option<Duration>,
     handle: Handle,
     /// `(keepalive, idle)` read by the reader at each keepalive tick: `Session::set_timings` replaces them.
     timings: Mutex<(Duration, Duration)>,
@@ -1169,6 +1196,9 @@ impl Sender {
 
     pub fn stats(&self) -> SessionStats {
         let (s, c) = (&self.shared, &self.shared.counters);
+        let remaining = s.peer.auth.remaining();
+        let cert_expires_in_secs = remaining.map(|d| d.as_secs());
+        let cert_expiring_soon = remaining.zip(s.cert_expiry_warning).is_some_and(|(rem, warn)| rem <= warn);
         SessionStats {
             tx_frames: c.tx_frames.load(Relaxed),
             tx_wire_bytes: c.tx_wire_bytes.load(Relaxed),
@@ -1191,6 +1221,8 @@ impl Sender {
             paced: Duration::from_nanos(c.paced_ns.load(Relaxed)),
             closed: s.close.label(),
             tcp: s.tcp.lock().unwrap_or_else(|e| e.into_inner()).sample(),
+            cert_expires_in_secs,
+            cert_expiring_soon,
             timings: match &c.timings {
                 Some(t) => SessionTimings {
                     sample_every: s.sample_every,
@@ -1344,7 +1376,7 @@ pub(crate) async fn establish_with<S>(
 where
     S: crate::Io,
 {
-    let (hello, version, lane) = handshake::run(&mut stream, &link, cfg).await?;
+    let (hello, version, lane, auth) = handshake::run(&mut stream, &link, cfg).await?;
     let lc = cfg.lanes.get(lane);
     let limits = &lc.limits;
     if let (Some(fd), Some(bytes)) = (link.fd, lc.notsent_lowat) {
@@ -1360,6 +1392,7 @@ where
         identity: hello.identity,
         remote: link.remote,
         secure: link.secure,
+        auth,
         compression: if hello.accept.contains(lc.compression) { lc.compression } else { Compression::None },
         max_frame: limits.max_frame.min(hello.max_frame),
         version,
@@ -1407,6 +1440,8 @@ where
         tcp: Mutex::new(TcpCache { fd: link.fd, cached: None }),
         sample_every: cfg.timing_sample_every,
         write_timeout: cfg.write_timeout,
+        enforce_cert_expiry: cfg.enforce_cert_expiry,
+        cert_expiry_warning: cfg.cert_expiry_warning,
         handle: Handle::current(),
         timings: Mutex::new({
             let t = LinkTimings::of(cfg);
@@ -1910,6 +1945,9 @@ async fn read_loop(mut io: ReadHalf, decoder: Decoder, shared: &Arc<Shared>) -> 
                 // The gap so far followed the old keepalive: silence is judged on the new one from the next tick.
                 if !retimed && heard.elapsed() >= idle {
                     return Error::Timeout(Timeout::Idle);
+                }
+                if shared.enforce_cert_expiry && shared.peer.auth.is_expired() {
+                    return Error::CertExpired;
                 }
                 rs.ping_id += 1;
                 rs.ping = Some((rs.ping_id, Instant::now()));

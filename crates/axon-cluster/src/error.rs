@@ -218,6 +218,7 @@ impl ClusterError {
             | Self::Ownership(OwnershipError::Held(_) | OwnershipError::Unavailable(_))
             | Self::Transport(
                 Net::Auth
+                | Net::CertExpired
                 | Net::Negotiation(_)
                 | Net::Frame(_)
                 | Net::Timeout(_)

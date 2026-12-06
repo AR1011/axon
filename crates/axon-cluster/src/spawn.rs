@@ -6,7 +6,7 @@
 //! The lease, not the check, keeps a key of a leased kind on one node; a kind registered `unleased`, or any kind on a
 //! node without an ownership authority, has the check alone.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -21,7 +21,7 @@ use axon::{
     Actor, ActorBuilder, ActorSystem, Execution, Fence, LifecycleHandle, MailboxConfig, Panic, Phase, RestartPolicy,
     SpawnError, Stream, SystemError,
 };
-use axon_net::{Identity, Lane};
+use axon_net::{Identity, Lane, PeerPrincipal};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::task::JoinSet;
@@ -54,6 +54,8 @@ pub struct SpawnContext {
     /// larger epoch.
     pub start: u64,
     pub caller: Identity,
+    /// Verified TLS peer principal of the caller that initiated this spawn, if authenticated via TLS certificate.
+    pub caller_principal: Option<PeerPrincipal>,
     /// The cluster that runs the factory, for the factory and the actor it builds, so the factory captures none. Weak,
     /// since the cluster holds the factory, and a supervised kind keeps this context to build each restart: a
     /// `Cluster` kept there would keep the cluster alive for good. `upgrade` gives the `Cluster` while it runs, which
@@ -694,23 +696,40 @@ impl SpawnRequest {
 
     fn encode(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(64 + self.args.len());
-        out.put_u8(self.key.is_some() as u8);
+        let has_principals = !self.placement.required_principals.is_empty();
+        let flags = (self.key.is_some() as u8) | ((has_principals as u8) << 1);
+        out.put_u8(flags);
         put_str(&mut out, &self.kind);
         put_str(&mut out, self.key.as_deref().unwrap_or(""));
         put_map(&mut out, &self.placement.required);
         put_map(&mut out, &self.placement.preferred);
         out.put_u16(self.passed.len() as u16);
         self.passed.iter().for_each(|node| put_str(&mut out, node));
+        if has_principals {
+            out.put_u16(self.placement.required_principals.len() as u16);
+            self.placement.required_principals.iter().for_each(|p| put_str(&mut out, p));
+        }
         out.put_slice(&self.args);
         out.freeze()
     }
 
     fn decode(mut body: Bytes) -> Option<Self> {
-        let keyed = body.try_get_u8().ok()? == 1;
+        let flags = body.try_get_u8().ok()?;
+        if flags > 3 {
+            return None;
+        }
+        let keyed = (flags & 1) != 0;
+        let has_principals = (flags & 2) != 0;
         let (kind, key) = (get_str(&mut body)?, get_str(&mut body)?);
-        let placement =
-            Arc::new(Placement { required: get_map(&mut body)?, preferred: get_map(&mut body)?, ..Default::default() });
+        let required = get_map(&mut body)?;
+        let preferred = get_map(&mut body)?;
         let passed = (0..body.try_get_u16().ok()?).map(|_| get_str(&mut body)).collect::<Option<_>>()?;
+        let required_principals: BTreeSet<String> = if has_principals {
+            (0..body.try_get_u16().ok()?).map(|_| get_str(&mut body)).collect::<Option<_>>()?
+        } else {
+            BTreeSet::new()
+        };
+        let placement = Arc::new(Placement { required, preferred, required_principals, ..Default::default() });
         // A keyed actor keeps its args for life, and `body` is a slice of the transport's read buffer.
         Some(Self { kind, key: keyed.then_some(key), placement, passed, args: Bytes::copy_from_slice(&body) })
     }
@@ -730,10 +749,16 @@ impl Inner {
                     return Err(Rejection::Forbidden);
                 }
                 let caller = peer.identity.clone();
+                let caller_principal = peer.auth.principal.clone();
                 let name = request.key.as_ref().filter(|_| hand_off).map(|key| lease_of(&request.kind, key));
                 tokio.spawn(async move {
                     let (checked, under_way) = tokio::sync::oneshot::channel();
-                    let mut start = std::pin::pin!(inner.spawn_local(request, caller, hand_off.then_some(checked)));
+                    let mut start = std::pin::pin!(inner.spawn_local(
+                        request,
+                        caller,
+                        caller_principal,
+                        hand_off.then_some(checked)
+                    ));
                     let (placed, early) = tokio::select! {
                         Ok(()) = under_way => (Ok(Bytes::new()), true),
                         started = &mut start => (started.map(|placed| placed.encode()), false),
@@ -1040,6 +1065,7 @@ impl Inner {
         self: &Arc<Self>,
         request: SpawnRequest,
         caller: Identity,
+        caller_principal: Option<PeerPrincipal>,
         checked: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<Placed, Refused> {
         let refuse = |refusal: SpawnRefusal| (refusal, String::new());
@@ -1048,6 +1074,9 @@ impl Inner {
         }
         let kind = self.kinds.read().get(&request.kind).cloned().ok_or(refuse(SpawnRefusal::UnknownKind))?;
         let system = self.system.upgrade().ok_or(refuse(SpawnRefusal::Leaving))?;
+        if !request.placement.required_principals.is_empty() {
+            self.verify_placement_principals(Some(&request.kind), &request.placement).await;
+        }
         let incarnation = self.engine.local.identity.incarnation;
         let route = |endpoints| Route { incarnation, protocol: kind.protocol, endpoints };
         let placed = |u: &Unique| Placed { route: route(u.endpoints.to_arc()), epoch: u.epoch, started: false };
@@ -1181,6 +1210,7 @@ impl Inner {
                 epoch,
                 start: self.starts.fetch_add(1, Relaxed) + 1,
                 caller,
+                caller_principal,
                 cluster,
             };
             match (kind.factory)(system, self.clone(), context, fence.clone(), request.args.clone()).await {
@@ -1586,7 +1616,8 @@ impl Inner {
         }
         // A caller that gives up must not leave a start half done, with its reservation, lease and slot.
         let (inner, caller, request) = (self.clone(), self.engine.local.identity.clone(), request.clone());
-        let start = tokio::spawn(async move { inner.spawn_local(request, caller, None).await });
+        let caller_principal = self.engine.membership.view().principal(&caller.node_id).cloned();
+        let start = tokio::spawn(async move { inner.spawn_local(request, caller, caller_principal, None).await });
         let placed = start.await.unwrap_or_else(|failed| {
             // The panic's own message: the JoinError's text names a task id that is global to the process.
             let panic = failed.try_into_panic().ok().map(Panic::from);
@@ -2603,6 +2634,7 @@ impl Cluster {
         args: Bytes,
         placement: &Placement,
     ) -> Result<RemoteRef<P>, ClusterError> {
+        self.verify_placement_principals(Some(kind), placement).await;
         let node = self.0.choose(kind, placement).await?;
         self.place(node, SpawnRequest::new(kind, None, self.0.intern_placement(placement), args)).await
     }
@@ -2624,6 +2656,7 @@ impl Cluster {
         args: Bytes,
         placement: &Placement,
     ) -> Result<RemoteRef<P>, ClusterError> {
+        self.verify_placement_principals(Some(kind), placement).await;
         let request = SpawnRequest::new(kind, Some(key.to_owned()), self.0.intern_placement(placement), args);
         self.remote(self.0.place_keyed(request, (P::ID != 0).then_some(P::SCHEMA), Follow::Held).await?)
     }

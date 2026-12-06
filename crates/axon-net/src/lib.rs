@@ -13,6 +13,7 @@ mod net;
 mod queued;
 mod session;
 mod tcp;
+mod x509;
 
 /// [`Redial`]'s and the cluster's dial backoff, the same as a supervisor's restart backoff.
 pub use axon::Backoff;
@@ -21,8 +22,8 @@ pub use tokio_rustls::rustls;
 /// A session's traffic class, named in its hello: [`Config::lanes`] holds what each runs with.
 pub use axon::Lane;
 pub use config::{
-    Authenticator, CertificateIdentity, Config, Identity, LaneConfig, Lanes, Limits, LinkTimings, PeerContext,
-    SharedSecret,
+    Authenticator, CertificateIdentity, Config, Identity, LaneConfig, Lanes, Limits, LinkTimings, PeerAuth,
+    PeerContext, PeerPrincipal, PlaintextPolicy, SharedSecret, WorkloadCertIdentity,
 };
 pub use error::{Error, FrameError, Negotiation, SubmitError, SubmitReason, Timeout};
 pub use frame::{Codecs, Compression, Frame, PREFIX_MAX, Prefix};
@@ -35,3 +36,4 @@ pub use net::{
 pub use net::{IpSlot, PerIp};
 pub use session::{Peer, Received, Receiver, SUBMIT_REASONS, Sender, Session, SessionStats, SessionTimings, establish};
 pub use tcp::{HostTcp, TcpHealth, host_tcp};
+pub use x509::{CertInfo, WorkloadServerVerifier, parse_cert_info};

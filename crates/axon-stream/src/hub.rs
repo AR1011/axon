@@ -30,6 +30,13 @@ pub enum Access {
 /// in [`StreamHub::update_authorizer`], which is the revocation boundary.
 pub trait Authorizer {
     fn authorize(&self, peer: &PeerId, key: &StreamKey, access: Access) -> bool;
+
+    /// Authorizes `peer` with its verified transport principal (for example a SPIFFE URI or DNS SAN),
+    /// when authenticated over TLS. Defaults to [`authorize`](Self::authorize).
+    fn authorize_principal(&self, peer: &PeerId, principal: Option<&str>, key: &StreamKey, access: Access) -> bool {
+        let _ = principal;
+        self.authorize(peer, key, access)
+    }
 }
 
 /// The access as a rule table takes it: `axon_cluster::Allow::stream`.
@@ -52,6 +59,10 @@ impl Authorizer for AllowAll {
 impl<T: Authorizer + ?Sized> Authorizer for Arc<T> {
     fn authorize(&self, peer: &PeerId, key: &StreamKey, access: Access) -> bool {
         (**self).authorize(peer, key, access)
+    }
+
+    fn authorize_principal(&self, peer: &PeerId, principal: Option<&str>, key: &StreamKey, access: Access) -> bool {
+        (**self).authorize_principal(peer, principal, key, access)
     }
 }
 
@@ -1362,6 +1373,8 @@ fn deliver(
 
 pub struct StreamHub<A = AllowAll> {
     authorizer: A,
+    /// Verified transport principals keyed by node id, used when asking `authorizer.authorize_principal`.
+    peer_principals: BTreeMap<Arc<str>, Arc<str>>,
     limits: HubLimits,
     // Ordered: iterated while it changes demand, so a run stays reproducible.
     sessions: BTreeMap<Arc<str>, Session>,
@@ -1404,6 +1417,7 @@ impl<A: Authorizer> StreamHub<A> {
         }
         Ok(Self {
             authorizer,
+            peer_principals: BTreeMap::new(),
             limits,
             sessions: BTreeMap::new(),
             cached_session: None,
@@ -1487,12 +1501,31 @@ impl<A: Authorizer> StreamHub<A> {
         self.sessions.get(&peer.node).is_some_and(|s| s.incarnation == peer.incarnation)
     }
 
+    /// Records or clears the verified transport principal for `node`.
+    pub fn set_peer_principal(&mut self, node: Arc<str>, principal: Option<Arc<str>>) {
+        match principal {
+            Some(p) => {
+                self.peer_principals.insert(node, p);
+            }
+            None => {
+                self.peer_principals.remove(&node);
+            }
+        }
+    }
+
+    /// Checks whether `peer` (without requiring an active session) is permitted `access` to `key`.
+    #[inline]
+    pub(crate) fn check_peer(&self, peer: &PeerId, key: &StreamKey, access: Access) -> bool {
+        let principal = self.peer_principals.get(&peer.node).map(Arc::as_ref);
+        self.authorizer.authorize_principal(peer, principal, key, access)
+    }
+
     #[inline]
     pub(crate) fn allowed(&self, peer: &PeerId, key: &StreamKey, access: Access) -> Result<(), StreamError> {
         if !self.has_session(peer) {
             return Err(StreamError::StaleSession);
         }
-        if self.authorizer.authorize(peer, key, access) { Ok(()) } else { Err(StreamError::Forbidden) }
+        if self.check_peer(peer, key, access) { Ok(()) } else { Err(StreamError::Forbidden) }
     }
 
     fn terminate(&mut self, id: u64, terminal: StreamEvent) {
@@ -1599,7 +1632,10 @@ impl<A: Authorizer> StreamHub<A> {
     pub fn update_authorizer(&mut self, change: impl FnOnce(&mut A)) {
         change(&mut self.authorizer);
         let revoked = self.ids_where(|_, s| {
-            let ok = |access| self.authorizer.authorize(&s.peer, &s.key, access);
+            let ok = |access| {
+                let principal = self.peer_principals.get(&s.peer.node).map(Arc::as_ref);
+                self.authorizer.authorize_principal(&s.peer, principal, &s.key, access)
+            };
             let recovering = match &s.phase {
                 Phase::Recovering(rec) => ok(Access::Replay) && (!rec.with_state || ok(Access::Snapshot)),
                 Phase::WaitingAny | Phase::WaitingAt(_) => ok(Access::Replay),
@@ -1611,11 +1647,12 @@ impl<A: Authorizer> StreamHub<A> {
         for id in revoked {
             self.terminate(id, StreamEvent::End(EndReason::Revoked));
         }
-        let Self { sessions, demand, authorizer, .. } = self;
+        let Self { sessions, demand, authorizer, peer_principals, .. } = self;
         for (node, session) in sessions.iter_mut() {
             let peer = PeerId { node: node.clone(), incarnation: session.incarnation };
+            let principal = peer_principals.get(&peer.node).map(Arc::as_ref);
             session.interests.retain(|key| {
-                let keep = authorizer.authorize(&peer, key, Access::Subscribe);
+                let keep = authorizer.authorize_principal(&peer, principal, key, Access::Subscribe);
                 if !keep {
                     demand.release(key);
                 }
@@ -1677,7 +1714,7 @@ impl<A: Authorizer> StreamHub<A> {
         let (at, cut, source) = (at?, cut?, source?);
         let held = at.generation == cut.generation
             && at.sequence < cut.sequence
-            && self.authorizer.authorize(&sub.peer, &sub.key, Access::Replay)
+            && self.check_peer(&sub.peer, &sub.key, Access::Replay)
             && source
                 .available_range(&sub.key)
                 .is_ok_and(|r| r.generation == cut.generation && r.covers(at.sequence, cut.sequence));
@@ -2810,7 +2847,7 @@ impl<A: Authorizer> StreamHub<A> {
             if !key.valid(self.limits.max_key_bytes) {
                 return Err(StreamError::InvalidOptions);
             }
-            if !self.authorizer.authorize(peer, key, Access::Subscribe) {
+            if !self.check_peer(peer, key, Access::Subscribe) {
                 return Err(StreamError::Forbidden);
             }
         }

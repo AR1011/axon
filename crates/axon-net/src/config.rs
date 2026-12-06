@@ -1,7 +1,8 @@
+use std::fmt;
 use std::net::SocketAddr;
-use std::ops::RangeInclusive;
+use std::ops::{Deref, RangeInclusive};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::Semaphore;
@@ -39,6 +40,172 @@ impl Identity {
     }
 }
 
+/// A verified peer principal extracted from a peer's TLS certificate Subject Alternative Names
+/// (URI / SPIFFE ID or DNS SAN) or supplied by an [`Authenticator`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PeerPrincipal(Arc<str>);
+
+impl PeerPrincipal {
+    pub fn new(value: impl Into<Arc<str>>) -> Self {
+        Self(value.into())
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// True when the principal is a SPIFFE URI (`spiffe://...`).
+    #[inline]
+    pub fn is_spiffe(&self) -> bool {
+        self.0.starts_with("spiffe://")
+    }
+
+    /// Matches this principal against `pattern`:
+    /// - `"*"` matches any non-empty principal.
+    /// - Exact string equality matches directly.
+    /// - A trailing `"*"` (such as `"spiffe://cluster.local/ns/default/*"`) matches by prefix.
+    /// - A leading `"*."` (such as `"*.backend.example"`) matches a single left-most DNS label
+    ///   on non-URI principals.
+    pub fn matches(&self, pattern: &str) -> bool {
+        let s = self.as_str();
+        if s.is_empty() {
+            return false;
+        }
+        if pattern == "*" || s == pattern {
+            return true;
+        }
+        if let Some(prefix) = pattern.strip_suffix('*') {
+            return !prefix.is_empty() && s.starts_with(prefix);
+        }
+        if let Some(suffix) = pattern.strip_prefix('*')
+            && suffix.starts_with('.')
+            && !s.contains("://")
+            && let Some(label) = s.strip_suffix(suffix)
+        {
+            return !label.is_empty() && !label.contains('.');
+        }
+        false
+    }
+}
+
+impl Deref for PeerPrincipal {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for PeerPrincipal {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PeerPrincipal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for PeerPrincipal {
+    fn from(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<String> for PeerPrincipal {
+    fn from(s: String) -> Self {
+        Self(Arc::from(s))
+    }
+}
+
+impl From<Arc<str>> for PeerPrincipal {
+    fn from(s: Arc<str>) -> Self {
+        Self(s)
+    }
+}
+
+impl PartialEq<str> for PeerPrincipal {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl PartialEq<&str> for PeerPrincipal {
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_ref() == *other
+    }
+}
+
+impl PartialEq<String> for PeerPrincipal {
+    fn eq(&self, other: &String) -> bool {
+        self.0.as_ref() == other.as_str()
+    }
+}
+
+/// Verified authentication metadata bound to an established session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerAuth {
+    /// Verified peer principal (e.g. SPIFFE URI or DNS SAN); `None` in plaintext or unverified mode.
+    pub principal: Option<PeerPrincipal>,
+    /// Verified peer leaf certificate expiry (`notAfter`), when available over TLS.
+    pub expires_at: Option<SystemTime>,
+}
+
+impl PeerAuth {
+    /// The verified principal string, if present.
+    #[inline]
+    pub fn principal(&self) -> Option<&str> {
+        self.principal.as_deref()
+    }
+
+    /// Peer leaf certificate expiry in seconds since `UNIX_EPOCH`, if known.
+    pub fn expires_at_unix_secs(&self) -> Option<u64> {
+        self.expires_at.map(|t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+
+    /// True when `expires_at` is set and has passed at `now_unix_micros`.
+    pub fn is_expired_at(&self, now_unix_micros: u64) -> bool {
+        let Some(exp) = self.expires_at else { return false };
+        let exp_us = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+        now_unix_micros >= exp_us
+    }
+
+    /// True when `expires_at` is set and has passed on the node's wall clock (`axon::trace::unix_micros`).
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(axon::trace::unix_micros())
+    }
+
+    /// Remaining certificate lifetime at `now_unix_micros`, saturating at zero when expired.
+    pub fn remaining_at(&self, now_unix_micros: u64) -> Option<Duration> {
+        let exp = self.expires_at?;
+        let exp_us = exp.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64);
+        Some(Duration::from_micros(exp_us.saturating_sub(now_unix_micros)))
+    }
+
+    /// Remaining certificate lifetime on the node's wall clock (`axon::trace::unix_micros`).
+    pub fn remaining(&self) -> Option<Duration> {
+        self.remaining_at(axon::trace::unix_micros())
+    }
+}
+
+/// Transport security policy enforced during validation and handshakes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaintextPolicy {
+    /// Defers to [`Config::allow_plaintext`]: plaintext is allowed when `allow_plaintext` is true.
+    #[default]
+    Allow,
+    /// Refuses plaintext sessions unconditionally, even if [`Config::allow_plaintext`] is true.
+    Refuse,
+    /// Requires TLS with a verified peer certificate and a non-empty [`PeerAuth::principal`].
+    RequireVerifiedPeer,
+}
+
 /// What an authenticator learns about the peer, after the peer's proof verified.
 pub struct PeerContext<'a> {
     pub identity: &'a Identity,
@@ -50,7 +217,8 @@ pub struct PeerContext<'a> {
     pub certificates: &'a [CertificateDer<'static>],
 }
 
-/// A `secret` or `authorize` that panics refuses the peer, as a failed authentication, wherever it is asked.
+/// A `secret`, `authorize`, or `authenticate` that panics refuses the peer, as a failed authentication,
+/// wherever it is asked.
 pub trait Authenticator: Send + Sync + 'static {
     /// Key for the mutual challenge–response. It never crosses the wire.
     fn secret(&self) -> &[u8] {
@@ -60,10 +228,27 @@ pub trait Authenticator: Send + Sync + 'static {
     /// Also asked outside any session, with this node's own identity, `remote: None` and its own certificates, when
     /// `Cluster::set_tls` checks that new certificates still pass as this node.
     fn authorize(&self, peer: &PeerContext<'_>) -> bool;
+
+    /// Authenticates `peer` and returns verified [`PeerAuth`] metadata on acceptance, or `None` to refuse.
+    ///
+    /// The default delegates to [`authorize`](Self::authorize) and, when `peer.secure` is true with a verified
+    /// leaf certificate, extracts its SAN principal and `notAfter` expiry. Plaintext sessions return empty
+    /// [`PeerAuth::default()`].
+    fn authenticate(&self, peer: &PeerContext<'_>) -> Option<PeerAuth> {
+        if !self.authorize(peer) {
+            return None;
+        }
+        if peer.secure
+            && let Some(leaf) = peer.certificates.first()
+        {
+            return Some(crate::x509::peer_auth_from_cert(leaf));
+        }
+        Some(PeerAuth::default())
+    }
 }
 
 /// Proves possession of a cluster-wide secret. It does not bind the claimed node id: any
-/// holder can claim any id. Use [`CertificateIdentity`] when that matters.
+/// holder can claim any id. Use [`CertificateIdentity`] or [`WorkloadCertIdentity`] when that matters.
 pub struct SharedSecret(Vec<u8>);
 
 impl SharedSecret {
@@ -100,6 +285,101 @@ impl Authenticator for CertificateIdentity {
             return false;
         };
         peer.secure && ParsedCertificate::try_from(leaf).is_ok_and(|cert| verify_server_name(&cert, &name).is_ok())
+    }
+}
+
+/// mTLS workload certificate binding: extracts a verified [`PeerPrincipal`] from the peer's leaf
+/// certificate Subject Alternative Names (URI / SPIFFE IDs or DNS SANs) independent of `node_id`.
+/// Chain trust is the TLS verifier's job.
+#[derive(Clone, Debug)]
+pub struct WorkloadCertIdentity {
+    /// Required URI SAN prefix (e.g. `"spiffe://cluster.local/"`). When `None`, prefers `spiffe://`
+    /// URI SANs, then any URI SAN, then DNS SANs (when `allow_dns_fallback` is true).
+    pub uri_prefix: Option<String>,
+    /// Allowed principal patterns ([`PeerPrincipal::matches`]). Empty accepts any verified principal.
+    pub allowed_principals: Vec<String>,
+    /// Whether to fall back to a DNS SAN when no matching URI SAN is present.
+    pub allow_dns_fallback: bool,
+}
+
+impl Default for WorkloadCertIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkloadCertIdentity {
+    /// Accepts any verified mTLS peer certificate with a URI SAN (preferring `spiffe://`) or DNS SAN.
+    pub fn new() -> Self {
+        Self { uri_prefix: None, allowed_principals: Vec::new(), allow_dns_fallback: true }
+    }
+
+    /// Requires a verified mTLS peer certificate carrying a SPIFFE URI SAN in `trust_domain`
+    /// (for example `"cluster.local"` -> `"spiffe://cluster.local/"`), disabling DNS SAN fallback.
+    pub fn spiffe(trust_domain: impl AsRef<str>) -> Self {
+        let domain = trust_domain.as_ref().trim_matches('/');
+        Self {
+            uri_prefix: Some(format!("spiffe://{domain}/")),
+            allowed_principals: Vec::new(),
+            allow_dns_fallback: false,
+        }
+    }
+
+    /// Restricts accepted peers to principals matching at least one added pattern.
+    pub fn allow_principal(mut self, pattern: impl Into<String>) -> Self {
+        self.allowed_principals.push(pattern.into());
+        self
+    }
+
+    /// Configures whether DNS SANs are accepted when no matching URI SAN is present.
+    pub fn with_dns_fallback(mut self, allow: bool) -> Self {
+        self.allow_dns_fallback = allow;
+        self
+    }
+
+    fn select_principal(&self, info: &crate::CertInfo) -> Option<PeerPrincipal> {
+        if let Some(prefix) = &self.uri_prefix {
+            if let Some(uri) = info.uris.iter().find(|u| u.starts_with(prefix.as_str())) {
+                return Some(PeerPrincipal::new(uri.as_str()));
+            }
+            if self.allow_dns_fallback {
+                return info.dns_names.first().map(|dns| PeerPrincipal::new(dns.as_str()));
+            }
+            return None;
+        }
+        if let Some(spiffe) = info.uris.iter().find(|u| u.starts_with("spiffe://")) {
+            return Some(PeerPrincipal::new(spiffe.as_str()));
+        }
+        if let Some(uri) = info.uris.first() {
+            return Some(PeerPrincipal::new(uri.as_str()));
+        }
+        if self.allow_dns_fallback {
+            return info.dns_names.first().map(|dns| PeerPrincipal::new(dns.as_str()));
+        }
+        None
+    }
+}
+
+impl Authenticator for WorkloadCertIdentity {
+    fn authorize(&self, peer: &PeerContext<'_>) -> bool {
+        self.authenticate(peer).is_some()
+    }
+
+    fn authenticate(&self, peer: &PeerContext<'_>) -> Option<PeerAuth> {
+        if !peer.secure {
+            return None;
+        }
+        let leaf = peer.certificates.first()?;
+        let info = crate::x509::parse_cert_info(leaf)?;
+        let principal = self.select_principal(&info)?;
+        if !self.allowed_principals.is_empty() && !self.allowed_principals.iter().any(|pat| principal.matches(pat)) {
+            return None;
+        }
+        let auth = PeerAuth { principal: Some(principal), expires_at: info.not_after };
+        if auth.is_expired() {
+            return None;
+        }
+        Some(auth)
     }
 }
 
@@ -217,6 +497,14 @@ pub struct Config {
     pub namespace: String,
     pub auth: Arc<dyn Authenticator>,
     pub allow_plaintext: bool,
+    /// Transport security policy enforced on session validation and handshakes.
+    pub plaintext_policy: PlaintextPolicy,
+    /// When true (the default), live TLS sessions are closed on keepalive ticks once the peer's
+    /// verified leaf certificate `notAfter` passes on the node's wall clock.
+    pub enforce_cert_expiry: bool,
+    /// Remaining certificate lifetime threshold below which [`SessionStats::cert_expiring_soon`](crate::SessionStats::cert_expiring_soon)
+    /// becomes true. `None` disables the warning flag.
+    pub cert_expiry_warning: Option<Duration>,
     /// Codecs this side will decode.
     pub accept: Codecs,
     pub zstd_level: i32,
@@ -253,6 +541,9 @@ impl Config {
             namespace: "default".into(),
             auth: Arc::new(auth),
             allow_plaintext: false,
+            plaintext_policy: PlaintextPolicy::Allow,
+            enforce_cert_expiry: true,
+            cert_expiry_warning: Some(Duration::from_secs(3600)),
             accept: Codecs::ALL,
             zstd_level: 1,
             compression_threshold: 512,
@@ -272,7 +563,14 @@ impl Config {
     /// Refuses a config no session could run with; `secure` says whether the session has TLS.
     pub fn validate(&self, secure: bool) -> Result<(), Error> {
         let check = |ok: bool, why| if ok { Ok(()) } else { Err(Error::Config(why)) };
-        check(secure || self.allow_plaintext, "plaintext sessions require allow_plaintext")?;
+        match self.plaintext_policy {
+            PlaintextPolicy::Allow => {
+                check(secure || self.allow_plaintext, "plaintext sessions require allow_plaintext")?
+            }
+            PlaintextPolicy::Refuse | PlaintextPolicy::RequireVerifiedPeer => {
+                check(secure, "plaintext sessions refused by plaintext_policy")?;
+            }
+        }
         let name = |s: &str| axon::valid_text(s, axon::MAX_NAME);
         check(name(&self.identity.node_id), "node id must be 1..=256 bytes without control characters")?;
         check(name(&self.namespace), "namespace must be 1..=256 bytes without control characters")?;

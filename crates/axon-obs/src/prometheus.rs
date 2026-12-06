@@ -596,6 +596,9 @@ fn merge_actor_type(dst: &mut ActorTypeSnapshot, src: &ActorTypeSnapshot) {
 }
 
 fn principal_of(peer: &PeerStats, view: &View) -> String {
+    if let Some(verified) = peer.principal.as_deref().filter(|v| !v.is_empty()) {
+        return verified.to_owned();
+    }
     if let Some(member) = view.get(&peer.node) {
         for key in ["principal", "service", "role"] {
             if let Some(val) = member.record.label(key).filter(|v| !v.is_empty()) {
@@ -630,6 +633,8 @@ struct ConnAgg {
     pending: usize,
     rtt_max_ns: u64,
     tx_rejected: [u64; 4],
+    cert_expiring_soon: usize,
+    min_cert_expires_in_secs: Option<u64>,
 }
 
 impl ConnAgg {
@@ -656,6 +661,12 @@ impl ConnAgg {
         for (a, b) in self.tx_rejected.iter_mut().zip(s.tx_rejected) {
             *a += b;
         }
+        if s.cert_expiring_soon {
+            self.cert_expiring_soon += 1;
+        }
+        if let Some(rem) = s.cert_expires_in_secs {
+            self.min_cert_expires_in_secs = Some(self.min_cert_expires_in_secs.map_or(rem, |cur| cur.min(rem)));
+        }
     }
 
     fn emit(&self, out: &mut Collector, prefix: &'static str, labels: &[(&'static str, &str)]) {
@@ -670,6 +681,15 @@ impl ConnAgg {
                 out.gauge("cluster.transport.pending_requests", "requests", labels, self.pending as f64);
                 if self.rtt_max_ns != 0 {
                     out.gauge("cluster.transport.rtt_max", "nanoseconds", labels, self.rtt_max_ns as f64);
+                }
+                if let Some(min_secs) = self.min_cert_expires_in_secs {
+                    out.gauge("cluster.transport.cert_min_expiry_seconds", "seconds", labels, min_secs as f64);
+                    out.gauge(
+                        "cluster.transport.cert_expiring_soon",
+                        "connections",
+                        labels,
+                        self.cert_expiring_soon as f64,
+                    );
                 }
                 out.by_reason(
                     "cluster.transport.rejected_frames",

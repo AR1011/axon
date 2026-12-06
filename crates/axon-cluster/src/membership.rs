@@ -1,13 +1,14 @@
 //! The local view of the cluster: the discovery snapshot plus this node's own reachability
 //! observations. It is observer-local, never a consensus view.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::task::{Context, Poll};
 
 use axon::Stream;
+use axon_net::PeerPrincipal;
 use parking_lot::Mutex;
 use tokio::sync::broadcast::{self, error::RecvError};
 
@@ -39,6 +40,9 @@ pub struct View {
     pub revision: u64,
     /// Sorted by node id.
     pub members: Vec<Member>,
+    /// Verified peer principals learned from authenticated TLS handshakes, keyed by node id.
+    /// Never populated from self-asserted discovery metadata.
+    pub(crate) principals: BTreeMap<String, PeerPrincipal>,
     /// Set while discovery is failing; the members are the last good snapshot.
     pub stale: Option<String>,
     /// Loaded from `ClusterConfig::view_store` at start, until the first live snapshot.
@@ -52,14 +56,19 @@ impl View {
         self.index(id).ok().map(|i| &self.members[i])
     }
 
+    /// Verified TLS peer principal for `id`, if learned from an authenticated session (or this node's own TLS cert).
+    pub fn principal(&self, id: &str) -> Option<&PeerPrincipal> {
+        self.principals.get(id)
+    }
+
     /// Where `id` is in `members`, or would go.
     fn index(&self, id: &str) -> Result<usize, usize> {
         self.members.binary_search_by(|m| m.record.id.as_str().cmp(id))
     }
 
-    /// The available members that carry every `required` label of `placement`, in id order.
+    /// The available members that carry every `required` label and `required_principals` of `placement`, in id order.
     pub(crate) fn admitted(&self, placement: &Placement) -> impl Iterator<Item = &Member> {
-        self.members.iter().filter(|m| m.available() && placement.admits(&m.record))
+        self.members.iter().filter(|m| m.available() && placement.admits_in(self, &m.record))
     }
 }
 
@@ -227,6 +236,11 @@ pub(crate) struct Churn {
 
 pub(crate) struct Membership {
     view: Mutex<Arc<View>>,
+    /// Verified peer principals by node id `(incarnation, principal)`, retained across discovery races
+    /// so handshakes arriving before discovery populates `view` still bind to the matching incarnation.
+    verified: Mutex<BTreeMap<String, (u128, PeerPrincipal)>>,
+    /// This node's own verified TLS principal, applied automatically to its own member entry.
+    local_principal: Mutex<Option<(String, PeerPrincipal)>>,
     /// Taken when the cluster closes, which ends every subscription.
     events: Mutex<Option<broadcast::Sender<MembershipEvent>>>,
     pub churn: Churn,
@@ -283,7 +297,13 @@ impl Stream for MembershipSubscription {
 impl Membership {
     pub fn new(event_capacity: usize) -> Arc<Self> {
         let events = Mutex::new(Some(broadcast::Sender::new(event_capacity.max(1))));
-        Arc::new(Self { view: Mutex::default(), events, churn: Churn::default() })
+        Arc::new(Self {
+            view: Mutex::default(),
+            verified: Mutex::default(),
+            local_principal: Mutex::default(),
+            events,
+            churn: Churn::default(),
+        })
     }
 
     pub fn view(&self) -> Arc<View> {
@@ -369,12 +389,85 @@ impl Membership {
             };
         }
         let changes: Arc<[MemberChange]> = changes.into();
-        if !changes.is_empty() || current.stale.is_some() || current.revision != snapshot.revision {
-            let next = View { revision: snapshot.revision, members, ..View::default() };
+        let mut principals = BTreeMap::new();
+        {
+            let verified = self.verified.lock();
+            let local = self.local_principal.lock();
+            for m in &members {
+                if let Some((local_id, local_p)) = local.as_ref()
+                    && *local_id == m.record.id
+                {
+                    principals.insert(m.record.id.clone(), local_p.clone());
+                } else if let Some((inc, p)) = verified.get(&m.record.id)
+                    && (*inc == 0 || m.record.incarnation == 0 || *inc == m.record.incarnation)
+                {
+                    principals.insert(m.record.id.clone(), p.clone());
+                }
+            }
+        }
+        if !changes.is_empty()
+            || current.stale.is_some()
+            || current.revision != snapshot.revision
+            || current.principals != principals
+        {
+            let next = View { revision: snapshot.revision, members, principals, ..View::default() };
             let event_changes = changes.clone();
             self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: event_changes });
         }
         changes
+    }
+
+    /// Records a verified peer principal learned from an authenticated TLS session for `(id, incarnation)`.
+    /// No-op when `principal` is `None` and nothing is recorded, keeping plaintext views untouched.
+    pub fn set_principal(&self, id: &str, incarnation: u128, principal: Option<&PeerPrincipal>) {
+        let Some(principal) = principal else { return };
+        {
+            let mut verified = self.verified.lock();
+            if verified.get(id).is_some_and(|(inc, p)| *inc == incarnation && p == principal)
+                && self.view.lock().principals.get(id) == Some(principal)
+            {
+                return;
+            }
+            if verified.len() >= 8192 && !verified.contains_key(id) {
+                verified.pop_first();
+            }
+            verified.insert(id.to_owned(), (incarnation, principal.clone()));
+        }
+        let mut current = self.view.lock();
+        let Ok(i) = current.index(id) else { return };
+        let rec_inc = current.members[i].record.incarnation;
+        if rec_inc != 0 && incarnation != 0 && rec_inc != incarnation {
+            return;
+        }
+        if current.principals.get(id) == Some(principal) {
+            return;
+        }
+        let mut next = View::clone(&current);
+        next.principals.insert(id.to_owned(), principal.clone());
+        self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: Arc::from([]) });
+    }
+
+    /// Records this node's own verified TLS principal (at start or after `set_tls`).
+    pub fn set_local_principal(&self, id: &str, principal: Option<PeerPrincipal>) {
+        {
+            let mut local = self.local_principal.lock();
+            *local = principal.as_ref().map(|p| (id.to_owned(), p.clone()));
+        }
+        let mut current = self.view.lock();
+        let Ok(_) = current.index(id) else { return };
+        if current.principals.get(id) == principal.as_ref() {
+            return;
+        }
+        let mut next = View::clone(&current);
+        match principal {
+            Some(p) => {
+                next.principals.insert(id.to_owned(), p);
+            }
+            None => {
+                next.principals.remove(id);
+            }
+        }
+        self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: Arc::from([]) });
     }
 
     pub fn set_reachable(&self, id: &str, incarnation: u128, reachable: bool) {

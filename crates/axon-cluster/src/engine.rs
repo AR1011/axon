@@ -31,8 +31,8 @@ use axon::{
 use axon_net::rustls::pki_types::ServerName;
 use axon_net::rustls::{ClientConfig, ServerConfig};
 use axon_net::{
-    AcceptLimits, Backoff, ClientTls, DialError, Error, Frame, Lane, Listener, ListenerStatsReader, Peer, PeerContext,
-    Receiver, Redial, Sender, ServerTls, SessionStats, SubmitReason, Timeout,
+    AcceptLimits, Backoff, ClientTls, DialError, Error, Frame, Lane, Listener, ListenerStatsReader, Peer, PeerAuth,
+    PeerContext, PeerPrincipal, Receiver, Redial, Sender, ServerTls, SessionStats, SubmitReason, Timeout,
 };
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
@@ -75,7 +75,12 @@ pub struct Tls {
 impl Tls {
     /// Certificates that fail a handshake with themselves under `name`, what peers dial this node by, or that this
     /// node's authenticator would not take as its own, would make it another node.
-    fn check(&self, transport: &axon_net::Config, name: ServerName<'static>) -> Result<(), &'static str> {
+    /// Returns this node's verified [`PeerPrincipal`] when accepted.
+    fn check(
+        &self,
+        transport: &axon_net::Config,
+        name: ServerName<'static>,
+    ) -> Result<Option<PeerPrincipal>, &'static str> {
         use axon_net::rustls::{ClientConnection, Connection, ServerConnection};
         let refused = Err("the certificates do not pass a TLS handshake under this node's id");
         let client = ClientConnection::new(self.client.clone(), name).map(Connection::from);
@@ -97,12 +102,17 @@ impl Tls {
             let (identity, namespace) = (&transport.identity, &transport.namespace);
             let certificates = certificates.unwrap_or_default();
             let peer = PeerContext { identity, namespace, remote: None, secure: true, certificates };
-            catch_unwind(AssertUnwindSafe(|| transport.auth.authorize(&peer))).unwrap_or(false)
+            catch_unwind(AssertUnwindSafe(|| transport.auth.authenticate(&peer))).ok().flatten()
         };
-        if !(takes(client.peer_certificates()) && takes(server.peer_certificates())) {
+        let (Some(client_auth), Some(server_auth)) =
+            (takes(client.peer_certificates()), takes(server.peer_certificates()))
+        else {
             return Err("this node's authenticator does not take the certificates as this node's id");
+        };
+        if transport.enforce_cert_expiry && (client_auth.is_expired() || server_auth.is_expired()) {
+            return Err("the certificates are expired");
         }
-        Ok(())
+        Ok(server_auth.principal.or(client_auth.principal))
     }
 }
 
@@ -1623,6 +1633,9 @@ pub struct PeerStats {
     pub node: String,
     #[cfg_attr(feature = "serde", serde(serialize_with = "axon::ser::hex"))]
     pub incarnation: u128,
+    /// Verified TLS peer principal for this session, if any.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub principal: Option<String>,
     pub outgoing: bool,
     pub pending: usize,
     pub calls: u64,
@@ -1689,6 +1702,9 @@ pub(crate) struct EngineConfig {
     pub events: Arc<axon::EventLog>,
 }
 
+/// Active server and client TLS configs swapped together by `set_tls`.
+type TlsState = (ServerTls, Mutex<(Arc<ServerConfig>, Arc<ClientConfig>)>);
+
 pub(crate) struct Engine {
     pub cfg: EngineConfig,
     pub local: Peer,
@@ -1713,7 +1729,7 @@ pub(crate) struct Engine {
     accepting: Mutex<Option<tokio::task::JoinHandle<()>>>,
     listener: ListenerStatsReader,
     /// What the listener serves, and what dials present, both swapped by `set_tls`.
-    tls: Option<(ServerTls, Mutex<Arc<ClientConfig>>)>,
+    tls: Option<TlsState>,
     pub tokio: Handle,
     counters: Counters,
     /// What every link has carried, by the peer's region and lane, for the node's life.
@@ -1742,12 +1758,13 @@ impl Engine {
     ) -> Result<(Arc<Self>, SocketAddr), Error> {
         let server = tls.as_ref().map(|tls| tls.server.clone());
         let listener = Listener::bind(bind, server, cfg.transport.clone(), accept).await?;
-        let tls = listener.tls().zip(tls.map(|tls| Mutex::new(tls.client)));
+        let tls = listener.tls().zip(tls.map(|tls| Mutex::new((tls.server, tls.client))));
         let address = listener.local_addr();
         let local = Peer {
             identity: cfg.transport.identity.clone(),
             remote: None,
-            secure: true,
+            secure: tls.is_some(),
+            auth: PeerAuth::default(),
             compression: axon_net::Compression::None,
             max_frame: usize::MAX,
             version: *cfg.transport.versions.end(),
@@ -2491,6 +2508,7 @@ impl Engine {
             if self.learn_boot(&identity.node_id, identity.incarnation) {
                 self.reset_peer(&identity.node_id);
             }
+            self.membership.set_principal(&identity.node_id, identity.incarnation, session.peer().principal());
             let near = (self.cfg.near.as_ref())
                 .filter(|_| self.membership.view().get(&identity.node_id).is_some_and(|m| self.is_near(&m.record)));
             if let Some((near, _)) = near {
@@ -2534,14 +2552,29 @@ impl Engine {
 
     // ---- outbound ----
 
+    /// Best-effort extraction of this node's own verified TLS principal at startup so placement
+    /// and upstream filters see it in the local view before any remote peer dials in.
+    pub fn init_local_principal(&self, record: &NodeRecord) {
+        let Some((_, configs)) = &self.tls else { return };
+        let tls = {
+            let guard = configs.lock();
+            Tls { server: guard.0.clone(), client: guard.1.clone() }
+        };
+        if let Ok(principal) = tls.check(&self.cfg.transport, dial_name(&record.id, record.address)) {
+            self.membership.set_local_principal(&record.id, principal);
+        }
+    }
+
     /// `record` is this node's own: the check runs under the name peers dial it by.
     pub fn set_tls(&self, tls: Tls, record: &NodeRecord) -> Result<(), &'static str> {
-        let Some((server, client)) = &self.tls else { return Err("this node started without TLS") };
-        tls.check(&self.cfg.transport, dial_name(&record.id, record.address))?;
+        let Some((server, configs)) = &self.tls else { return Err("this node started without TLS") };
+        let principal = tls.check(&self.cfg.transport, dial_name(&record.id, record.address))?;
         // Held across both halves, so two calls at once cannot leave halves that were never checked together.
-        let mut client = client.lock();
-        server.set(tls.server);
-        *client = tls.client;
+        let mut configs = configs.lock();
+        server.set(tls.server.clone());
+        *configs = (tls.server, tls.client);
+        drop(configs);
+        self.membership.set_local_principal(&record.id, principal);
         Ok(())
     }
 
@@ -2560,9 +2593,9 @@ impl Engine {
                 )));
             }
             // Each attempt presents the certificates of the moment: `set_tls` may have swapped them.
-            let tls = (self.tls.as_ref()).map(|(_, client)| ClientTls {
+            let tls = (self.tls.as_ref()).map(|(_, configs)| ClientTls {
                 name: dial_name(&record.id, record.address),
-                config: client.lock().clone(),
+                config: configs.lock().1.clone(),
             });
             let redial = dial.as_mut().expect("dial set");
             redial.1.tls = tls;
@@ -2613,6 +2646,7 @@ impl Engine {
                     let link = self.new_link(&session.sender, true, near, boot_flag);
                     // The boot the handshake answered for, at the address dialled.
                     slot.state.send_replace(LinkState::Up(link.clone(), (dialled.0, incarnation)));
+                    self.membership.set_principal(&node, incarnation, session.peer().principal());
                     self.membership.set_reachable(&node, incarnation, true);
                     if *closed.borrow() {
                         link.mark_stale();
@@ -2708,7 +2742,7 @@ impl Engine {
             }
             let redial = &mut dial.as_mut().expect("dial set").1;
             redial.tls = (self.tls.as_ref())
-                .map(|(_, client)| ClientTls { name: dial_name(&node, boot.0), config: client.lock().clone() });
+                .map(|(_, configs)| ClientTls { name: dial_name(&node, boot.0), config: configs.lock().1.clone() });
             // Boxed so handshake buffers and connect state are not kept inside this task's steady-state frame.
             let attempt = {
                 let mut connect_fut = Box::pin(redial.connect());
@@ -2988,6 +3022,47 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+
+    pub fn has_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    /// Initiates a non-blocking `Control` session to `node` when TLS is enabled and its verified
+    /// peer principal is not yet recorded in the membership view.
+    pub fn probe_peer(self: &Arc<Self>, node: &Arc<str>) {
+        if self.tls.is_none() || node.as_ref() == self.local.identity.node_id {
+            return;
+        }
+        if self.membership.view().principal(node).is_some() {
+            return;
+        }
+        if self.peers.read().get(node).and_then(|lanes| lanes[Lane::Control as usize].as_ref()).is_some() {
+            return;
+        }
+        let mut peers = self.peers.write();
+        if peers.get(node).and_then(|lanes| lanes[Lane::Control as usize].as_ref()).is_some() {
+            return;
+        }
+        if self.membership.view().get(node).is_none()
+            || (!peers.contains_key(node) && peers.len() >= self.cfg.max_peers)
+        {
+            return;
+        }
+        let slot = PeerSlot::new(None);
+        peers.entry(node.clone()).or_default()[Lane::Control as usize] = Some(slot.clone());
+        self.tokio.spawn(self.clone().maintain(node.clone(), slot));
+    }
+
+    /// Waits for a `Control` handshake with `node` up to `deadline` so its verified TLS principal is learned.
+    pub async fn verify_peer(self: &Arc<Self>, node: &Arc<str>, deadline: Instant) {
+        if self.tls.is_none() || node.as_ref() == self.local.identity.node_id {
+            return;
+        }
+        if self.membership.view().principal(node).is_some() {
+            return;
+        }
+        let _ = self.control(node, deadline).await;
     }
 
     /// The `Control` slot of `node`, its session and the boot that is to.
@@ -3760,17 +3835,19 @@ impl Engine {
         // A row per peer, direction and lane: an accepted session's that it replaced is not one.
         let links = self.links(&lanes, false);
         let peers = links.iter().map(|link| {
-            let identity = &link.sender.peer().identity;
+            let peer = link.sender.peer();
+            let identity = &peer.identity;
             PeerStats {
                 node: identity.node_id.clone(),
                 incarnation: identity.incarnation,
+                principal: peer.auth.principal().map(str::to_owned),
                 outgoing: link.outgoing,
                 pending: link.pending_len(),
                 calls: link.calls(),
                 request_rtt: link.rtt.get().map_or_else(HistogramSnapshot::default, |rtt| rtt.snapshot()),
                 session: link.sender.stats(),
-                version: link.sender.peer().version,
-                lane: link.sender.peer().lane,
+                version: peer.version,
+                lane: peer.lane,
                 near: link.near,
                 down_ms: None,
             }
@@ -3779,15 +3856,21 @@ impl Engine {
             let others = lanes.iter().zip(Lane::ALL).skip(1);
             let down = others.filter_map(|(slot, lane)| Some((lane, (*slot.as_ref()?.down_since.lock())?)));
             down.filter_map(move |(lane, since)| {
-                let (incarnation, version, near) = match &*lanes[Lane::Control as usize].as_ref()?.state.borrow() {
+                let (incarnation, principal, version, near) = match &*lanes[Lane::Control as usize]
+                    .as_ref()?
+                    .state
+                    .borrow()
+                {
                     LinkState::Up(link, _) => {
-                        (link.sender.peer().identity.incarnation, link.sender.peer().version, link.near)
+                        let peer = link.sender.peer();
+                        (peer.identity.incarnation, peer.auth.principal().map(str::to_owned), peer.version, link.near)
                     }
                     _ => return None,
                 };
                 Some(PeerStats {
                     node: node.to_string(),
                     incarnation,
+                    principal,
                     outgoing: true,
                     pending: 0,
                     calls: 0,

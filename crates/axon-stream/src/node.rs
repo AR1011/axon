@@ -14,7 +14,7 @@ use axon_cluster::{
     CallError, Cluster, ClusterError, Member, MemberChange, MembershipEvent, PendingReply, Permit, Permits, Quotas,
     Rate, Rejection, View, rendezvous,
 };
-use axon_net::Identity;
+use axon_net::{Identity, Peer};
 use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -39,7 +39,7 @@ const ENDPOINT: &str = "axon.stream";
 const LIVE: &str = "axon.stream.live";
 const BULK: &str = "axon.stream.bulk";
 const PROTOCOL: u64 = 0x4158_4f4e_5354_524d;
-pub(crate) const SCHEMA: u16 = 8;
+pub(crate) const SCHEMA: u16 = 9;
 
 const RECORDS_NAME: &str = "axon.stream.records";
 const RECORDS: Rate = Rate::new(RECORDS_NAME, 0, Duration::from_secs(1));
@@ -58,10 +58,21 @@ pub struct StreamDetail {
 pub type SharedAuthorizer = Arc<dyn Authorizer + Send + Sync>;
 
 /// A peer by its principal's stream grants. This process, `local:<node>`, may do anything to its own hub; under
-/// `CertificateIdentity` no peer can claim such an id, as it is no DNS name.
+/// `CertificateIdentity` or `WorkloadCertIdentity` no peer can claim such an id. When a verified TLS principal
+/// is present, grants are checked exclusively against that verified principal.
 impl Authorizer for axon_cluster::Rules {
     fn authorize(&self, peer: &PeerId, key: &StreamKey, access: Access) -> bool {
         peer.node.starts_with("local:") || self.allows_stream(&peer.node, key.namespace(), access)
+    }
+
+    fn authorize_principal(&self, peer: &PeerId, principal: Option<&str>, key: &StreamKey, access: Access) -> bool {
+        if peer.node.starts_with("local:") {
+            return true;
+        }
+        match principal {
+            Some(verified) => self.allows_stream_principal(verified, key.namespace(), access),
+            None => self.allows_stream(&peer.node, key.namespace(), access),
+        }
     }
 }
 
@@ -75,6 +86,11 @@ pub struct StreamNodeConfig {
     pub upstream: Vec<BTreeMap<String, String>>,
     /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks.
     pub upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    /// Optional verified TLS principal patterns (`axon_net::PeerPrincipal::matches`) required on default upstream parents.
+    /// Empty imposes no principal restriction.
+    pub upstream_principals: Vec<String>,
+    /// Optional per-namespace verified TLS principal patterns required on upstream parents.
+    pub upstream_principals_by_namespace: BTreeMap<String, Vec<String>>,
     pub authorizer: SharedAuthorizer,
     /// How often timers are checked when nothing else wakes the node.
     pub tick: Duration,
@@ -99,6 +115,8 @@ impl StreamNodeConfig {
             core: CoreConfig::default(),
             upstream,
             upstream_by_namespace: BTreeMap::new(),
+            upstream_principals: Vec::new(),
+            upstream_principals_by_namespace: BTreeMap::new(),
             authorizer: Arc::new(crate::hub::AllowAll),
             tick: Duration::from_millis(200),
             downstream_expiry: Duration::from_secs(10),
@@ -169,6 +187,20 @@ impl StreamNodeConfig {
         self.upstream_by_namespace.insert(namespace.into(), tiers);
         self
     }
+
+    /// Requires default upstream parents to hold a verified TLS principal matching `pattern`
+    /// (`axon_net::PeerPrincipal::matches`). Multiple calls allow any matching pattern.
+    pub fn require_upstream_principal(mut self, pattern: impl Into<String>) -> Self {
+        self.upstream_principals.push(pattern.into());
+        self
+    }
+
+    /// Requires upstream parents for `namespace` to hold a verified TLS principal matching `pattern`
+    /// (`axon_net::PeerPrincipal::matches`). Multiple calls allow any matching pattern.
+    pub fn require_upstream_principal_for(mut self, namespace: impl Into<String>, pattern: impl Into<String>) -> Self {
+        self.upstream_principals_by_namespace.entry(namespace.into()).or_default().push(pattern.into());
+        self
+    }
 }
 
 type Ranked = (u64, u64, Vec<PeerId>, BTreeMap<String, Vec<PeerId>>);
@@ -181,6 +213,8 @@ struct Inner {
     core: Mutex<RelayCore<SharedAuthorizer>>,
     upstream: Vec<BTreeMap<String, String>>,
     upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    upstream_principals: Vec<String>,
+    upstream_principals_by_namespace: BTreeMap<String, Vec<String>>,
     tick: Duration,
     downstream_expiry: Duration,
     kick: Arc<Notify>,
@@ -243,11 +277,18 @@ fn take_spans(push: &mut Push, from: &str) -> Vec<(u16, Span)> {
     spans
 }
 
-/// Parents for `me`, most preferred first.
-fn candidates(view: &View, me: &str, tiers: &[BTreeMap<String, String>]) -> Vec<PeerId> {
+/// Parents for `me`, most preferred first. When `principals` is non-empty, only members holding a verified
+/// TLS principal in `view` matching at least one pattern are eligible.
+fn candidates(view: &View, me: &str, tiers: &[BTreeMap<String, String>], principals: &[String]) -> Vec<PeerId> {
     let mut ranked: Vec<PeerId> = Vec::new();
     for tier in tiers {
-        let fits = |m: &&Member| m.available() && m.record.id != me && m.record.has_labels(tier);
+        let fits = |m: &&Member| {
+            m.available()
+                && m.record.id != me
+                && m.record.has_labels(tier)
+                && (principals.is_empty()
+                    || view.principal(&m.record.id).is_some_and(|p| principals.iter().any(|pat| p.matches(pat))))
+        };
         let mut members: Vec<&Member> = view.members.iter().filter(fits).collect();
         members.retain(|m| !ranked.iter().any(|p| *p.node == *m.record.id));
         while let Some(winner) = rendezvous("axon.stream", me, &members) {
@@ -295,26 +336,40 @@ impl Inner {
     }
 
     /// The answer to a call on `lane`: interests on `Control`, pushes on `Live` and `Bulk`.
-    fn answer(self: &Arc<Self>, lane: Lane, identity: &Identity, mut body: Bytes) -> Result<Bytes, Rejection> {
+    fn answer(self: &Arc<Self>, lane: Lane, peer: &Peer, mut body: Bytes) -> Result<Bytes, Rejection> {
         if !body.has_remaining() {
             return Err(Rejection::InvalidMessage);
         }
+        let identity = &peer.identity;
+        let verified_principal = peer.auth.principal().map(Arc::<str>::from);
         let (kind, now) = (body.get_u8(), Instant::now());
         match (kind, lane == Lane::Control) {
             (wire::INTEREST, true) => {
                 let interest = wire::decode_interest(&mut body).ok_or(Rejection::InvalidMessage)?;
                 let real = PeerId::new(&identity.node_id, identity.incarnation);
-                Ok(match self.with(|core| core.handle_interest(&real, interest, now.into_std())) {
-                    Ok(statuses) => [&[wire::ANSWERS][..], &wire::encode_answers(&statuses)].concat().into(),
-                    Err(StreamError::OutOfSync) => Bytes::from_static(&[wire::OUT_OF_SYNC]),
-                    Err(_) => Bytes::from_static(&[wire::REFUSED]),
-                })
+                Ok(
+                    match self.with(|core| {
+                        if verified_principal.is_some() {
+                            core.set_peer_principal(real.node.clone(), verified_principal);
+                        }
+                        core.handle_interest(&real, interest, now.into_std())
+                    }) {
+                        Ok(statuses) => [&[wire::ANSWERS][..], &wire::encode_answers(&statuses)].concat().into(),
+                        Err(StreamError::OutOfSync) => Bytes::from_static(&[wire::OUT_OF_SYNC]),
+                        Err(_) => Bytes::from_static(&[wire::REFUSED]),
+                    },
+                )
             }
             (wire::PUSH, false) => {
                 let (channel, seq, mut push) = wire::decode_push(&mut body).ok_or(Rejection::InvalidMessage)?;
-                let (spans, peer) = (take_spans(&mut push, &identity.node_id), self.peer(identity));
+                let (spans, peer_id) = (take_spans(&mut push, &identity.node_id), self.peer(identity));
                 let boot = identity.incarnation;
-                let answer = self.with(|core| core.handle_push(&peer, lane, boot, channel, seq, push, now.into_std()));
+                let answer = self.with(|core| {
+                    if verified_principal.is_some() {
+                        core.set_peer_principal(peer_id.node.clone(), verified_principal);
+                    }
+                    core.handle_push(&peer_id, lane, boot, channel, seq, push, now.into_std())
+                });
                 if let PushAnswer::Applied { unwanted, .. } = &answer {
                     for (_, mut span) in spans.into_iter().filter(|(index, _)| !unwanted.contains(index)) {
                         span.busy = now.elapsed();
@@ -485,9 +540,36 @@ impl Inner {
             let changed = (ranked.0, ranked.1) != (view.sequence, view.revision);
             if changed || view.sequence == 0 {
                 let me = &self.cluster.identity().node_id;
-                let by_namespace = self.upstream_by_namespace.iter();
-                let by_namespace = by_namespace.map(|(ns, tiers)| (ns.clone(), candidates(&view, me, tiers))).collect();
-                *ranked = (view.sequence, view.revision, candidates(&view, me, &self.upstream), by_namespace);
+                if !self.upstream_principals.is_empty() || !self.upstream_principals_by_namespace.is_empty() {
+                    for tier in self.upstream.iter().chain(self.upstream_by_namespace.values().flatten()) {
+                        for m in &view.members {
+                            if m.available()
+                                && m.record.id != *me
+                                && m.record.has_labels(tier)
+                                && view.principal(&m.record.id).is_none()
+                            {
+                                self.cluster.probe_peer(&m.record.id);
+                            }
+                        }
+                    }
+                }
+                let mut by_namespace = BTreeMap::new();
+                for (ns, tiers) in &self.upstream_by_namespace {
+                    let principals = self
+                        .upstream_principals_by_namespace
+                        .get(ns)
+                        .map_or(&self.upstream_principals[..], Vec::as_slice);
+                    by_namespace.insert(ns.clone(), candidates(&view, me, tiers, principals));
+                }
+                for (ns, principals) in &self.upstream_principals_by_namespace {
+                    by_namespace.entry(ns.clone()).or_insert_with(|| candidates(&view, me, &self.upstream, principals));
+                }
+                *ranked = (
+                    view.sequence,
+                    view.revision,
+                    candidates(&view, me, &self.upstream, &self.upstream_principals),
+                    by_namespace,
+                );
             }
             ((ranked.2.clone(), ranked.3.clone()), changed)
         };
@@ -495,6 +577,11 @@ impl Inner {
         let now = Instant::now().into_std();
         let (interests, timeline) = self.with(|core| {
             if changed {
+                for m in &view.members {
+                    if let Some(p) = view.principal(&m.record.id) {
+                        core.set_peer_principal(Arc::from(m.record.id.as_str()), Some(Arc::from(p.as_str())));
+                    }
+                }
                 core.membership_changed(now);
             }
             core.parents_left(left.iter().map(String::as_str), now);
@@ -634,6 +721,8 @@ impl StreamNode {
             core: Mutex::new(core),
             upstream: cfg.upstream,
             upstream_by_namespace: cfg.upstream_by_namespace,
+            upstream_principals: cfg.upstream_principals,
+            upstream_principals_by_namespace: cfg.upstream_principals_by_namespace,
             tick: cfg.tick,
             downstream_expiry: cfg.downstream_expiry,
             kick: Arc::new(Notify::new()),
@@ -651,10 +740,11 @@ impl StreamNode {
         // Interests are upkeep, on Control; the pushes go on their namespace's lane, the parent's choice.
         for (name, lane) in [(ENDPOINT, Lane::Control), (LIVE, Lane::Live), (BULK, Lane::Bulk)] {
             let weak = Arc::downgrade(&inner);
-            let endpoint = cluster.endpoint(name, PROTOCOL, SCHEMA).lane(lane).serve(move |identity, body, reply| {
-                let (Some(inner), Some(reply)) = (weak.upgrade(), reply) else { return Err(Rejection::Stopped) };
-                reply.send(inner.answer(lane, identity, body)?).map_err(|_| Rejection::InvalidMessage)
-            });
+            let endpoint =
+                cluster.endpoint(name, PROTOCOL, SCHEMA).lane(lane).serve_with_peer(move |peer, body, reply| {
+                    let (Some(inner), Some(reply)) = (weak.upgrade(), reply) else { return Err(Rejection::Stopped) };
+                    reply.send(inner.answer(lane, peer, body)?).map_err(|_| Rejection::InvalidMessage)
+                });
             match endpoint {
                 Ok(endpoint) => inner.endpoints.lock().push(endpoint),
                 Err(e) => {
@@ -933,6 +1023,17 @@ impl StreamNode {
 
     pub fn parent_of(&self, key: &StreamKey) -> Option<String> {
         self.0.core.lock().parent_of(key).map(|p| p.node.to_string())
+    }
+
+    /// Swaps the stream authorizer on this running node for instant revocation.
+    /// Downstream branches no longer permitted are ended immediately with `EndReason::Revoked`,
+    /// and relayed feeds whose verified origin is no longer allowed to publish are refused.
+    pub fn set_authorizer(&self, authorizer: SharedAuthorizer) {
+        let now = {
+            let _clock = self.0.runtime.enter();
+            Instant::now().into_std()
+        };
+        self.0.with(|core| core.update_authorizer(|a| *a = authorizer, now));
     }
 
     pub fn stats(&self) -> RelayStats {

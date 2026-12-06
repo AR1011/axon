@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -19,13 +19,17 @@ pub enum Strategy {
     Spread,
 }
 
-/// Which nodes may host an actor. Labels are matched against node metadata. Keyed spawns
+/// Which nodes may host an actor. Labels are matched against node metadata; principal patterns are
+/// matched against verified TLS peer principals in the view (never self-asserted metadata). Keyed spawns
 /// ignore `strategy`: the owner is always the rendezvous winner, so every node agrees on it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placement {
     pub required: BTreeMap<String, String>,
     /// Among eligible nodes, those matching the most preferred labels win.
     pub preferred: BTreeMap<String, String>,
+    /// When non-empty, target nodes must hold a verified peer principal matching at least one pattern
+    /// (`axon_net::PeerPrincipal::matches`).
+    pub required_principals: BTreeSet<String>,
     pub strategy: Strategy,
 }
 
@@ -40,17 +44,32 @@ impl Placement {
         self
     }
 
+    /// Requires target nodes to hold a verified TLS principal matching `pattern`
+    /// (exact match, trailing `*` prefix wildcard, or leading `*.` DNS wildcard).
+    /// Calling this multiple times permits any matching pattern in the set.
+    pub fn require_principal(mut self, pattern: impl Into<String>) -> Self {
+        self.required_principals.insert(pattern.into());
+        self
+    }
+
     pub fn strategy(mut self, strategy: Strategy) -> Self {
         self.strategy = strategy;
         self
     }
 
-    /// Whether `node` carries every `required` label.
-    pub(crate) fn admits(&self, node: &NodeRecord) -> bool {
-        node.has_labels(&self.required)
+    /// Whether `node` carries every `required` label and, when `required_principals` is non-empty,
+    /// holds a verified peer principal in `view` matching at least one required pattern.
+    pub(crate) fn admits_in(&self, view: &View, node: &NodeRecord) -> bool {
+        if !node.has_labels(&self.required) {
+            return false;
+        }
+        if self.required_principals.is_empty() {
+            return true;
+        }
+        view.principal(&node.id).is_some_and(|p| self.required_principals.iter().any(|pat| p.matches(pat)))
     }
 
-    /// Available members advertising `kind` that satisfy the labels. Of those, the ones that advertise it leased
+    /// Available members advertising `kind` that satisfy the labels and principal requirements. Of those, the ones that advertise it leased
     /// when any member that satisfies the labels and is not leaving does, reachable or not
     /// ([`NodeRecord::kind_leased`](crate::NodeRecord::kind_leased)), so that a key runs under a lease or by the view,
     /// never both: a leased node cut from this one still holds its keys' leases. Of those, only the ones that serve
@@ -66,7 +85,7 @@ impl Placement {
         let mut leased = false;
         let mut advertised: Vec<(usize, &str, bool)> = Vec::new();
         for (idx, m) in view.members.iter().enumerate() {
-            if m.record.draining() || !self.admits(&m.record) {
+            if m.record.draining() || !self.admits_in(view, &m.record) {
                 continue;
             }
             let Some((schemas, is_leased)) = m.record.kind_raw(kind) else { continue };
@@ -171,11 +190,13 @@ struct KnownEntry {
     kind: Box<str>,
     required: BTreeMap<String, String>,
     preferred: BTreeMap<String, String>,
+    required_principals: BTreeSet<String>,
     nodes: KnownNodes,
 }
 
 struct AdmittedEntry {
     required: BTreeMap<String, String>,
+    required_principals: BTreeSet<String>,
     nodes: Arc<[Arc<str>]>,
 }
 
@@ -186,12 +207,14 @@ fn hash_known(kind: &str, placement: &Placement) -> u64 {
     kind.hash(&mut h);
     placement.required.hash(&mut h);
     placement.preferred.hash(&mut h);
+    placement.required_principals.hash(&mut h);
     h.finish()
 }
 
-fn hash_required(required: &BTreeMap<String, String>) -> u64 {
+fn hash_required(required: &BTreeMap<String, String>, required_principals: &BTreeSet<String>) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     required.hash(&mut h);
+    required_principals.hash(&mut h);
     h.finish()
 }
 
@@ -272,7 +295,7 @@ impl View {
             .collect()
     }
 
-    /// Cached `(member_index, node_id)` slice for `(kind, placement.required, placement.preferred)`.
+    /// Cached `(member_index, node_id)` slice for `(kind, placement.required, placement.preferred, placement.required_principals)`.
     fn known(&self, kind: &str, placement: &Placement) -> KnownNodes {
         let h = hash_known(kind, placement);
         {
@@ -282,6 +305,7 @@ impl View {
                     if &*entry.kind == kind
                         && entry.required == placement.required
                         && entry.preferred == placement.preferred
+                        && entry.required_principals == placement.required_principals
                     {
                         return entry.nodes.clone();
                     }
@@ -299,6 +323,7 @@ impl View {
                 if &*entry.kind == kind
                     && entry.required == placement.required
                     && entry.preferred == placement.preferred
+                    && entry.required_principals == placement.required_principals
                 {
                     return entry.nodes.clone();
                 }
@@ -310,20 +335,23 @@ impl View {
                 kind: kind.into(),
                 required: placement.required.clone(),
                 preferred: placement.preferred.clone(),
+                required_principals: placement.required_principals.clone(),
                 nodes: nodes.clone(),
             });
         }
         nodes
     }
 
-    /// Cached sorted admitted node ids for `placement.required`.
+    /// Cached sorted admitted node ids for `placement.required` and `placement.required_principals`.
     pub(crate) fn admitted_cached(&self, placement: &Placement) -> Arc<[Arc<str>]> {
-        let h = hash_required(&placement.required);
+        let h = hash_required(&placement.required, &placement.required_principals);
         {
             let maps = self.candidates.maps.read();
             if let Some(bucket) = maps.admitted.get(&h) {
                 for entry in bucket {
-                    if entry.required == placement.required {
+                    if entry.required == placement.required
+                        && entry.required_principals == placement.required_principals
+                    {
                         return entry.nodes.clone();
                     }
                 }
@@ -333,17 +361,18 @@ impl View {
         let mut maps = self.candidates.maps.write();
         if let Some(bucket) = maps.admitted.get(&h) {
             for entry in bucket {
-                if entry.required == placement.required {
+                if entry.required == placement.required && entry.required_principals == placement.required_principals {
                     return entry.nodes.clone();
                 }
             }
         }
         if maps.admitted_count < MAX_CACHED_CANDIDATES {
             maps.admitted_count += 1;
-            maps.admitted
-                .entry(h)
-                .or_default()
-                .push(AdmittedEntry { required: placement.required.clone(), nodes: nodes.clone() });
+            maps.admitted.entry(h).or_default().push(AdmittedEntry {
+                required: placement.required.clone(),
+                required_principals: placement.required_principals.clone(),
+                nodes: nodes.clone(),
+            });
         }
         nodes
     }

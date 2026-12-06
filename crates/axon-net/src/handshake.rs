@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::random;
 use crate::frame::Codecs;
-use crate::{Config, Error, Identity, Lane, Negotiation, PeerContext};
+use crate::{Config, Error, Identity, Lane, Negotiation, PeerAuth, PeerContext, PlaintextPolicy};
 
 const MAGIC: &[u8; 4] = b"AXON";
 /// The wire versions this build speaks. Its sessions run the highest one both ends speak.
@@ -148,11 +148,14 @@ fn challenge_tag(key: &hmac::Key, initiator: bool, transcript: &[u8]) -> hmac::T
     ctx.sign()
 }
 
-/// The peer's hello, the version the session runs and its lane. The caller bounds it.
-pub(crate) async fn run<S>(io: &mut S, link: &Link, cfg: &Config) -> Result<(Hello, u16, Lane), Error>
+/// The peer's hello, the version the session runs, its lane and verified auth facts. The caller bounds it.
+pub(crate) async fn run<S>(io: &mut S, link: &Link, cfg: &Config) -> Result<(Hello, u16, Lane, PeerAuth), Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if !link.secure && cfg.plaintext_policy != PlaintextPolicy::Allow {
+        return Err(Error::Auth);
+    }
     // The authenticator is the application's code: a panic in it refuses this peer instead of unwinding through the
     // dial or accept task that runs the handshake.
     let secret = catch_unwind(AssertUnwindSafe(|| cfg.auth.secret())).map_err(|_| Error::Auth)?;
@@ -199,14 +202,26 @@ where
         diff |= a ^ b;
     }
     let proven = std::hint::black_box(diff) == 0;
-    let authorized = || catch_unwind(AssertUnwindSafe(|| cfg.auth.authorize(&ctx))).unwrap_or(false);
-    if !(proven && peer.namespace == cfg.namespace && authorized()) {
+    let auth = if proven && peer.namespace == cfg.namespace {
+        catch_unwind(AssertUnwindSafe(|| cfg.auth.authenticate(&ctx))).ok().flatten()
+    } else {
+        None
+    };
+    let Some(auth) = auth else {
         return Err(Error::Auth);
+    };
+    if cfg.plaintext_policy == PlaintextPolicy::RequireVerifiedPeer
+        && (!link.secure || link.certificates.is_empty() || auth.principal.is_none())
+    {
+        return Err(Error::Auth);
+    }
+    if cfg.enforce_cert_expiry && auth.is_expired() {
+        return Err(Error::CertExpired);
     }
     if !first {
         send(io, mine.as_ref()).await?;
     }
-    Ok((peer, version, lane))
+    Ok((peer, version, lane, auth))
 }
 
 #[cfg(test)]
@@ -250,7 +265,7 @@ mod tests {
         let (mut ours, mut peer) = tokio::io::duplex(4096);
         let link = Link { role, secure: false, certificates: Vec::new(), remote: None, fd: None };
         let cfg = config("b");
-        let run = async { run(&mut ours, &link, &cfg).await.map(|(_, _, lane)| lane) };
+        let run = async { run(&mut ours, &link, &cfg).await.map(|(_, _, lane, _)| lane) };
         let talk = async {
             peer.write_all(&theirs).await.expect("written");
             let mut head = [0; HEAD];

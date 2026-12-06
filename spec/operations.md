@@ -42,23 +42,26 @@ assert themselves (`node.rs:191-199`).
   call `axon.*` unless a rule for its principal names `axon.` itself, so the cluster keeps working under any table. A
   principal with no rule may do nothing else. `Rules` implements the cluster's `Authorizer` and, in axon-stream with
   its `cluster` feature, the stream one. `Cluster::set_authorizer` swaps it at run time, as today.
-- **Who may be an origin: not built.** The design asked a relay or leaf to check `Access::Publish` for the path's
-  first entry and refuse that parent `Forbidden` when it is denied. The first entry is not always the origin: a relay
-  with no parent yet, at its start or after losing one, tells its children the path `[itself]`
-  (`path_through`, `crates/axon-stream/src/core.rs:490-492`), the same as an origin does, so under `Rules` every
-  such relay would be refused, with a backoff that grows on each refusal. The check also runs when the path arrives, and a
-  parent's first pushes on another lane can arrive before it. See Open.
+- **Verified peer principals, workload certs & expiry.** `axon_net::Peer` carries `auth: PeerAuth { principal: Option<PeerPrincipal>, expires_at: Option<SystemTime> }`, populated by `Authenticator::authenticate` (which defaults to `authorize` plus X.509 SAN principal and `notAfter` extraction on TLS sessions, and empty `PeerAuth` in plaintext). `WorkloadCertIdentity` (and `WorkloadServerVerifier`) authenticate peers by verified URI / SPIFFE SANs or DNS SANs independent of `node_id`. `Config::plaintext_policy` (`Allow | Refuse | RequireVerifiedPeer`) enforces transport security policy, and `Config::enforce_cert_expiry` closes live TLS sessions on keepalive ticks with `Error::CertExpired` once the peer leaf certificate passes `notAfter`, while `Config::cert_expiry_warning` surfaces `SessionStats::cert_expiring_soon` and Prometheus expiry gauges.
+- **Principal-bound placement, control & streams.** `Rules` matches verified TLS principals (exact, trailing `*` prefix, or verified DNS deployable principal) without falling back to unverified `node_id`. `AccessPolicy::Principals` guards control services by verified principal, and `Placement::require_principal` restricts actor placement and keyed rendezvous to verified peer principals (preventing metadata label spoofing).
+- **Who may be an origin & live stream revocation.** `axon-stream` bumps `SCHEMA` to 9 to carry an `origin: bool` bit in the path hop header of `Answer` and `Item::Path` (zero extra wire bytes). A relay with no parent yet reports `origin: false`, so followers do not falsely refuse it; initial pushes from a link are held in a bounded buffer until its path arrives and origin `Access::Publish` passes. `StreamNodeConfig::require_upstream_principal` filters upstream parent candidates by verified principal, and `StreamNode::set_authorizer` swaps the stream authorizer synchronously for instant revocation.
 
-**Wire.** None.
+**Wire.** None on `axon-net`; `origin` bit in stream `Answer`/`Item::Path` hop header (`axon-stream` `SCHEMA` 9); optional bit `0x02` on `SpawnRequest` when `Placement::required_principals` is non-empty (zero byte change otherwise).
 
-**API.** `axon_cluster::{principal, Rules, Allow, Grants}`; `impl axon_stream::Authorizer for Rules`, under which a
-`local:` peer, the node's own process, may do anything.
+**API.** `axon_net::{PeerPrincipal, PeerAuth, PlaintextPolicy, WorkloadCertIdentity, WorkloadServerVerifier, CertInfo, parse_cert_info, Error::CertExpired}`; `axon_cluster::{principal, Rules, Allow, Grants, AccessPolicy::Principals, Placement::require_principal, Cluster::peer_principal, EndpointBuilder::serve_with_peer}`; `axon_stream::{StreamNode::set_authorizer, StreamNodeConfig::require_upstream_principal, StreamNodeConfig::require_upstream_principal_for, Authorizer::authorize_principal}`.
 
 **Tests.**
 
+- `crates/axon-net/tests/session.rs::spiffe_workload_cert_extracts_verified_principal_and_rejects_wrong_trust_domain`
+- `crates/axon-net/tests/session.rs::plaintext_policy_refuses_plaintext_and_requires_verified_peer`
+- `crates/axon-net/tests/session.rs::expired_peer_certificate_closes_live_session_and_warning_flag_fires_before_expiry`
 - `crates/axon-cluster/tests/cluster/tls.rs::two_nodes_under_one_wildcard_certificate_share_a_principal_and_a_third_deployable_is_forbidden`
 - `crates/axon-cluster/tests/cluster/tls.rs::a_name_two_labels_under_the_wildcard_fails_the_handshake`
+- `crates/axon-cluster/tests/cluster/tls.rs::spiffe_workload_principals_authorize_rpc_control_and_placement_without_label_spoofing`
 - `crates/axon-cluster/tests/cluster/remote.rs::rules_let_every_member_call_axon_endpoints_unless_a_rule_names_them`
+- `crates/axon-stream/tests/relay.rs::a_parent_whose_origin_may_not_publish_the_namespace_feeds_no_follower`
+- `crates/axon-stream/tests/relay.rs::stream_node_set_authorizer_revokes_live_downstream_immediately`
+- `crates/axon-obs/tests/scrape.rs::spiffe_mtls_stream_upstream_principal_and_cert_expiry_metrics`
 - The rig's `authz` fault (`examples/rig`) builds its policy from `Rules`.
 
 ## 2. The ops program
@@ -100,12 +103,6 @@ nothing; the test below holds that with counts.
 
 ## Open
 
-- §1, who may be an origin: a path that says whether its first entry originates the stream (an origin flag in the
-  answer and the `Path` item, a stream wire change), and pushes from a link held until its path is checked. Its test,
-  `crates/axon-stream/tests/relay.rs::a_parent_whose_origin_may_not_publish_the_namespace_feeds_no_follower`, fails
-  today (its records reach the follower), and would need a relay that loses its parent to keep its followers.
-- §1: a principal from the verified certificate itself, carried as `Peer::principal` (an `Authenticator` API change),
-  for certificates with URI names rather than wildcards. Not chosen: the node-id suffix needs no new plumbing.
 - §2: TLS for `ops`: it takes a shared secret only, not a certificate and key from the environment.
 - §2: `links` with the link meters of [lanes.md §8.1](lanes.md#81-link-meters-wire-v8) by region pair and protocol,
   once those meters land.

@@ -40,6 +40,8 @@ pub enum Timeout {
 pub enum Error {
     Config(&'static str),
     Auth,
+    /// The peer's TLS certificate expired while the session was open (or during handshake).
+    CertExpired,
     Negotiation(Negotiation),
     Frame(FrameError),
     Timeout(Timeout),
@@ -54,6 +56,7 @@ impl Error {
         match self {
             Error::Config(_) => "config",
             Error::Auth => "auth",
+            Error::CertExpired => "cert_expired",
             Error::Negotiation(Negotiation::Magic) => "negotiation_magic",
             Error::Negotiation(Negotiation::Version { .. }) => "negotiation_version",
             Error::Negotiation(Negotiation::Oversized) => "negotiation_oversized",
