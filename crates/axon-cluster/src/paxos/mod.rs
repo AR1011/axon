@@ -19,8 +19,8 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use self::core::{
-    Acceptor, Answer, HELD_SCHEMA, Item, MAX_ACCEPTORS, MAX_LEASE, Out, Proposer, SCHEMA, Stored, decode_answers,
-    decode_held, decode_held_ask, decode_items, encode_answers, encode_held, encode_held_ask, encode_items,
+    Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, Out, Proposer, SCHEMA, decode_answers,
+    decode_held, decode_held_ask, decode_items_borrowed, encode_answers, encode_held, encode_held_ask, encode_items,
 };
 use crate::ownership::{lease_hold, lease_wait};
 use crate::{
@@ -114,18 +114,33 @@ struct Shared {
 
 type Waiter = oneshot::Sender<Result<u64, OwnershipError>>;
 
+struct HeldCache {
+    generation: u64,
+    node: String,
+    kinds: Vec<String>,
+    keys: Vec<Arc<str>>,
+}
+
 struct Accepting {
     core: Acceptor,
     swept: Duration,
     /// Answers about keys whose last grant or release is not synced yet, each with the frame it waits for: at most a
     /// round's patience of them, since a write out longer counts as failing.
     waiting: Vec<(u64, To, Vec<Answer>)>,
+    /// Cached sorted keys for paginated `Holder::Node` scans at `core.held_gen()`.
+    held_cache: Option<HeldCache>,
 }
 
 /// Who an acceptor's answers go to.
 enum To {
     Peer(Reply),
     Local(oneshot::Sender<Vec<Answer>>),
+}
+
+enum LocalAccept {
+    Immediate(Vec<Answer>),
+    Wait(oneshot::Receiver<Vec<Answer>>),
+    Err(&'static str),
 }
 
 impl To {
@@ -228,14 +243,40 @@ impl Shared {
     /// Not generic, unlike `step`: the replies it spawns step again.
     fn dispatch(self: &Arc<Self>, p: &mut Proposer, out: Vec<Out>) -> Vec<JoinHandle<()>> {
         let (mut sends, mut out) = (Vec::new(), VecDeque::from(out));
+        let inline_local = self.cfg.acceptors.len() > 1;
         while let Some(o) = out.pop_front() {
             match o {
                 Out::Send { request, acceptor, items } => {
-                    let this = self.clone();
-                    sends.push(tokio::spawn(async move {
-                        let answers = this.ask(acceptor, items).await;
-                        let _ = this.step(|p, now, unix_us, out| p.reply(request, answers, now, unix_us, out));
-                    }));
+                    if inline_local && self.local.get() == Some(&self.cfg.acceptors[acceptor]) {
+                        match self.accept_local_inline(&items) {
+                            LocalAccept::Immediate(answers) => {
+                                self.record_link(acceptor, None);
+                                let mut next = Vec::new();
+                                p.reply(request, Some(answers), self.now(), unix_us(), &mut next);
+                                out.extend(next);
+                            }
+                            LocalAccept::Wait(rx) => {
+                                let this = self.clone();
+                                sends.push(tokio::spawn(async move {
+                                    let answers = this.finish_local(acceptor, rx).await;
+                                    let _ =
+                                        this.step(|p, now, unix_us, out| p.reply(request, answers, now, unix_us, out));
+                                }));
+                            }
+                            LocalAccept::Err(why) => {
+                                self.record_link(acceptor, Some(why.to_owned()));
+                                let mut next = Vec::new();
+                                p.reply(request, None, self.now(), unix_us(), &mut next);
+                                out.extend(next);
+                            }
+                        }
+                    } else {
+                        let this = self.clone();
+                        sends.push(tokio::spawn(async move {
+                            let answers = this.ask(acceptor, items).await;
+                            let _ = this.step(|p, now, unix_us, out| p.reply(request, answers, now, unix_us, out));
+                        }));
+                    }
                 }
                 Out::Done { key, renew: true, result: Err(OwnershipError::Lost) } => {
                     self.lost.fetch_add(1, Relaxed);
@@ -288,6 +329,49 @@ impl Shared {
         sends
     }
 
+    fn record_link(&self, acceptor: usize, error: Option<String>) {
+        let (mut link, now) = (self.links[acceptor].lock(), self.now());
+        if link.since.is_none() || link.error.is_some() != error.is_some() {
+            link.since = Some(now);
+        }
+        (link.checked, link.error) = (Some(now), error);
+    }
+
+    /// Processes a local acceptor batch synchronously; only allocates a oneshot channel if log sync is required.
+    fn accept_local_inline(&self, items: &[Item]) -> LocalAccept {
+        let Some(acceptor_lock) = self.acceptor.get() else {
+            return LocalAccept::Err("not serving as an acceptor");
+        };
+        let (now, unix_us) = (self.now(), unix_us());
+        let mut acceptor = acceptor_lock.lock();
+        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            self.writes.notify_one();
+        }
+        let (answers, frame) = core.answer_all(items, now, unix_us);
+        let Some(frame) = frame else {
+            return LocalAccept::Immediate(answers);
+        };
+        let (tx, rx) = oneshot::channel();
+        waiting.push((frame, To::Local(tx), answers));
+        self.writes.notify_one();
+        LocalAccept::Wait(rx)
+    }
+
+    async fn finish_local(&self, acceptor: usize, rx: oneshot::Receiver<Vec<Answer>>) -> Option<Vec<Answer>> {
+        let answers = match tokio::time::timeout(self.cfg.patience(), rx).await {
+            Ok(answers) => answers.map_err(|_| "stopped".to_owned()),
+            Err(_) => Err("timed out".to_owned()),
+        };
+        self.record_link(acceptor, answers.as_ref().err().cloned());
+        answers.ok()
+    }
+
     /// One acceptor's answers, or `None` when it did not answer in time or the request failed; `links` says why.
     async fn ask(&self, acceptor: usize, items: Vec<Item>) -> Option<Vec<Answer>> {
         let node = &self.cfg.acceptors[acceptor];
@@ -319,12 +403,7 @@ impl Shared {
                 }
             }
         };
-        let (mut link, now) = (self.links[acceptor].lock(), self.now());
-        let error = answers.as_ref().err().cloned();
-        if link.since.is_none() || link.error.is_some() != error.is_some() {
-            link.since = Some(now);
-        }
-        (link.checked, link.error) = (Some(now), error);
+        self.record_link(acceptor, answers.as_ref().err().cloned());
         answers.ok()
     }
 
@@ -332,18 +411,17 @@ impl Shared {
     /// warming, or serves another schema of the question.
     async fn held_at(&self, acceptor: usize, holder: Holder<'_>, kinds: &[String]) -> Option<Vec<String>> {
         let target = &self.cfg.acceptors[acceptor];
+        if self.local.get() == Some(target) {
+            let keys = self.acceptor.get()?.lock().core.held_all(holder, kinds, self.now())?;
+            return Some(keys.into_iter().map(|key| key.to_string()).collect());
+        }
         let mut keys: Vec<String> = Vec::new();
         loop {
             let after = keys.last().map_or("", String::as_str);
-            let (page, more) = if self.local.get() == Some(target) {
-                let (page, more) = self.held(holder, kinds, after)?;
-                (page.iter().map(|key| key.to_string()).collect(), more)
-            } else {
-                let cluster = self.cluster.get()?.upgrade()?;
-                let ask = encode_held_ask(holder, after, kinds);
-                let call = cluster.request(target, HELD, self.protocol, HELD_SCHEMA, ask);
-                decode_held(tokio::time::timeout(self.cfg.patience(), call).await.ok()?.ok()?)?
-            };
+            let cluster = self.cluster.get()?.upgrade()?;
+            let ask = encode_held_ask(holder, after, kinds);
+            let call = cluster.request(target, HELD, self.protocol, HELD_SCHEMA, ask);
+            let (page, more) = decode_held(tokio::time::timeout(self.cfg.patience(), call).await.ok()?.ok()?)?;
             // An empty page cannot move `after` on.
             let done = !more || page.is_empty();
             keys.extend(page);
@@ -361,35 +439,84 @@ impl Shared {
     }
 
     /// Serves as an acceptor that refuses everything for `wait`, with its log and the task that writes it, if any.
-    fn start_acceptor(self: &Arc<Self>, wait: Duration, max_leases: usize, log: Option<(Stored, Arc<dyn Files>)>) {
+    fn start_acceptor(self: &Arc<Self>, wait: Duration, max_leases: usize, log: Option<(LoadedLog, Arc<dyn Files>)>) {
         let now = self.now();
         let core = Acceptor::new(now, unix_us(), wait, max_leases);
         let (core, files) = match log {
-            Some((stored, files)) => (core.with_log(stored, self.protocol, now), Some(files)),
+            Some((loaded, files)) => (core.with_loaded_log(loaded, self.protocol, now), Some(files)),
             None => (core, None),
         };
-        let _ = self.acceptor.set(Mutex::new(Accepting { core, swept: now, waiting: Vec::new() }));
+        let _ = self.acceptor.set(Mutex::new(Accepting { core, swept: now, waiting: Vec::new(), held_cache: None }));
         if let Some(files) = files {
             tokio::spawn(write_log(Arc::downgrade(self), self.writes.clone(), files, self.cfg.patience()));
         }
     }
 
     fn held(&self, holder: Holder<'_>, kinds: &[String], after: &str) -> Option<(Vec<Arc<str>>, bool)> {
-        self.acceptor.get()?.lock().core.held_by(holder, kinds, after, self.now())
+        let now = self.now();
+        let mut guard = self.acceptor.get()?.lock();
+        let Accepting { core, held_cache, .. } = &mut *guard;
+        if core.warming(now) {
+            return None;
+        }
+        if let Holder::Node(node) = holder {
+            let generation = core.held_gen();
+            let cache_hit = held_cache
+                .as_ref()
+                .is_some_and(|c| c.generation == generation && c.node == node && c.kinds.as_slice() == kinds);
+            if !cache_hit {
+                let keys = core.held_all(holder, kinds, now)?;
+                *held_cache = Some(HeldCache { generation, node: node.to_owned(), kinds: kinds.to_vec(), keys });
+            }
+            let (page, more) = Acceptor::held_page(&held_cache.as_ref().expect("populated above").keys, after);
+            if !more {
+                *held_cache = None;
+            }
+            return Some((page, more));
+        }
+        core.held_by(holder, kinds, after, now)
     }
 
     /// Answers `items` to `to`, once the log has synced what they answer, unless this is not an acceptor.
     fn accept(&self, items: &[Item], to: To) -> Result<(), &'static str> {
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, waiting } = &mut *acceptor;
+        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
             // What it forgot is logged whether or not an answer waits for a write.
             self.writes.notify_one();
         }
         let (answers, frame) = core.answer_all(items, now, unix_us);
+        let Some(frame) = frame else {
+            drop(acceptor);
+            to.send(answers);
+            return Ok(());
+        };
+        waiting.push((frame, to, answers));
+        self.writes.notify_one();
+        Ok(())
+    }
+
+    /// Zero-copy acceptor path for remote wire requests sharing a single proposer `node`.
+    fn accept_borrowed(&self, node: &str, items: &[(&str, u64, self::core::Kind)], to: To) -> Result<(), &'static str> {
+        let (now, unix_us) = (self.now(), unix_us());
+        let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
+        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            // What it forgot is logged whether or not an answer waits for a write.
+            self.writes.notify_one();
+        }
+        let (answers, frame) = core.answer_borrowed(node, items, now, unix_us);
         let Some(frame) = frame else {
             drop(acceptor);
             to.send(answers);
@@ -528,10 +655,10 @@ impl OwnershipAuthority for PaxosLeases {
                     return Err(ClusterError::Config("a node on the acceptor list needs PaxosConfig::store"));
                 }
                 (true, Some(files)) => {
-                    let stored = Stored::load(&*files, self.0.protocol).await.map_err(|e| {
+                    let loaded = LoadedLog::load(&*files, self.0.protocol).await.map_err(|e| {
                         ClusterError::Ownership(OwnershipError::Unavailable(format!("the acceptor's lease log: {e}")))
                     })?;
-                    Some((stored, files))
+                    Some((loaded, files))
                 }
             };
             if self.0.cluster.set(cluster.downgrade()).is_err() {
@@ -545,8 +672,8 @@ impl OwnershipAuthority for PaxosLeases {
             let shared = self.0.clone();
             cluster.endpoint(SERVICE, self.0.protocol, SCHEMA).lane(Lane::Control).serve(move |_, body, reply| {
                 let reply = reply.ok_or(Rejection::InvalidMessage)?;
-                let items = decode_items(body).ok_or(Rejection::InvalidMessage)?;
-                shared.accept(&items, To::Peer(reply)).map_err(|_| Rejection::Stopped)
+                let (node, items) = decode_items_borrowed(&body).ok_or(Rejection::InvalidMessage)?;
+                shared.accept_borrowed(node, &items, To::Peer(reply)).map_err(|_| Rejection::Stopped)
             })?;
             let shared = self.0.clone();
             cluster.endpoint(HELD, self.0.protocol, HELD_SCHEMA).lane(Lane::Control).serve(move |_, body, reply| {
@@ -581,17 +708,21 @@ impl OwnershipAuthority for PaxosLeases {
                     shared.held_at(acceptor, holder, &kinds).await
                 });
             }
-            let (mut answered, mut keys) = (0, BTreeSet::new());
+            let (mut answered, mut merged) = (0, Vec::<String>::new());
             while let Some(answer) = asks.join_next().await {
                 if let Ok(Some(held)) = answer {
                     answered += 1;
-                    keys.extend(held);
+                    if merged.is_empty() {
+                        merged = held;
+                    } else if !held.is_empty() {
+                        merged = merge_sorted_unique(merged, held);
+                    }
                 }
             }
             if answered * 2 <= self.0.cfg.acceptors.len() {
                 return Err(OwnershipError::Unavailable("no majority of acceptors answered".into()));
             }
-            Ok(keys.into_iter().collect())
+            Ok(merged)
         }))
     }
 
@@ -705,6 +836,37 @@ async fn join(sends: Vec<JoinHandle<()>>) {
     }
 }
 
+/// Linear-time sorted union of two already-sorted key vectors.
+fn merge_sorted_unique(a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    if a == b {
+        return a;
+    }
+    let mut out = Vec::with_capacity(a.len().max(b.len()));
+    let (mut ia, mut ib) = (a.into_iter().peekable(), b.into_iter().peekable());
+    loop {
+        match (ia.peek(), ib.peek()) {
+            (Some(ka), Some(kb)) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => out.push(ia.next().expect("peeked")),
+                std::cmp::Ordering::Greater => out.push(ib.next().expect("peeked")),
+                std::cmp::Ordering::Equal => {
+                    out.push(ia.next().expect("peeked"));
+                    let _ = ib.next();
+                }
+            },
+            (Some(_), None) => {
+                out.extend(ia);
+                break;
+            }
+            (None, Some(_)) => {
+                out.extend(ib);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
+}
+
 /// What a store in memory's future gives: it is ready at once.
 #[cfg(test)]
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -735,7 +897,7 @@ mod tests {
         let s = &leases.0;
         s.clock.set(axon::Clock::system()).unwrap();
         s.local.set("a".into()).unwrap();
-        let log = s.cfg.store.clone().map(|files| (ready(Stored::load(&*files, s.protocol)).unwrap(), files));
+        let log = s.cfg.store.clone().map(|files| (ready(LoadedLog::load(&*files, s.protocol)).unwrap(), files));
         s.start_acceptor(Duration::ZERO, 16, log);
         s.start_proposer("a/1".into());
         leases

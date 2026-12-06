@@ -840,3 +840,67 @@ fn a_burst_of_keys_shares_requests() {
     assert_eq!(done.len(), 1000);
     assert!(done.iter().all(Result::is_ok), "{done:?}");
 }
+
+#[test]
+fn fast_crc32_matches_reference() {
+    let data: Vec<u8> = (0..300usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+    for start in 0..9 {
+        for end in start..=data.len() {
+            assert_eq!(crc32_fast(&data[start..end]), axon::files::crc32(&data[start..end]), "{start}..{end}");
+        }
+    }
+}
+
+/// A sweep with nothing due skips its scan, and still drops each slot the moment it is due, after a release too.
+#[test]
+fn a_sweep_drops_what_is_due_and_nothing_sooner() {
+    let wait = Duration::from_secs(1);
+    let mut a = Acceptor::new(Duration::ZERO, 0, wait, 16);
+    let b = ballot(U, "n/1");
+    let at = |s: u64| Duration::from_secs(s);
+    assert_eq!(grant(&mut a, "e/k", &b, LEASE, at(1)), Answer::Accepted);
+    assert_eq!(grant(&mut a, "e/j", &b, LEASE, at(1)), Answer::Accepted);
+    a.sweep(at(1));
+    let release = Item { key: "e/j".into(), ballot: b.clone(), kind: Kind::Release };
+    assert_eq!(a.answer(&release, at(1) + Duration::from_millis(500), U), Answer::Accepted);
+    a.sweep(at(2) - Duration::from_millis(1));
+    assert_eq!(a.slots.len(), 2, "e/j was used within its wait");
+    a.sweep(at(2));
+    assert_eq!(a.slots.iter().map(|(k, _)| &**k).collect::<Vec<_>>(), ["e/k"], "e/j dropped once its wait ran out");
+    a.sweep(at(1 + 6 + 60) - Duration::from_millis(1));
+    assert_eq!(a.slots.len(), 1, "a lease that ran out stays listed");
+    a.sweep(at(1 + 6 + 60));
+    assert_eq!(a.slots.len(), 0);
+}
+
+/// Full batches of renewals leave in parallel in the quick lane, and a release of a key in one still waits for it.
+#[test]
+fn full_batches_of_renewals_go_together_and_a_release_still_waits() {
+    let (mut net, mut p) = (net(16_000, Duration::ZERO), proposer("n/1"));
+    let mut out = Vec::new();
+    for i in 0..1100 {
+        p.acquire(format!("k{i:04}").into(), Duration::ZERO, U, &mut out);
+    }
+    assert!(net.settle(&mut p, out, U).iter().all(Result::is_ok));
+
+    let mut out = Vec::new();
+    p.renew(Duration::ZERO, &mut out);
+    let sent: Vec<_> = out
+        .iter()
+        .map(|o| match o {
+            Out::Send { acceptor, items, .. } => (*acceptor, items.len()),
+            _ => panic!("{o:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [(0, 512), (0, 512), (0, 76), (1, 512), (1, 512), (1, 76), (2, 512), (2, 512), (2, 76)],
+        "full batches and trailing batch pipeline together per acceptor"
+    );
+    p.release("k0600", &mut out);
+    out.reverse();
+    assert_eq!(net.settle(&mut p, out, U), vec![]);
+    assert!(!p.renewing());
+    let leased: Vec<_> = net.acceptors.iter().map(|a| a.leases(Duration::ZERO)).collect();
+    assert_eq!(leased, [1099, 1099, 1099], "a lease left behind the release");
+}
