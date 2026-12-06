@@ -1,7 +1,7 @@
 //! The two state machines of seed discovery. No I/O and no clock: every call is handed the
 //! time, and answers with what to send. `now` is monotonic, `unix_ms` is the wall clock.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,11 +172,20 @@ pub(crate) struct Server {
     started: Duration,
     warm: bool,
     members: BTreeMap<String, Member>,
+    /// Members currently awaiting grace expiry, ordered by `(remove_at, id)` for O(1) idle ticks.
+    pending_removals: BTreeSet<(Duration, String)>,
     bytes: usize,
     sessions: BTreeMap<SessionId, Session>,
-    /// Sessions without a registration, oldest first.
-    observers: VecDeque<(SessionId, Duration)>,
-    list: Option<Vec<Frame>>,
+    /// Sessions without a registration, mapped to their insertion sequence, and ordered by sequence.
+    observer_seq: BTreeMap<SessionId, u64>,
+    observer_order: BTreeMap<u64, (SessionId, Duration)>,
+    next_observer_seq: u64,
+    /// Cached compressed base snapshot frames and incremental delta entries since `list_base` was built.
+    list_base: Vec<Frame>,
+    list_base_bytes: usize,
+    list_delta: Vec<Bytes>,
+    list_delta_bytes: usize,
+    list_delta_frames: Option<Vec<Frame>>,
     /// What changed since the last send, per id, without the `Put`s a later change made redundant.
     batch: BTreeMap<String, Vec<Bytes>>,
     sent_at: Option<Duration>,
@@ -192,10 +201,17 @@ impl Server {
             started: now,
             warm: false,
             members: BTreeMap::new(),
+            pending_removals: BTreeSet::new(),
             bytes: 0,
             sessions: BTreeMap::new(),
-            observers: VecDeque::new(),
-            list: None,
+            observer_seq: BTreeMap::new(),
+            observer_order: BTreeMap::new(),
+            next_observer_seq: 0,
+            list_base: Vec::new(),
+            list_base_bytes: 0,
+            list_delta: Vec::new(),
+            list_delta_bytes: 0,
+            list_delta_frames: None,
             batch: BTreeMap::new(),
             sent_at: None,
             refusals: [0; 3],
@@ -211,7 +227,7 @@ impl Server {
     }
 
     pub fn observers(&self) -> usize {
-        self.observers.len()
+        self.observer_seq.len()
     }
 
     pub fn list_bytes(&self) -> usize {
@@ -222,14 +238,43 @@ impl Server {
         if self.warm { Duration::ZERO } else { (self.started + self.timings.warm_up).saturating_sub(now) }
     }
 
+    /// The earliest monotonic time at which a non-empty pending batch becomes eligible to flush.
+    pub fn next_flush(&self) -> Option<Duration> {
+        (!self.batch.is_empty()).then(|| self.sent_at.map_or(Duration::ZERO, |at| at + BATCH))
+    }
+
+    fn push_observer(&mut self, session: SessionId, now: Duration) {
+        self.remove_observer(session);
+        self.next_observer_seq += 1;
+        let seq = self.next_observer_seq;
+        self.observer_seq.insert(session, seq);
+        self.observer_order.insert(seq, (session, now));
+    }
+
+    fn remove_observer(&mut self, session: SessionId) {
+        if let Some(seq) = self.observer_seq.remove(&session) {
+            self.observer_order.remove(&seq);
+        }
+    }
+
     pub fn open(&mut self, session: SessionId, id: String, incarnation: u128, now: Duration, out: &mut Vec<Out>) {
-        let list = self.list.get_or_insert_with(|| changes(self.members.values().map(|m| &m.entry)));
-        out.extend(list.iter().map(|f| Out::To(session, f.clone())));
+        if self.list_base.is_empty() && !self.members.is_empty() {
+            self.list_base = changes(self.members.values().map(|m| &m.entry));
+            self.list_base_bytes = self.bytes;
+            self.list_delta.clear();
+            self.list_delta_bytes = 0;
+            self.list_delta_frames = None;
+        }
+        out.extend(self.list_base.iter().map(|f| Out::To(session, f.clone())));
+        if !self.list_delta.is_empty() {
+            let delta = self.list_delta_frames.get_or_insert_with(|| changes(self.list_delta.iter()));
+            out.extend(delta.iter().map(|f| Out::To(session, f.clone())));
+        }
         if self.warm {
             out.push(Out::To(session, frame(SYNCED, self.synced.clone())));
         }
         self.sessions.insert(session, Session { id, incarnation });
-        self.observers.push_back((session, now));
+        self.push_observer(session, now);
     }
 
     pub fn frame(&mut self, session: SessionId, frame: Frame, now: Duration, unix_ms: u64, out: &mut Vec<Out>) {
@@ -271,12 +316,21 @@ impl Server {
             out.push(Out::Close(m.session));
         }
         let known = same_boot.is_some_and(|m| record.version == m.version);
-        self.observers.retain(|(s, _)| *s != session);
+        let old_remove_at = old.and_then(|m| m.remove_at);
+        if !self.observer_seq.is_empty() {
+            self.remove_observer(session);
+        }
         if known {
             // The version it already has, on a new session: the record is that session's now.
             let m = self.members.get_mut(&record.id).expect("known says so");
-            (m.session, m.remove_at) = (session, None);
+            if let Some(at) = m.remove_at.take() {
+                self.pending_removals.remove(&(at, record.id.clone()));
+            }
+            m.session = session;
             return;
+        }
+        if let Some(at) = old_remove_at {
+            self.pending_removals.remove(&(at, record.id.clone()));
         }
         self.bytes = bytes;
         self.change(&record.id, entry.clone(), now, out);
@@ -290,16 +344,22 @@ impl Server {
         if self.members.get(&sess.id).is_some_and(|m| m.session == session) {
             let id = sess.id.clone();
             self.remove(&id, now, out);
-            self.observers.push_back((session, now));
+            self.push_observer(session, now);
         }
     }
 
     /// `idle`: the session timed out, so the node may still be running behind a dead link.
     pub fn closed(&mut self, session: SessionId, idle: bool, now: Duration) {
         let Some(sess) = self.sessions.remove(&session) else { return };
-        self.observers.retain(|(s, _)| *s != session);
+        if !self.observer_seq.is_empty() {
+            self.remove_observer(session);
+        }
         if let Some(m) = self.members.get_mut(&sess.id).filter(|m| m.session == session) {
-            m.remove_at = Some(now + if idle { self.timings.idle_hold } else { self.timings.closed_grace });
+            let at = now + if idle { self.timings.idle_hold } else { self.timings.closed_grace };
+            if let Some(old_at) = m.remove_at.replace(at) {
+                self.pending_removals.remove(&(old_at, sess.id.clone()));
+            }
+            self.pending_removals.insert((at, sess.id));
         }
     }
 
@@ -308,13 +368,18 @@ impl Server {
             self.warm = true;
             out.extend(self.sessions.keys().map(|id| Out::To(*id, frame(SYNCED, self.synced.clone()))));
         }
-        let due = |m: &Member| m.remove_at.is_some_and(|at| at <= now);
-        let gone: Vec<String> = self.members.iter().filter(|(_, m)| due(m)).map(|(id, _)| id.clone()).collect();
-        for id in gone {
+        while let Some((at, _)) = self.pending_removals.first() {
+            if *at > now {
+                break;
+            }
+            let (_, id) = self.pending_removals.pop_first().expect("first above");
             self.remove(&id, now, out);
         }
-        while self.observers.get(MAX_OBSERVERS).is_some_and(|(_, at)| *at + OBSERVER_AFTER <= now) {
-            let (oldest, _) = self.observers.pop_front().expect("get above");
+        while self.observer_order.len() > MAX_OBSERVERS
+            && self.observer_order.values().nth(MAX_OBSERVERS).is_some_and(|(_, at)| *at + OBSERVER_AFTER <= now)
+        {
+            let (_, (oldest, _)) = self.observer_order.pop_first().expect("len above");
+            self.observer_seq.remove(&oldest);
             out.push(Out::Close(oldest));
         }
         self.flush(now, out);
@@ -322,12 +387,29 @@ impl Server {
 
     fn remove(&mut self, id: &str, now: Duration, out: &mut Vec<Out>) {
         let Some(m) = self.members.remove(id) else { return };
+        if let Some(at) = m.remove_at {
+            self.pending_removals.remove(&(at, id.to_owned()));
+        }
         self.bytes -= m.entry.len();
         self.change(id, remove_entry(id, m.incarnation), now, out);
     }
 
     fn change(&mut self, id: &str, entry: Bytes, now: Duration, out: &mut Vec<Out>) {
-        self.list = None;
+        if !self.list_base.is_empty() {
+            self.list_delta_bytes += entry.len();
+            self.list_delta.push(entry.clone());
+            self.list_delta_frames = None;
+            if self.members.is_empty()
+                || self.list_delta.len() >= 64
+                || self.list_delta_bytes * 2 >= self.list_base_bytes
+                || self.list_base_bytes + self.list_delta_bytes > MAX_LIST
+            {
+                self.list_base.clear();
+                self.list_base_bytes = 0;
+                self.list_delta.clear();
+                self.list_delta_bytes = 0;
+            }
+        }
         // A later change makes a `Put` redundant. A `Remove` stays: what follows may be an older boot.
         let changes = self.batch.entry(id.to_owned()).or_default();
         if changes.last().is_some_and(|last| last[0] == PUT) {
@@ -382,6 +464,8 @@ struct Slot {
     /// sessions too until one shows ours.
     odd: Option<SeedTimings>,
     list: BTreeMap<String, Arc<NodeRecord>>,
+    /// Cached `(incarnation, version)` of `Node::id` in `list` to avoid BTree lookups on every heartbeat/tick.
+    own_boot: Option<(u128, u64)>,
     /// The record version this session was last sent.
     sent: Option<u64>,
     refused: Option<DiscoveryError>,
@@ -404,7 +488,8 @@ pub(crate) struct Node {
     incarnation: u128,
     timings: SeedTimings,
     synced: Bytes,
-    slots: BTreeMap<String, Slot>,
+    /// Sorted by seed entry string (at most `MAX_SEEDS` active plus any retiring seeds).
+    slots: Vec<(String, Slot)>,
     record: Option<NodeRecord>,
     version: u64,
     minority_since: Option<Duration>,
@@ -422,7 +507,7 @@ impl Node {
             incarnation,
             timings,
             synced: put_timings(&timings),
-            slots: BTreeMap::new(),
+            slots: Vec::with_capacity(seeds.len()),
             record: None,
             version: 0,
             minority_since: None,
@@ -434,6 +519,18 @@ impl Node {
         };
         node.set_seeds(seeds)?;
         Ok(node)
+    }
+
+    fn slot_index(&self, entry: &str) -> Result<usize, usize> {
+        self.slots.binary_search_by(|(e, _)| e.as_str().cmp(entry))
+    }
+
+    fn slot(&self, entry: &str) -> Option<&Slot> {
+        self.slot_index(entry).ok().map(|i| &self.slots[i].1)
+    }
+
+    fn slot_mut(&mut self, entry: &str) -> Option<&mut Slot> {
+        self.slot_index(entry).ok().map(|i| &mut self.slots[i].1)
     }
 
     /// The majority is counted over the new list at once. Seeds that were dropped stay in the
@@ -449,15 +546,17 @@ impl Node {
             slot.retired = !seeds.contains(entry);
         }
         for entry in seeds {
-            let expect = parse_seed(entry).and_then(|(id, _)| id).map(str::to_owned);
-            self.slots.entry(entry.clone()).or_insert_with(|| Slot { expect, ..Slot::default() });
+            if let Err(at) = self.slot_index(entry) {
+                let expect = parse_seed(entry).and_then(|(id, _)| id).map(str::to_owned);
+                self.slots.insert(at, (entry.clone(), Slot { expect, ..Slot::default() }));
+            }
         }
         Ok(())
     }
 
     /// Every seed to keep a session to.
     pub fn seeds(&self) -> impl Iterator<Item = &str> {
-        self.slots.keys().map(String::as_str)
+        self.slots.iter().map(|(e, _)| e.as_str())
     }
 
     /// Per seed: the entry, the identity it answered with, and its state.
@@ -481,7 +580,7 @@ impl Node {
 
     /// Whether the seed counts: its session is open and its `SYNCED` showed this node's timings.
     pub fn synced(&self, entry: &str) -> bool {
-        self.slots.get(entry).is_some_and(|s| s.synced)
+        self.slot(entry).is_some_and(|s| s.synced)
     }
 
     /// The seeds that run other timings, and theirs.
@@ -495,13 +594,28 @@ impl Node {
     }
 
     fn count(&self, holds: impl Fn(&Slot) -> bool) -> (usize, usize) {
-        let current = || self.slots.values().filter(|s| !s.retired);
-        let peers: BTreeSet<_> = current().filter(|s| s.synced && holds(s)).filter_map(|s| s.peer.as_deref()).collect();
-        (peers.len(), current().count())
+        let mut seen = [""; MAX_SEEDS];
+        let mut distinct = 0usize;
+        let mut seeds = 0usize;
+        for (_, s) in &self.slots {
+            if s.retired {
+                continue;
+            }
+            seeds += 1;
+            if s.synced
+                && holds(s)
+                && let Some(peer) = s.peer.as_deref()
+                && !seen[..distinct].contains(&peer)
+            {
+                seen[distinct] = peer;
+                distinct += 1;
+            }
+        }
+        (distinct, seeds)
     }
 
     fn lists(&self, slot: &Slot, version: u64) -> bool {
-        slot.list.get(&self.id).is_some_and(|r| r.incarnation == self.incarnation && r.version >= version)
+        slot.own_boot.is_some_and(|(inc, ver)| inc == self.incarnation && ver >= version)
     }
 
     fn attached(&self) -> bool {
@@ -518,34 +632,49 @@ impl Node {
     /// A seed that still lists a greater boot of this id keeps that boot in the view, so a boot under a
     /// lower incarnation is not live until it is gone. Nor is one attached again while it thaws.
     pub fn live(&self) -> bool {
-        let superseded = || {
-            self.slots
-                .values()
-                .any(|s| s.synced && s.list.get(&self.id).is_some_and(|r| r.incarnation > self.incarnation))
-        };
+        let superseded =
+            || self.slots.iter().any(|(_, s)| s.synced && s.own_boot.is_some_and(|(inc, _)| inc > self.incarnation));
         matches!(self.thaw, Thaw::Done) && self.attached() && (self.record.is_none() || self.listed(0) && !superseded())
     }
 
     /// Sessions that reach a seed another entry already reached; they count once.
     pub fn duplicates(&self) -> usize {
-        let open = self.slots.values().filter(|s| !s.retired && s.peer.is_some()).count();
-        open - self
-            .slots
-            .values()
-            .filter(|s| !s.retired)
-            .filter_map(|s| s.peer.as_deref())
-            .collect::<BTreeSet<_>>()
-            .len()
+        let mut seen = [""; MAX_SEEDS];
+        let mut distinct = 0usize;
+        let mut open = 0usize;
+        for (_, s) in &self.slots {
+            if s.retired {
+                continue;
+            }
+            if let Some(peer) = s.peer.as_deref() {
+                open += 1;
+                if !seen[..distinct].contains(&peer) {
+                    seen[distinct] = peer;
+                    distinct += 1;
+                }
+            }
+        }
+        open - distinct
     }
 
     pub fn refusal(&self) -> Option<DiscoveryError> {
-        let mut refusals = self.slots.values().filter_map(|s| s.refused.clone());
-        refusals.clone().find(|r| *r == DiscoveryError::Stale).or_else(|| refusals.next())
+        let mut first = None;
+        for (_, s) in &self.slots {
+            if let Some(r) = &s.refused {
+                if *r == DiscoveryError::Stale {
+                    return Some(r.clone());
+                }
+                if first.is_none() {
+                    first = Some(r.clone());
+                }
+            }
+        }
+        first
     }
 
     #[cfg(test)]
     pub fn debug(&self) -> String {
-        let slot = |(entry, s): (&String, &Slot)| {
+        let slot = |(entry, s): &(String, Slot)| {
             let own = s.list.get(&self.id).map(|r| (r.incarnation as u64, r.version));
             format!(
                 "  {entry}: peer={:?} synced={} sent={:?} own={own:?} retry={:?} members={}\n",
@@ -575,7 +704,7 @@ impl Node {
     }
 
     pub fn opened(&mut self, entry: &str, peer: String, now: Duration, out: &mut Vec<NodeOut>) {
-        let Some(slot) = self.slots.get_mut(entry) else { return };
+        let Some(slot) = self.slot_mut(entry) else { return };
         if slot.expect.as_ref().is_some_and(|id| *id != peer) {
             return out.push(NodeOut::Close(entry.to_owned()));
         }
@@ -584,20 +713,21 @@ impl Node {
     }
 
     pub fn lost(&mut self, entry: &str, now: Duration, out: &mut Vec<NodeOut>) {
-        let Some(slot) = self.slots.get_mut(entry) else { return };
+        let Some(slot) = self.slot_mut(entry) else { return };
         *slot = Slot { expect: slot.expect.take(), retired: slot.retired, odd: slot.odd, ..Slot::default() };
         self.dirty = true;
         self.tick(now, out);
     }
 
     pub fn frame(&mut self, entry: &str, frame: Frame, now: Duration, unix_ms: u64, out: &mut Vec<NodeOut>) {
-        let (id, incarnation) = (&self.id, self.incarnation);
-        if self.slots.get(entry).is_none_or(|s| s.peer.is_none()) {
+        let Ok(idx) = self.slot_index(entry) else { return };
+        if self.slots[idx].1.peer.is_none() {
             return;
         }
-        // Out of the map while the frame is read, so that a record another seed already sent is shared.
-        let (entry, mut slot) = self.slots.remove_entry(entry).expect("entry comes from slots");
-        let (others, view, dirty, ours) = (&self.slots, &self.view, &mut self.dirty, &self.synced);
+        let (id, incarnation) = (&self.id, self.incarnation);
+        let (left, rest) = self.slots.split_at_mut(idx);
+        let ((entry_str, slot), right) = rest.split_first_mut().expect("idx in bounds");
+        let (view, dirty, ours) = (&self.view, &mut self.dirty, &self.synced);
         // A change the view already shows, as when a second seed repeats it, asks for no rebuild.
         let shown = |id: &str, incarnation: u128, version: Option<u64>| {
             let at = view.binary_search_by(|r| r.id.as_str().cmp(id));
@@ -620,11 +750,18 @@ impl Node {
                                 if !usable || slot.list.get(&r.id).is_some_and(newer) {
                                     continue;
                                 }
-                                if r.id == *id && r.incarnation == incarnation {
-                                    slot.refused = None;
+                                if r.id == *id {
+                                    slot.own_boot = Some((r.incarnation, r.version));
+                                    if r.incarnation == incarnation {
+                                        slot.refused = None;
+                                    }
                                 }
                                 *dirty |= slot.synced && !shown(&r.id, r.incarnation, Some(r.version));
-                                let shared = others.values().find_map(|s| s.list.get(&r.id).filter(|o| ***o == r));
+                                let shared = left.iter().chain(right.iter()).find_map(|(_, s)| {
+                                    s.list.get(&r.id).filter(|o| {
+                                        o.incarnation == r.incarnation && o.version == r.version && ***o == r
+                                    })
+                                });
                                 let r = shared.cloned().unwrap_or_else(|| Arc::new(r));
                                 slot.list.insert(r.id.clone(), r);
                             }
@@ -632,10 +769,13 @@ impl Node {
                                 let gone = (get_str(&mut body)?, take(&mut body, 16)?.get_u128());
                                 if slot.list.get(&gone.0).is_some_and(|r| r.incarnation == gone.1) {
                                     slot.list.remove(&gone.0);
+                                    if gone.0 == *id {
+                                        slot.own_boot = None;
+                                    }
                                     *dirty |= slot.synced && shown(&gone.0, gone.1, None);
                                 }
                                 // Dropped by a seed this session still reaches: tell it again.
-                                if gone == (id.clone(), incarnation) {
+                                if gone.0 == *id && gone.1 == incarnation {
                                     slot.sent = None;
                                 }
                             }
@@ -657,10 +797,11 @@ impl Node {
             SYNCED => match get_timings(body) {
                 Some(theirs) => {
                     if slot.odd.replace(theirs) != Some(theirs) {
-                        out.push(NodeOut::Timings(entry.clone(), theirs));
+                        out.push(NodeOut::Timings(entry_str.clone(), theirs));
                     }
                     slot.answered = true;
                     slot.list.clear();
+                    slot.own_boot = None;
                     true
                 }
                 _ => false,
@@ -678,11 +819,10 @@ impl Node {
             }
             _ => false,
         };
-        let close = (!ok).then(|| NodeOut::Close(entry.clone()));
-        self.slots.insert(entry, slot);
-        match close {
-            Some(close) => out.push(close),
-            None => self.tick(now, out),
+        if !ok {
+            out.push(NodeOut::Close(entry_str.clone()));
+        } else {
+            self.tick(now, out);
         }
     }
 
@@ -700,7 +840,7 @@ impl Node {
             self.thaw = Thaw::Owed;
         }
         if let Thaw::Until(until, mut from) = self.thaw {
-            let known = |r: &Arc<NodeRecord>| self.slots.values().any(|s| s.synced && s.list.contains_key(&r.id));
+            let known = |r: &Arc<NodeRecord>| self.slots.iter().any(|(_, s)| s.synced && s.list.contains_key(&r.id));
             while self.view.get(from).is_some_and(known) {
                 from += 1;
             }
@@ -710,7 +850,7 @@ impl Node {
         let live = self.live();
         let record = self.record.as_ref();
         let dirty = &mut self.dirty;
-        self.slots.retain(|entry, slot| {
+        self.slots.retain_mut(|(entry, slot)| {
             let retire = slot.retired && (live || slot.peer.is_none());
             let wanted = record.filter(|_| !(retire || withdrawn && slot.synced || slot.odd.is_some()));
             match wanted {
@@ -742,18 +882,42 @@ impl Node {
             return None;
         }
         if std::mem::take(&mut self.dirty) {
-            let mut union: BTreeMap<&str, &Arc<NodeRecord>> = BTreeMap::new();
-            for r in self.slots.values().filter(|s| s.synced).flat_map(|s| s.list.values()) {
-                let seen = union.entry(&r.id).or_insert(r);
-                if (r.incarnation, r.version) > (seen.incarnation, seen.version) {
-                    *seen = r;
+            let mut iters: Vec<std::iter::Peekable<std::collections::btree_map::Values<'_, String, Arc<NodeRecord>>>> =
+                self.slots.iter().filter(|(_, s)| s.synced).map(|(_, s)| s.list.values().peekable()).collect();
+            let mut merged: Vec<Arc<NodeRecord>> = Vec::with_capacity(self.view.len());
+            loop {
+                let mut best: Option<&Arc<NodeRecord>> = None;
+                for it in &mut iters {
+                    if let Some(&r) = it.peek() {
+                        match best {
+                            None => best = Some(r),
+                            Some(b) if r.id < b.id => best = Some(r),
+                            _ => {}
+                        }
+                    }
                 }
+                let Some(min_rec) = best else { break };
+                let min_id = min_rec.id.as_str();
+                let mut winner = min_rec;
+                for it in &mut iters {
+                    if let Some(&r) = it.peek()
+                        && r.id.as_str() == min_id
+                    {
+                        let r = it.next().expect("peeked");
+                        if !Arc::ptr_eq(r, winner) && (r.incarnation, r.version) > (winner.incarnation, winner.version)
+                        {
+                            winner = r;
+                        }
+                    }
+                }
+                merged.push(winner.clone());
             }
-            let key = |r: &Arc<NodeRecord>| (r.incarnation, r.version);
-            let same = union.len() == self.view.len()
-                && union.values().zip(&self.view).all(|(a, b)| a.id == b.id && key(a) == key(b));
+            let same = merged.len() == self.view.len()
+                && merged.iter().zip(&self.view).all(|(a, b)| {
+                    Arc::ptr_eq(a, b) || (a.id == b.id && a.incarnation == b.incarnation && a.version == b.version)
+                });
             if !same {
-                self.view = union.into_values().cloned().collect();
+                self.view = merged;
                 self.revision += 1;
             }
         }

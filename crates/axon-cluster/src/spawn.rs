@@ -11,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -27,7 +27,9 @@ use parking_lot::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
-use crate::cluster::{Cluster, Endpoint, Inner, Route, Schema, decode_result, encode_result, refuse_control};
+use crate::cluster::{
+    Cluster, Endpoint, Inner, Route, Schema, TakingMap, decode_result, encode_result, refuse_control,
+};
 use crate::discovery::{BoxFuture, KINDS, MAX_VALUE};
 use crate::engine::{Action, Admit, Entry, Target};
 use crate::membership::View;
@@ -92,16 +94,17 @@ type Factory = Box<
 >;
 
 pub(crate) struct Kind {
+    name: Arc<str>,
     protocol: u64,
     /// Advertised as `kind/2+1`: `P`'s own first, then what `also` added.
     schemas: Vec<u16>,
     factory: Factory,
     /// The args and placement a key of an eager kind restarts with.
-    eager: Option<(Bytes, Placement)>,
+    eager: Option<(Bytes, Arc<Placement>)>,
     /// Its keys run under the ownership authority's leases: there is one, and the kind is not `unleased`.
     leased: bool,
-    /// Carried to the kind registered again in its place.
-    counts: Arc<KindCounts>,
+    /// Per-kind live keyed table and counters, carried to the kind registered again in its place.
+    state: Arc<KindState>,
 }
 
 /// Bits of the `axon.owns` answer, `Inner::takes_keys`: keys of leased kinds, and of the others.
@@ -116,12 +119,47 @@ pub const KEYED_STARTS: [&str; 2] = ["call", "handoff"];
 /// down), failed on its own, lost its lease, was stopped while this node was isolated, or moved to another node.
 pub const KEYED_ENDS: [&str; 5] = ["stopped", "failed", "lease_lost", "isolated", "moved"];
 
-/// A kind's keys here, kept where `unique` changes.
+/// A kind's live keyed actors and counters, sharded per kind to avoid cross-kind mutex contention.
 #[derive(Default)]
-pub(crate) struct KindCounts {
+pub(crate) struct KindState {
+    unique: Mutex<BTreeMap<Arc<str>, Unique>>,
     keys: AtomicUsize,
     started: [AtomicU64; KEYED_STARTS.len()],
     ended: [AtomicU64; KEYED_ENDS.len()],
+}
+
+/// Inline storage for the common single-schema actor endpoint, avoiding a heap `Arc<[Endpoint]>` per live key.
+#[derive(Clone)]
+enum Endpoints {
+    One(Endpoint),
+    Many(Arc<[Endpoint]>),
+}
+
+impl Endpoints {
+    fn from_vec(mut v: Vec<Endpoint>) -> Self {
+        if v.len() == 1 { Self::One(v.pop().expect("len 1")) } else { Self::Many(v.into()) }
+    }
+
+    fn first_id(&self) -> u64 {
+        match self {
+            Self::One((id, _, _)) => *id,
+            Self::Many(eps) => eps[0].0,
+        }
+    }
+
+    fn as_slice(&self) -> &[Endpoint] {
+        match self {
+            Self::One(ep) => std::slice::from_ref(ep),
+            Self::Many(eps) => eps,
+        }
+    }
+
+    fn to_arc(&self) -> Arc<[Endpoint]> {
+        match self {
+            Self::One(ep) => Arc::from([*ep]),
+            Self::Many(eps) => eps.clone(),
+        }
+    }
 }
 
 /// A lease held here, and the fence of the actor it covers: a process paused past `until` wakes to an actor
@@ -131,27 +169,388 @@ pub(crate) struct Lease {
     pub fence: Fence,
     /// `lease_grace` after the last acquire or renew that held it was sent.
     until: Instant,
+    /// Deadline currently written into `fence` (always `<= until`).
+    fence_until: Instant,
     /// When the acquire answered: a renew sent before then did not cover the key.
     granted: Instant,
 }
 
+struct LeaseEntry {
+    name: Arc<str>,
+    lease: Lease,
+}
+
+/// Dense table of held leases plus lost-lease epochs awaiting release.
+/// Maintains conservative lower bounds on deadlines so `renew_loop` checks and healthy bulk renewals run in O(1)
+/// without holding the mutex across full scans.
+#[derive(Default)]
+pub(crate) struct LeaseTable {
+    entries: Vec<LeaseEntry>,
+    index: HashMap<Arc<str>, usize>,
+    /// Leases given up, with the epoch lost, until the actor that held one releases it.
+    lost: HashMap<Arc<str>, u64>,
+    /// Pending bulk renewal `(covered_before_granted, new_until)`: applies to every entry with `granted < covered_before`.
+    bulk: Option<(Instant, Instant)>,
+    /// Lower bound on the earliest `until` among `entries` (`None` when empty).
+    min_until: Option<Instant>,
+    /// Lower bound on the earliest `fence_until` among `entries` (`None` when empty).
+    min_fence_until: Option<Instant>,
+    /// Upper bound on `granted` among `entries` (`None` when empty).
+    max_granted: Option<Instant>,
+}
+
+impl LeaseTable {
+    pub(crate) fn min_until(&self) -> Option<Instant> {
+        self.min_until
+    }
+
+    fn effective_until(&self, lease: &Lease) -> Instant {
+        if let Some((before, bulk_u)) = self.bulk
+            && lease.granted < before
+            && lease.until < bulk_u
+        {
+            return bulk_u;
+        }
+        lease.until
+    }
+
+    pub(crate) fn get_if_valid(&self, name: &str, now: Instant) -> Option<u64> {
+        let &i = self.index.get(name)?;
+        let lease = &self.entries[i].lease;
+        (self.effective_until(lease) > now).then_some(lease.epoch)
+    }
+
+    pub(crate) fn insert(&mut self, name: Arc<str>, lease: Lease) {
+        let until = lease.until;
+        let fence_until = lease.fence_until;
+        let granted = lease.granted;
+        if let Some(&i) = self.index.get(&name) {
+            self.entries[i].lease = lease;
+            self.recompute_bounds();
+            return;
+        }
+        let idx = self.entries.len();
+        self.entries.push(LeaseEntry { name: name.clone(), lease });
+        self.index.insert(name, idx);
+        self.min_until = Some(self.min_until.map_or(until, |m| m.min(until)));
+        self.min_fence_until = Some(self.min_fence_until.map_or(fence_until, |m| m.min(fence_until)));
+        self.max_granted = Some(self.max_granted.map_or(granted, |m| m.max(granted)));
+    }
+
+    pub(crate) fn hold(
+        &mut self,
+        lease: &Arc<str>,
+        epoch: u64,
+        asked: Instant,
+        lease_grace: Duration,
+        clock: &axon::Clock,
+    ) -> Result<Fence, OwnershipError> {
+        // Given up here and not yet released: the authority answered from the hold that lapsed.
+        if !self.lost.is_empty() && self.lost.get(lease.as_ref()) == Some(&epoch) {
+            return Err(OwnershipError::Held(None));
+        }
+        // Taken again before it was released: the answer came from the hold the renewals extend.
+        if let Some(&i) = self.index.get(lease.as_ref())
+            && self.entries[i].lease.epoch == epoch
+        {
+            return Ok(self.entries[i].lease.fence.clone());
+        }
+        let (until, granted) = (asked + lease_grace, Instant::now());
+        let fence = Fence::new(clock, until.saturating_duration_since(granted));
+        self.insert(lease.clone(), Lease { epoch, fence: fence.clone(), until, fence_until: until, granted });
+        Ok(fence)
+    }
+
+    pub(crate) fn remove_if_epoch(&mut self, lease: &str, epoch: u64) {
+        if let Some(&i) = self.index.get(lease)
+            && self.entries[i].lease.epoch == epoch
+        {
+            let removed = self.entries.swap_remove(i);
+            self.index.remove(&removed.name);
+            if i < self.entries.len()
+                && let Some(slot) = self.index.get_mut(&self.entries[i].name)
+            {
+                *slot = i;
+            }
+            if self.entries.is_empty() {
+                self.bulk = None;
+                self.min_until = None;
+                self.min_fence_until = None;
+                self.max_granted = None;
+            }
+        }
+        if !self.lost.is_empty() && self.lost.get(lease) == Some(&epoch) {
+            self.lost.remove(lease);
+        }
+    }
+
+    pub(crate) fn close_all_fences(&self) {
+        for entry in &self.entries {
+            entry.lease.fence.hold_for(Duration::ZERO);
+        }
+    }
+
+    pub(crate) fn snapshot_epochs(&self) -> Vec<(Arc<str>, u64)> {
+        self.entries.iter().map(|e| (e.name.clone(), e.lease.epoch)).collect()
+    }
+
+    fn materialize(&mut self) {
+        if let Some((before, bulk_u)) = self.bulk.take() {
+            for entry in &mut self.entries {
+                if entry.lease.granted < before && entry.lease.until < bulk_u {
+                    entry.lease.until = bulk_u;
+                }
+            }
+        }
+        self.recompute_bounds();
+    }
+
+    fn recompute_bounds(&mut self) {
+        let mut min_u: Option<Instant> = None;
+        let mut min_f: Option<Instant> = None;
+        let mut max_g: Option<Instant> = None;
+        for entry in &self.entries {
+            let l = &entry.lease;
+            min_u = Some(min_u.map_or(l.until, |m| m.min(l.until)));
+            min_f = Some(min_f.map_or(l.fence_until, |m| m.min(l.fence_until)));
+            max_g = Some(max_g.map_or(l.granted, |m| m.max(l.granted)));
+        }
+        self.min_until = min_u;
+        self.min_fence_until = min_f;
+        self.max_granted = max_g;
+    }
+
+    pub(crate) fn renew_ok(
+        &mut self,
+        sent: Instant,
+        now: Instant,
+        lease_grace: Duration,
+        failed: &[(String, OwnershipError)],
+    ) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let new_until = sent + lease_grace;
+        let max_fence_lag = (lease_grace / 16).min(Duration::from_secs(1));
+        // O(1) fast path when every lease renewed cleanly, none expired before `sent`, and all fences stay within
+        // `max_fence_lag` of `new_until` (fences always stay `<= until`).
+        if failed.is_empty()
+            && self.min_until.is_some_and(|m| m > sent)
+            && self.min_fence_until.is_some_and(|f| new_until.saturating_duration_since(f) < max_fence_lag)
+        {
+            self.bulk = Some((sent, new_until));
+            if self.max_granted.is_some_and(|g| g < sent) {
+                self.min_until = Some(new_until);
+            }
+            return false;
+        }
+        self.materialize();
+        let failed_map: HashMap<&str, bool> = if failed.is_empty() {
+            HashMap::new()
+        } else {
+            failed.iter().map(|(name, e)| (name.as_str(), *e == OwnershipError::Lost)).collect()
+        };
+        let mut lost = false;
+        let mut min_u: Option<Instant> = None;
+        let mut min_f: Option<Instant> = None;
+        let mut max_g: Option<Instant> = None;
+        let hold_dur = new_until.saturating_duration_since(now);
+        for entry in &mut self.entries {
+            let lease = &mut entry.lease;
+            let status = if failed_map.is_empty() { None } else { failed_map.get(entry.name.as_ref()).copied() };
+            match status {
+                None if lease.granted < sent && sent < lease.until && lease.until < new_until => {
+                    lease.until = new_until;
+                    lease.fence_until = new_until;
+                    lease.fence.hold_for(hold_dur);
+                }
+                Some(true) if lease.granted < sent => {
+                    lease.until = now;
+                    lost = true;
+                }
+                _ => {}
+            }
+            min_u = Some(min_u.map_or(lease.until, |m| m.min(lease.until)));
+            min_f = Some(min_f.map_or(lease.fence_until, |m| m.min(lease.fence_until)));
+            max_g = Some(max_g.map_or(lease.granted, |m| m.max(lease.granted)));
+        }
+        self.min_until = min_u;
+        self.min_fence_until = min_f;
+        self.max_granted = max_g;
+        lost
+    }
+
+    pub(crate) fn renew_lost_all(&mut self, sent: Instant, now: Instant) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.materialize();
+        let mut min_u: Option<Instant> = None;
+        for entry in &mut self.entries {
+            if entry.lease.granted < sent {
+                entry.lease.until = now;
+            }
+            min_u = Some(min_u.map_or(entry.lease.until, |m| m.min(entry.lease.until)));
+        }
+        self.min_until = min_u;
+    }
+
+    pub(crate) fn extract_expired(&mut self, now: Instant) -> Vec<(Arc<str>, Lease)> {
+        if self.entries.is_empty() || self.min_until.is_some_and(|m| m > now) {
+            return Vec::new();
+        }
+        self.materialize();
+        if self.min_until.is_none_or(|m| m > now) {
+            return Vec::new();
+        }
+        let mut gone = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].lease.until <= now {
+                let removed = self.entries.swap_remove(i);
+                self.index.remove(&removed.name);
+                if i < self.entries.len()
+                    && let Some(slot) = self.index.get_mut(&self.entries[i].name)
+                {
+                    *slot = i;
+                }
+                self.lost.insert(removed.name.clone(), removed.lease.epoch);
+                gone.push((removed.name, removed.lease));
+            } else {
+                i += 1;
+            }
+        }
+        self.recompute_bounds();
+        gone
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.lost.clear();
+        self.bulk = None;
+        self.min_until = None;
+        self.min_fence_until = None;
+        self.max_granted = None;
+    }
+}
+
+const LEASE_SHARDS: usize = 16;
+
+/// Sharded lease table reducing mutex contention across concurrent keyed spawns and exits.
+pub(crate) struct LeaseShards([Mutex<LeaseTable>; LEASE_SHARDS]);
+
+impl Default for LeaseShards {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Mutex::default()))
+    }
+}
+
+impl LeaseShards {
+    fn shard(&self, name: &str) -> &Mutex<LeaseTable> {
+        let mut h = std::hash::DefaultHasher::new();
+        name.hash(&mut h);
+        &self.0[h.finish() as usize & (LEASE_SHARDS - 1)]
+    }
+
+    pub(crate) fn min_until(&self) -> Option<Instant> {
+        self.0.iter().filter_map(|s| s.lock().min_until()).min()
+    }
+
+    pub(crate) fn get_if_valid(&self, name: &str, now: Instant) -> Option<u64> {
+        self.shard(name).lock().get_if_valid(name, now)
+    }
+
+    pub(crate) fn hold(
+        &self,
+        lease: &Arc<str>,
+        epoch: u64,
+        asked: Instant,
+        lease_grace: Duration,
+        clock: &axon::Clock,
+    ) -> Result<Fence, OwnershipError> {
+        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock)
+    }
+
+    pub(crate) fn remove_if_epoch(&self, lease: &str, epoch: u64) {
+        self.shard(lease).lock().remove_if_epoch(lease, epoch);
+    }
+
+    pub(crate) fn close_all_fences(&self) {
+        for s in &self.0 {
+            s.lock().close_all_fences();
+        }
+    }
+
+    pub(crate) fn snapshot_epochs(&self) -> Vec<(Arc<str>, u64)> {
+        let mut out = Vec::new();
+        for s in &self.0 {
+            out.extend(s.lock().snapshot_epochs());
+        }
+        out
+    }
+
+    pub(crate) fn renew_ok(
+        &self,
+        sent: Instant,
+        now: Instant,
+        lease_grace: Duration,
+        failed: &[(String, OwnershipError)],
+    ) -> bool {
+        let mut lost = false;
+        for s in &self.0 {
+            lost |= s.lock().renew_ok(sent, now, lease_grace, failed);
+        }
+        lost
+    }
+
+    pub(crate) fn renew_lost_all(&self, sent: Instant, now: Instant) {
+        for s in &self.0 {
+            s.lock().renew_lost_all(sent, now);
+        }
+    }
+
+    pub(crate) fn extract_expired(&self, now: Instant) -> Vec<(Arc<str>, Lease)> {
+        let mut gone = Vec::new();
+        for s in &self.0 {
+            let mut shard = s.lock();
+            if shard.min_until().is_some_and(|m| m <= now) {
+                gone.extend(shard.extract_expired(now));
+            }
+        }
+        gone
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&self, name: Arc<str>, lease: Lease) {
+        self.shard(&name).lock().insert(name, lease);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        for s in &self.0 {
+            s.lock().clear();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Unique {
-    endpoints: Arc<[Endpoint]>,
+    endpoints: Endpoints,
     epoch: Option<u64>,
     lifecycle: LifecycleHandle,
     args: Bytes,
-    placement: Placement,
+    placement: Arc<Placement>,
     /// A leave or a move hands the key on once its actor ends, and releases the lease itself after the new owner took
     /// it on: the exit watcher leaves both alone.
     handing: bool,
-    counts: Arc<KindCounts>,
 }
 
 impl Unique {
     /// The actor's first endpoint, which names it here.
     fn endpoint(&self) -> u64 {
-        self.endpoints[0].0
+        self.endpoints.first_id()
     }
 
     fn live(&self) -> bool {
@@ -163,7 +562,7 @@ impl Unique {
 pub(crate) struct SpawnRequest {
     kind: String,
     key: Option<String>,
-    placement: Placement,
+    placement: Arc<Placement>,
     /// Nodes ahead of the one asked that the caller found unable to take the key or cannot reach, or all of them when
     /// it asks the holder: a keyed start is taken by the first node of the order without them, when keys are strictly
     /// owned.
@@ -195,12 +594,14 @@ impl Placed {
 }
 
 type Refused = (SpawnRefusal, String);
+pub(crate) type SlotKey = (Arc<str>, Arc<str>);
+pub(crate) type ExitJob = (Arc<KeyedExit>, axon::Exit);
 
 /// A hand-off of `.1` under way here, counted in `Inner::taking` while it lives.
-struct Taking<'a>(&'a Mutex<HashMap<(String, String), usize>>, (String, String));
+struct Taking<'a>(&'a Mutex<TakingMap>, SlotKey);
 
 impl<'a> Taking<'a> {
-    fn new(taking: &'a Mutex<HashMap<(String, String), usize>>, slot: &(String, String)) -> Self {
+    fn new(taking: &'a Mutex<TakingMap>, slot: &SlotKey) -> Self {
         *taking.lock().entry(slot.clone()).or_default() += 1;
         Self(taking, slot.clone())
     }
@@ -287,7 +688,7 @@ fn epoch_suffix(epoch: Option<u64>) -> String {
 }
 
 impl SpawnRequest {
-    fn new(kind: &str, key: Option<String>, placement: Placement, args: Bytes) -> Self {
+    fn new(kind: &str, key: Option<String>, placement: Arc<Placement>, args: Bytes) -> Self {
         Self { kind: kind.to_owned(), key, placement, passed: Vec::new(), args }
     }
 
@@ -308,7 +709,7 @@ impl SpawnRequest {
         let keyed = body.try_get_u8().ok()? == 1;
         let (kind, key) = (get_str(&mut body)?, get_str(&mut body)?);
         let placement =
-            Placement { required: get_map(&mut body)?, preferred: get_map(&mut body)?, ..Default::default() };
+            Arc::new(Placement { required: get_map(&mut body)?, preferred: get_map(&mut body)?, ..Default::default() });
         let passed = (0..body.try_get_u16().ok()?).map(|_| get_str(&mut body)).collect::<Option<_>>()?;
         // A keyed actor keeps its args for life, and `body` is a slice of the transport's read buffer.
         Some(Self { kind, key: keyed.then_some(key), placement, passed, args: Bytes::copy_from_slice(&body) })
@@ -416,32 +817,64 @@ impl Inner {
         Ok(())
     }
 
-    fn gate(&self, slot: &(String, String)) -> &tokio::sync::Mutex<()> {
+    pub(crate) fn intern_placement(&self, placement: &Placement) -> Arc<Placement> {
+        {
+            let cache = self.placements.read();
+            for weak in cache.iter() {
+                if let Some(existing) = weak.upgrade()
+                    && *existing == *placement
+                {
+                    return existing;
+                }
+            }
+        }
+        let mut cache = self.placements.write();
+        cache.retain(|w| w.strong_count() > 0);
+        for weak in cache.iter() {
+            if let Some(existing) = weak.upgrade()
+                && *existing == *placement
+            {
+                return existing;
+            }
+        }
+        let arc = Arc::new(placement.clone());
+        if cache.len() < 256 {
+            cache.push(Arc::downgrade(&arc));
+        }
+        arc
+    }
+
+    fn gate(&self, kind: &str, key: &str) -> &Arc<tokio::sync::Mutex<()>> {
         let mut hasher = std::hash::DefaultHasher::new();
-        slot.hash(&mut hasher);
-        &self.gates[hasher.finish() as usize % self.gates.len()]
+        kind.hash(&mut hasher);
+        key.hash(&mut hasher);
+        &self.gates[hasher.finish() as usize & (self.gates.len() - 1)]
     }
 
     /// Stops every keyed actor here, or with `unleased_only` those that hold no lease, and makes any start still in
     /// flight give up. Returns their keys.
     fn sweep(&self, unleased_only: bool) -> Vec<String> {
-        let unique = self.unique.lock();
-        self.unleased_sweeps.fetch_add(1, Relaxed);
+        let kinds: Vec<Arc<Kind>> = self.kinds.read().values().cloned().collect();
+        self.unleased_sweeps.fetch_add(1, SeqCst);
         if !unleased_only {
-            self.sweeps.fetch_add(1, Relaxed);
+            self.sweeps.fetch_add(1, SeqCst);
         }
-        (unique.iter())
-            .filter(|(_, u)| !unleased_only || u.epoch.is_none())
-            .map(|((kind, key), u)| {
-                u.lifecycle.stop();
-                lease_of(kind, key)
-            })
-            .collect()
+        let mut swept = Vec::new();
+        for kind in &kinds {
+            let unique = kind.state.unique.lock();
+            for (key, u) in unique.iter() {
+                if !unleased_only || u.epoch.is_none() {
+                    u.lifecycle.stop();
+                    swept.push(lease_of(&kind.name, key));
+                }
+            }
+        }
+        swept
     }
 
     /// The sweeps so far that stop a key of a kind `leased` or not: a leased key stops only for those of every key.
     fn sweeps_of(&self, leased: bool) -> u64 {
-        (if leased { &self.sweeps } else { &self.unleased_sweeps }).load(Relaxed)
+        (if leased { &self.sweeps } else { &self.unleased_sweeps }).load(SeqCst)
     }
 
     /// Starts again, without a caller, the keys of eager kinds among `names` that ended here, or were taken on here and
@@ -502,7 +935,7 @@ impl Inner {
     /// The node this one's view places the key on.
     fn owner(&self, kind: &str, key: &str, placement: &Placement) -> Option<Arc<str>> {
         let view = self.engine.membership.view();
-        view.owner(kind, key, placement).map(Arc::from)
+        view.owner_arc(kind, key, placement)
     }
 
     fn owns(&self, view: &View, kind: &str, key: &str, placement: &Placement) -> bool {
@@ -549,7 +982,7 @@ impl Inner {
             let view = self.engine.membership.view();
             let next = |r: &SpawnRequest| {
                 let key = r.key.as_deref().expect("a keyed request");
-                view.owner_past(&r.kind, key, &r.placement, &r.passed).map(Arc::<str>::from)
+                view.owner_past_arc(&r.kind, key, &r.placement, &r.passed)
             };
             request.passed.clear();
             let mut node = next(&request).ok_or(ClusterError::NoCandidate)?;
@@ -617,18 +1050,18 @@ impl Inner {
         let system = self.system.upgrade().ok_or(refuse(SpawnRefusal::Leaving))?;
         let incarnation = self.engine.local.identity.incarnation;
         let route = |endpoints| Route { incarnation, protocol: kind.protocol, endpoints };
-        let placed = |u: &Unique| Placed { route: route(u.endpoints.clone()), epoch: u.epoch, started: false };
+        let placed = |u: &Unique| Placed { route: route(u.endpoints.to_arc()), epoch: u.epoch, started: false };
 
-        let slot = request.key.clone().map(|key| (request.kind.clone(), key));
+        let slot = request.key.as_deref().map(|key| (kind.name.clone(), Arc::<str>::from(key)));
         let _taking = slot.as_ref().filter(|_| checked.is_some()).map(|slot| Taking::new(&self.taking, slot));
         let mut gate = match &slot {
-            Some(slot) => Some(self.gate(slot).lock().await),
+            Some((k, key)) => Some(self.gate(k, key).lock().await),
             None => None,
         };
         let sweeps = self.sweeps_of(kind.leased);
         // One budget for waiting out an ending actor and a lease held elsewhere.
         let deadline = Instant::now() + self.operation_timeout;
-        if let Some(slot) = &slot {
+        if let Some((slot_kind, slot_key)) = &slot {
             // A key still running here answers below; a new one would start where the cluster may not see it. At once,
             // so that the caller asks the next node: a lease this node cannot take would keep the key down too.
             let isolated = || Err((SpawnRefusal::Isolated, "this node cannot confirm it is still a member".into()));
@@ -636,7 +1069,7 @@ impl Inner {
             // one's next generation, then start the key again.
             // ponytail: a supervised generation's end wakes nothing here, so that case is seen up to HELD_RETRY late.
             loop {
-                let ending = match self.unique.lock().get(slot) {
+                let ending = match kind.state.unique.lock().get(slot_key.as_ref()) {
                     Some(existing) if existing.live() => return Ok(placed(existing)),
                     // Being handed to its owner: a caller sent here past that owner, as to the holder, would start it
                     // here again and undo the move. It asks again; only this node's own respawn names nobody passed.
@@ -654,7 +1087,7 @@ impl Inner {
                 }
                 drop(gate.take());
                 let _ = timeout_at((Instant::now() + HELD_RETRY).min(deadline), ending.join()).await;
-                gate = Some(self.gate(slot).lock().await);
+                gate = Some(self.gate(slot_kind, slot_key).lock().await);
             }
             if self.isolated.load(Relaxed) {
                 return isolated();
@@ -669,7 +1102,7 @@ impl Inner {
             let passed = if kind.leased { &request.passed[..] } else { &[] };
             let placed = || {
                 let view = self.engine.membership.view();
-                view.owner_past(&request.kind, &slot.1, &request.placement, passed).map(Arc::<str>::from)
+                view.owner_past_arc(&request.kind, slot_key, &request.placement, passed)
             };
             let here = || placed().as_deref() == Some(self.local_node());
             if !here() {
@@ -690,7 +1123,8 @@ impl Inner {
             let _ = checked.send(());
         }
 
-        let lease = slot.as_ref().filter(|_| kind.leased).map(|(kind, key)| lease_of(kind, key));
+        let lease: Option<Arc<str>> =
+            slot.as_ref().filter(|_| kind.leased).map(|(kind, key)| Arc::from(lease_of(kind, key)));
         let built = async {
             let epoch = match (&self.ownership, &slot, &lease) {
                 (Some(authority), Some(slot), Some(lease)) => {
@@ -717,8 +1151,10 @@ impl Inner {
                                 // not wait out the lock delay with us. Someone may have started the key meanwhile.
                                 gate = None;
                                 sleep(HELD_RETRY).await;
-                                gate = Some(self.gate(slot).lock().await);
-                                if let Some(existing) = self.unique.lock().get(slot).filter(|u| u.live()) {
+                                gate = Some(self.gate(&slot.0, &slot.1).lock().await);
+                                if let Some(existing) =
+                                    kind.state.unique.lock().get(slot.1.as_ref()).filter(|u| u.live())
+                                {
                                     return Err(Ok(placed(existing)));
                                 }
                                 // Left meanwhile: its hand-off missed this start, and a grant now would outlive
@@ -768,9 +1204,14 @@ impl Inner {
 
         // Every keyed actor, or this one's lease, may have been given up while it started, or the node isolated, which
         // sweeps no leased key: it would have been missed.
-        let endpoints: Arc<[Endpoint]> = spawned.endpoints.into();
-        let swept = slot.as_ref().is_some_and(|slot| {
-            let mut unique = self.unique.lock();
+        let endpoints = Endpoints::from_vec(spawned.endpoints);
+        let placement = if Arc::strong_count(&request.placement) == 1 {
+            self.intern_placement(&request.placement)
+        } else {
+            request.placement
+        };
+        let swept = slot.as_ref().is_some_and(|(slot_kind, slot_key)| {
+            let mut unique = kind.state.unique.lock();
             let lapsed = fence.as_ref().is_some_and(|f| !f.is_open());
             let swept = lapsed
                 || self.sweeps_of(kind.leased) != sweeps
@@ -779,7 +1220,7 @@ impl Inner {
             if !swept {
                 // Started past the owner, or the view moved the key on while the lease was waited for and the pass
                 // that would have moved it found nothing: callers would ask an owner this node's renewals keep out.
-                if !self.owns(&self.engine.membership.view(), &slot.0, &slot.1, &request.placement) {
+                if !self.owns(&self.engine.membership.view(), slot_kind, slot_key, &placement) {
                     self.rebalance.notify_one();
                 }
                 let entry = Unique {
@@ -787,47 +1228,138 @@ impl Inner {
                     epoch,
                     lifecycle: spawned.lifecycle.clone(),
                     args: request.args,
-                    placement: request.placement,
+                    placement,
                     handing: false,
-                    counts: kind.counts.clone(),
                 };
-                kind.counts.keys.fetch_add(1, Relaxed);
-                kind.counts.started[handed as usize].fetch_add(1, Relaxed);
+                kind.state.keys.fetch_add(1, Relaxed);
+                kind.state.started[handed as usize].fetch_add(1, Relaxed);
                 // An ended actor not yet cleared out.
-                if let Some(ended) = unique.insert(slot.clone(), entry) {
-                    ended.counts.keys.fetch_sub(1, Relaxed);
+                if unique.insert(slot_key.clone(), entry).is_some() {
+                    kind.state.keys.fetch_sub(1, Relaxed);
                 }
-                self.wake(slot);
+                self.wake(slot_kind, slot_key);
             }
             swept
         });
         if swept {
             spawned.lifecycle.stop();
-        } else if let (Some(lease), Some(epoch)) = (lease, epoch) {
+        } else if let (Some(lease), Some(epoch)) = (&lease, epoch) {
             // Only a lease: a key without one starts wherever it is asked for, and each start would crowd the ring.
-            self.events.record("acquired", lease, format!("epoch {epoch}"));
+            self.events.record("acquired", lease.as_ref(), format!("epoch {epoch}"));
         }
-        let (inner, endpoint, lifecycle, counts, leased) =
-            (self.clone(), endpoints[0].0, spawned.lifecycle, kind.counts.clone(), kind.leased);
-        tokio::spawn(async move {
-            let exit = lifecycle.join().await;
-            let lapsed = !swept && fence.is_some_and(|f| !f.is_open());
-            let own_fault = exit.reason.is_own_failure();
-            if slot.is_some() && own_fault {
-                inner.counters.keyed_failed.fetch_add(1, Relaxed);
+        let flags = (if kind.leased { EXIT_LEASED } else { 0 }) | (if swept { EXIT_SWEPT } else { 0 });
+        let route_endpoints = endpoints.to_arc();
+        Arc::new(KeyedExit {
+            inner: Arc::downgrade(self),
+            lifecycle: spawned.lifecycle,
+            endpoints,
+            slot,
+            lease,
+            state: kind.state.clone(),
+            fence,
+            epoch,
+            sweeps,
+            flags: AtomicU8::new(flags),
+        })
+        .arm();
+        if swept {
+            // Cut off meanwhile: `Isolated`, so that the caller asks the next node.
+            let refusal = if self.isolated.load(Relaxed) { SpawnRefusal::Isolated } else { SpawnRefusal::Ownership };
+            return Err((refusal, "this node stopped its keyed actors during the start".into()));
+        }
+        Ok(Placed { route: route(route_endpoints), epoch, started: true })
+    }
+
+    fn kind_state(&self, kind: &str) -> Option<Arc<KindState>> {
+        self.kinds.read().get(kind).map(|k| k.state.clone())
+    }
+
+    fn vacate_slot_locked(&self, kind: &str, key: &str, endpoint: u64, listed: bool, handed: bool) -> bool {
+        let Some(state) = self.kind_state(kind) else {
+            return !listed;
+        };
+        let mut unique = state.unique.lock();
+        match unique.get(key) {
+            None => !listed,
+            // A newer actor in the slot re-acquired the same lock; releasing would unlock its key. Or the key is
+            // being handed on, which releases it once the new owner has taken it on.
+            Some(held) if held.endpoint() != endpoint || (held.handing && !handed) => false,
+            Some(_) => {
+                if unique.remove(key).is_some() {
+                    state.keys.fetch_sub(1, Relaxed);
+                }
+                self.wake(kind, key);
+                true
             }
-            if let Some(slot) = slot.as_ref().filter(|_| !swept) {
-                // Handed on, or already cleared out by the hand-off: only it vacates the slot before this watcher does.
-                let moved = match inner.unique.lock().get(slot) {
-                    Some(held) if held.endpoint() == endpoint => held.handing,
-                    Some(_) => false,
-                    None => true,
+        }
+    }
+
+    fn remove_lease(&self, lease: &str, epoch: u64) {
+        self.leases.remove_if_epoch(lease, epoch);
+    }
+
+    /// Runs in a small fixed pool of tokio tasks to unregister endpoints, vacate slots, and release leases for exited
+    /// spawned actors without stalling actor worker threads or spawning a task per live actor.
+    pub(crate) async fn exit_worker_loop(self: Arc<Self>) {
+        let mut batch = Vec::with_capacity(64);
+        loop {
+            batch.clear();
+            {
+                let mut q = self.exits.lock();
+                let n = q.len().min(64);
+                batch.extend(q.drain(..n));
+                if !q.is_empty() {
+                    self.exit_notify.notify_one();
+                }
+            }
+            if batch.is_empty() {
+                let notified = self.exit_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let has_work = {
+                    let mut q = self.exits.lock();
+                    let n = q.len().min(64);
+                    batch.extend(q.drain(..n));
+                    if !q.is_empty() {
+                        self.exit_notify.notify_one();
+                    }
+                    !batch.is_empty()
                 };
+                if !has_work {
+                    notified.await;
+                    continue;
+                }
+            }
+            for (job, exit) in batch.drain(..) {
+                self.finish_exit(&job, exit).await;
+            }
+        }
+    }
+
+    async fn finish_exit(self: &Arc<Self>, job: &KeyedExit, exit: axon::Exit) {
+        for &(ep, _, _) in job.endpoints.as_slice() {
+            self.engine.unregister(ep);
+        }
+        let flags = job.flags.load(Relaxed);
+        let leased = flags & EXIT_LEASED != 0;
+        let swept = flags & EXIT_SWEPT != 0;
+        let endpoint = job.endpoints.first_id();
+        let lapsed = !swept && job.fence.as_ref().is_some_and(|f| !f.is_open());
+        let own_fault = exit.reason.is_own_failure();
+        if job.slot.is_some() && own_fault {
+            self.counters.keyed_failed.fetch_add(1, Relaxed);
+        }
+        let Some((kind, key)) = &job.slot else {
+            self.spawned.fetch_sub(1, Relaxed);
+            return;
+        };
+        let record_end = |moved: bool| {
+            if !swept {
                 let why = if own_fault {
                     "failed"
                 } else if lapsed {
                     "lease_lost"
-                } else if inner.sweeps_of(leased) != sweeps {
+                } else if self.sweeps_of(leased) != job.sweeps {
                     "isolated"
                 } else if moved {
                     "moved"
@@ -835,23 +1367,98 @@ impl Inner {
                     "stopped"
                 };
                 let why = KEYED_ENDS.iter().position(|w| *w == why).expect("a name in KEYED_ENDS");
-                counts.ended[why].fetch_add(1, Relaxed);
+                job.state.ended[why].fetch_add(1, Relaxed);
             }
-            inner.spawned.fetch_sub(1, Relaxed);
-            if let Some(slot) = slot
-                && inner.vacate(&slot, endpoint, epoch, !swept, false).await
-                && lapsed
-            {
-                // Its lease ran out or was lost, whether its own turn or the renew loop saw it first.
-                inner.restart_eager([lease_of(&slot.0, &slot.1)]);
+        };
+        // Fast path: uncontended gate combines the `moved` check and slot removal under a single per-kind lock.
+        if let Ok(gate) = self.gate(kind, key).clone().try_lock_owned() {
+            let (moved, release) = {
+                let mut unique = job.state.unique.lock();
+                match unique.get(key.as_ref()) {
+                    None => (true, swept),
+                    Some(held) if held.endpoint() != endpoint => (false, false),
+                    Some(held) if held.handing => (true, false),
+                    Some(_) => {
+                        if unique.remove(key.as_ref()).is_some() {
+                            job.state.keys.fetch_sub(1, Relaxed);
+                        }
+                        self.wake(kind, key);
+                        (false, true)
+                    }
+                }
+            };
+            record_end(moved);
+            self.spawned.fetch_sub(1, Relaxed);
+            if !release {
+                drop(gate);
+                return;
+            }
+            if let (Some(authority), Some(epoch)) = (&self.ownership, job.epoch) {
+                if let Ok(under_way) = self.releasing.clone().try_read_owned() {
+                    let lease = job.lease.clone().unwrap_or_else(|| Arc::from(lease_of(kind, key)));
+                    self.remove_lease(&lease, epoch);
+                    let (authority, patience, inner) = (authority.clone(), self.operation_timeout, self.clone());
+                    let mut release_fut = Box::pin(async move {
+                        let mut call = authority.release(&lease, epoch);
+                        let immediate = std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+                        if immediate.is_pending() {
+                            // Return Pending once so the caller spawns this future before arming the timeout.
+                            let mut yielded = false;
+                            std::future::poll_fn(|_| {
+                                if yielded {
+                                    Poll::Ready(())
+                                } else {
+                                    yielded = true;
+                                    Poll::Pending
+                                }
+                            })
+                            .await;
+                            let _ = timeout(patience, call).await;
+                        }
+                        drop(under_way);
+                        drop(gate);
+                        if lapsed {
+                            inner.restart_eager([lease.to_string()]);
+                        }
+                    });
+                    if std::future::poll_fn(|cx| Poll::Ready(release_fut.as_mut().poll(cx))).await.is_pending() {
+                        self.engine.tokio.spawn(release_fut);
+                    }
+                    return;
+                }
+                let (inner, kind, key) = (self.clone(), kind.clone(), key.clone());
+                self.engine.tokio.spawn(async move {
+                    let lease = lease_of(&kind, &key);
+                    inner.release(Some(&lease), Some(epoch)).await;
+                    drop(gate);
+                    if lapsed {
+                        inner.restart_eager([lease]);
+                    }
+                });
+                return;
+            }
+            drop(gate);
+            if lapsed {
+                self.restart_eager([lease_of(kind, key)]);
+            }
+            return;
+        }
+        // Contended gate: record `ended` and run async `vacate` on its own task so this worker stays unblocked.
+        if !swept {
+            let moved = match job.state.unique.lock().get(key.as_ref()) {
+                Some(held) if held.endpoint() == endpoint => held.handing,
+                Some(_) => false,
+                None => true,
+            };
+            record_end(moved);
+        }
+        self.spawned.fetch_sub(1, Relaxed);
+        let (inner, kind, key, epoch) = (self.clone(), kind.clone(), key.clone(), job.epoch);
+        self.engine.tokio.spawn(async move {
+            if inner.vacate(&kind, &key, endpoint, epoch, !swept, false).await && lapsed {
+                inner.restart_eager([lease_of(&kind, &key)]);
             }
         });
-        if swept {
-            // Cut off meanwhile: `Isolated`, so that the caller asks the next node.
-            let refusal = if self.isolated.load(Relaxed) { SpawnRefusal::Isolated } else { SpawnRefusal::Ownership };
-            return Err((refusal, "this node stopped its keyed actors during the start".into()));
-        }
-        Ok(Placed { route: route(endpoints), epoch, started: true })
     }
 
     /// Frees the slot and the lease of a keyed actor that has ended, once: a move and the exit watcher both call it.
@@ -859,38 +1466,27 @@ impl Inner {
     /// whether it released the lease.
     async fn vacate(
         &self,
-        slot: &(String, String),
+        kind: &str,
+        key: &str,
         endpoint: u64,
         epoch: Option<u64>,
         listed: bool,
         handed: bool,
     ) -> bool {
-        let _gate = self.gate(slot).lock().await;
-        let release = {
-            let mut unique = self.unique.lock();
-            match unique.get(slot) {
-                None => !listed,
-                // A newer actor in the slot re-acquired the same lock; releasing would unlock its key. Or the key is
-                // being handed on, which releases it once the new owner has taken it on.
-                Some(held) if held.endpoint() != endpoint || (held.handing && !handed) => false,
-                Some(_) => {
-                    if let Some(ended) = unique.remove(slot) {
-                        ended.counts.keys.fetch_sub(1, Relaxed);
-                    }
-                    self.wake(slot);
-                    true
-                }
-            }
-        };
+        let _gate = self.gate(kind, key).lock().await;
+        let release = self.vacate_slot_locked(kind, key, endpoint, listed, handed);
         if release {
-            self.release(Some(&lease_of(&slot.0, &slot.1)), epoch).await;
+            self.release(Some(&lease_of(kind, key)), epoch).await;
         }
         release
     }
 
-    /// Wakes the watches held here on `slot`.
-    fn wake(&self, slot: &(String, String)) {
-        if let Some(watches) = self.watches.lock().get(slot) {
+    /// Wakes the watches held here on `(kind, key)`.
+    fn wake(&self, kind: &str, key: &str) {
+        if self.watch_count.load(SeqCst) == 0 {
+            return;
+        }
+        if let Some(watches) = self.watches.lock().get(kind).and_then(|m| m.get(key)) {
             watches.notify_waiters();
         }
     }
@@ -899,15 +1495,26 @@ impl Inner {
     /// or when `hold` has passed. An actor on its way out, its lease lost or its key moving, runs nothing for it.
     async fn watch_slot(&self, slot: &(String, String), seen: u64, hold: Duration) -> (u64, Option<u64>) {
         let deadline = Instant::now() + hold;
-        let wake = self.watches.lock().entry(slot.clone()).or_default().clone();
+        let wake = {
+            let mut watches = self.watches.lock();
+            self.watch_count.fetch_add(1, SeqCst);
+            watches
+                .entry(Arc::from(slot.0.as_str()))
+                .or_default()
+                .entry(Arc::from(slot.1.as_str()))
+                .or_default()
+                .clone()
+        };
         let lease = lease_of(&slot.0, &slot.1);
         let now = loop {
             let mut changed = std::pin::pin!(wake.notified());
             changed.as_mut().enable();
             // The slot before the lease: `lose` gives the lease up before it stops the actor.
-            let now = self.unique.lock().get(slot).filter(|u| u.live()).map(|u| (u.endpoint(), u.epoch));
+            let now = self.kind_state(&slot.0).and_then(|s| {
+                s.unique.lock().get(slot.1.as_str()).filter(|u| u.live()).map(|u| (u.endpoint(), u.epoch))
+            });
             // Past its deadline a lease is lost, whether or not a late renew loop has taken it out yet.
-            let held = self.leases.lock().get(&lease).filter(|l| l.until > Instant::now()).map(|l| l.epoch);
+            let held = self.leases.get_if_valid(&lease, Instant::now());
             let now = now.filter(|(_, epoch)| epoch.is_none() || *epoch == held).unwrap_or((0, None));
             if now.0 != seen || timeout_at(deadline, changed).await.is_err() {
                 break now;
@@ -915,28 +1522,21 @@ impl Inner {
         };
         // The map and this watch hold it, and no other: it is the key's last watch here.
         let mut watches = self.watches.lock();
-        if Arc::strong_count(&wake) == 2 {
-            watches.remove(slot);
+        if Arc::strong_count(&wake) == 2
+            && let Some(keys) = watches.get_mut(slot.0.as_str())
+        {
+            keys.remove(slot.1.as_str());
+            if keys.is_empty() {
+                watches.remove(slot.0.as_str());
+            }
         }
+        self.watch_count.fetch_sub(1, SeqCst);
         now
     }
 
     /// The fence of `lease` at `epoch`, which the authority just granted to an acquire sent at `asked`.
-    fn hold(&self, lease: &str, epoch: u64, asked: Instant, clock: &axon::Clock) -> Result<Fence, OwnershipError> {
-        // Both at once, as `lose` changes them: between two looks it can take the entry out and note it lost after.
-        let (mut leases, lost) = (self.leases.lock(), self.lost.lock());
-        // Given up here and not yet released: the authority answered from the hold that lapsed.
-        if lost.get(lease) == Some(&epoch) {
-            return Err(OwnershipError::Held(None));
-        }
-        // Taken again before it was released: the answer came from the hold the renewals extend.
-        if let Some(held) = leases.get(lease).filter(|held| held.epoch == epoch) {
-            return Ok(held.fence.clone());
-        }
-        let (until, granted) = (asked + self.lease_grace, Instant::now());
-        let fence = Fence::new(clock, until.saturating_duration_since(granted));
-        leases.insert(lease.to_owned(), Lease { epoch, fence: fence.clone(), until, granted });
-        Ok(fence)
+    fn hold(&self, lease: &Arc<str>, epoch: u64, asked: Instant, clock: &axon::Clock) -> Result<Fence, OwnershipError> {
+        self.leases.hold(lease, epoch, asked, self.lease_grace, clock)
     }
 
     async fn release(&self, lease: Option<&str>, epoch: Option<u64>) {
@@ -944,15 +1544,7 @@ impl Inner {
             // Taken while the map still lists the lease, so `release_all` finds it in one or the other, whenever a
             // caller cut short (as a leave out of time cuts its hand-offs) stops here.
             let under_way = self.releasing.clone().read_owned().await;
-            {
-                let (mut leases, mut lost) = (self.leases.lock(), self.lost.lock());
-                if leases.get(lease).is_some_and(|l| l.epoch == epoch) {
-                    leases.remove(lease);
-                }
-                if lost.get(lease) == Some(&epoch) {
-                    lost.remove(lease);
-                }
-            }
+            self.remove_lease(lease, epoch);
             // In a task of its own, which such a cut does not reach. The key's next owner waits for it.
             let (authority, lease, patience) = (authority.clone(), lease.to_owned(), self.operation_timeout);
             let release = async move {
@@ -970,6 +1562,28 @@ impl Inner {
             return placed.ok_or_else(|| self.refused(SpawnRefusal::Failed, "malformed spawn reply".into()));
         }
         self.counters.spawn_requests.fetch_add(1, Relaxed);
+        // Fast path: an already-live local keyed actor needs no gate, no clone, and no detached task.
+        if let Some(key) = &request.key {
+            if !self.engine.open.load(Relaxed) || self.system.upgrade().is_none() {
+                return Err(self.refused(SpawnRefusal::Leaving, String::new()));
+            }
+            let Some((protocol, state)) = self.kinds.read().get(&request.kind).map(|k| (k.protocol, k.state.clone()))
+            else {
+                return Err(self.refused(SpawnRefusal::UnknownKind, String::new()));
+            };
+            let placed = state.unique.lock().get(key.as_str()).filter(|u| u.live()).map(|u| Placed {
+                route: Route {
+                    incarnation: self.engine.local.identity.incarnation,
+                    protocol,
+                    endpoints: u.endpoints.to_arc(),
+                },
+                epoch: u.epoch,
+                started: false,
+            });
+            if let Some(placed) = placed {
+                return Ok(placed);
+            }
+        }
         // A caller that gives up must not leave a start half done, with its reservation, lease and slot.
         let (inner, caller, request) = (self.clone(), self.engine.local.identity.clone(), request.clone());
         let start = tokio::spawn(async move { inner.spawn_local(request, caller, None).await });
@@ -1034,7 +1648,7 @@ impl Inner {
     /// until the owner has taken the request on, looked up again after each refusal, or `operation_timeout` passed:
     /// should this node crash meanwhile, the key is still listed as its, for an eager kind's survivors to restart. The
     /// owner's start waits out the lease meanwhile, as it would a crashed holder's.
-    async fn respawn(self: &Arc<Self>, slot: (String, String), entry: Unique) {
+    async fn respawn(self: &Arc<Self>, slot: (Arc<str>, Arc<str>), entry: Unique) {
         let (mut until, mut asked) = (None, None);
         loop {
             // Taken before the owner is picked, and given back between tries: a big join queues here, and the view
@@ -1042,7 +1656,8 @@ impl Inner {
             let turn = self.respawns.acquire().await.expect("never closed");
             let Some(owner) = self.owner(&slot.0, &slot.1, &entry.placement) else { break };
             let deadline = *until.get_or_insert_with(|| Instant::now() + self.operation_timeout);
-            let request = SpawnRequest::new(&slot.0, Some(slot.1.clone()), entry.placement.clone(), entry.args.clone());
+            let request =
+                SpawnRequest::new(&slot.0, Some(slot.1.to_string()), entry.placement.clone(), entry.args.clone());
             let taken = if *owner != *self.local_node() {
                 self.call_spawn(owner.clone(), HANDOFF, &request).await.map(drop)
             } else if self.engine.open.load(Relaxed) {
@@ -1071,7 +1686,7 @@ impl Inner {
             self.events.record(kind, subject.as_str(), format!("to {owner}{}", epoch_suffix(entry.epoch)));
             counter.fetch_add(1, Relaxed);
         }
-        self.vacate(&slot, entry.endpoint(), entry.epoch, true, true).await;
+        self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
         // No node took it: it waits for a caller, or starts again from here if its kind is eager.
         if !moved {
             self.restart_eager([subject]);
@@ -1082,15 +1697,19 @@ impl Inner {
     /// until then, so waiting for the slowest drain would keep the others' keys down. The eager keys still to start
     /// again here go to their owners too.
     pub(crate) fn hand_off(self: &Arc<Self>) {
+        let kinds: Vec<Arc<Kind>> = self.kinds.read().values().cloned().collect();
         {
-            let (mut unique, mut handing) = (self.unique.lock(), self.handoff.lock());
-            for (slot, entry) in unique.iter_mut() {
-                entry.handing = true;
-                let (inner, slot, entry) = (self.clone(), slot.clone(), entry.clone());
-                handing.spawn(async move {
-                    entry.lifecycle.join().await;
-                    inner.respawn(slot, entry).await;
-                });
+            let mut handing = self.handoff.lock();
+            for kind in &kinds {
+                let mut unique = kind.state.unique.lock();
+                for (key, entry) in unique.iter_mut() {
+                    entry.handing = true;
+                    let (inner, slot, entry) = (self.clone(), (kind.name.clone(), key.clone()), entry.clone());
+                    handing.spawn(async move {
+                        entry.lifecycle.join().await;
+                        inner.respawn(slot, entry).await;
+                    });
+                }
             }
         }
         self.restart_eager([]);
@@ -1099,7 +1718,7 @@ impl Inner {
     /// Releases every lease still held: those of hand-offs a leave cut short, with their fences shut. Returns once the
     /// releases already under way have ended too, so the authority closes after every one.
     pub(crate) async fn release_all(self: &Arc<Self>) {
-        let held: Vec<_> = self.leases.lock().iter().map(|(name, lease)| (name.clone(), lease.epoch)).collect();
+        let held = self.leases.snapshot_epochs();
         let mut releases = JoinSet::new();
         for (name, epoch) in held {
             let inner = self.clone();
@@ -1179,11 +1798,12 @@ impl Inner {
     /// reach while `listed`. A key another node holds runs there; a lapsed lease someone took again is theirs.
     async fn restart_due(self: &Arc<Self>, name: &str, why: &str, listed: bool) -> bool {
         let Some((kind, key)) = slot_of(name) else { return false };
-        let Some((args, placement)) = self.kinds.read().get(kind).and_then(|k| k.eager.clone()) else {
+        let Some((args, placement, state)) =
+            self.kinds.read().get(kind).and_then(|k| k.eager.clone().map(|(a, p)| (a, p, k.state.clone())))
+        else {
             return false;
         };
-        let slot = (kind.to_owned(), key.to_owned());
-        if self.unique.lock().get(&slot).is_some_and(|u| u.live() && !u.handing) {
+        if state.unique.lock().get(key).is_some_and(|u| u.live() && !u.handing) {
             return false;
         }
         let _turn = self.respawns.acquire().await.expect("never closed");
@@ -1406,17 +2026,26 @@ impl Inner {
             last = view.clone();
             // Few placements are shared by many keys, so the candidates of each are worked out once a pass, and
             // the hashing is done without the lock every keyed start on this node needs.
-            let mut known: Vec<(String, Placement, Vec<_>)> = Vec::new();
+            let mut known: Vec<(Arc<str>, Arc<Placement>, Vec<_>)> = Vec::new();
             let mut hosted = Vec::new();
-            for (slot, entry) in self.unique.lock().iter() {
-                let same = |k: &(String, Placement, Vec<_>)| k.0 == slot.0 && k.1 == entry.placement;
-                let at = known.iter().position(same).unwrap_or_else(|| {
-                    known.push((slot.0.clone(), entry.placement.clone(), entry.placement.candidates(&view, &slot.0)));
-                    known.len() - 1
-                });
-                hosted.push((slot.clone(), at));
+            let kinds: Vec<Arc<Kind>> = self.kinds.read().values().cloned().collect();
+            for kind in &kinds {
+                for (key, entry) in kind.state.unique.lock().iter() {
+                    let same = |k: &(Arc<str>, Arc<Placement>, Vec<_>)| {
+                        k.0 == kind.name && (Arc::ptr_eq(&k.1, &entry.placement) || k.1 == entry.placement)
+                    };
+                    let at = known.iter().position(same).unwrap_or_else(|| {
+                        known.push((
+                            kind.name.clone(),
+                            entry.placement.clone(),
+                            entry.placement.candidates(&view, &kind.name),
+                        ));
+                        known.len() - 1
+                    });
+                    hosted.push(((kind.name.clone(), key.clone()), at));
+                }
             }
-            let mut elsewhere: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+            let mut elsewhere: BTreeMap<&str, Vec<SlotKey>> = BTreeMap::new();
             for (slot, at) in hosted {
                 let owner = rendezvous(&slot.0, &slot.1, &known[at].2).map(|m| m.record.id.as_str());
                 if let Some(owner) = owner.filter(|o| *o != self.local_node()) {
@@ -1443,9 +2072,11 @@ impl Inner {
                     let (slots, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(|(kind, _)| takes(kind) != 0);
                     let taken = kept.is_empty();
                     let moved: Vec<_> = {
-                        let mut unique = this.unique.lock();
-                        let hand = |slot| {
-                            let entry = unique.get_mut(&slot)?;
+                        let kinds = this.kinds.read();
+                        let hand = |slot: SlotKey| {
+                            let state = &kinds.get(slot.0.as_ref())?.state;
+                            let mut unique = state.unique.lock();
+                            let entry = unique.get_mut(slot.1.as_ref())?;
                             entry.handing = true;
                             Some((slot, entry.clone()))
                         };
@@ -1542,7 +2173,7 @@ impl Inner {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let first = self.leases.lock().values().map(|l| l.until).min();
+            let first = self.leases.min_until();
             let renew = tokio::select! {
                 _ = tick.tick() => first.is_some(),
                 _ = sleep_until(first.unwrap_or_else(Instant::now)), if first.is_some() => false,
@@ -1556,7 +2187,7 @@ impl Inner {
                 let mut renewal = std::pin::pin!(timeout(self.operation_timeout, authority.renew()));
                 // Keys come due on their own deadlines while the answer is out, and only those stop.
                 let renewed = loop {
-                    let due = self.leases.lock().values().map(|l| l.until).min();
+                    let due = self.leases.min_until();
                     tokio::select! {
                         renewed = &mut renewal => break renewed.ok(),
                         _ = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
@@ -1564,30 +2195,13 @@ impl Inner {
                         }
                     }
                 };
-                let (mut leases, now) = (self.leases.lock(), Instant::now());
+                let now = Instant::now();
                 match renewed {
                     Some(Ok(failed)) => {
-                        let failed: HashMap<&str, bool> =
-                            failed.iter().map(|(name, e)| (name.as_str(), *e == OwnershipError::Lost)).collect();
-                        for (name, lease) in leases.iter_mut() {
-                            match failed.get(name.as_str()) {
-                                None if lease.granted < sent
-                                    && sent < lease.until
-                                    && lease.until < sent + self.lease_grace =>
-                                {
-                                    lease.until = sent + self.lease_grace;
-                                    lease.fence.hold_for(lease.until.saturating_duration_since(now));
-                                }
-                                Some(true) if lease.granted < sent => {
-                                    lease.until = now;
-                                    lost = true;
-                                }
-                                _ => {}
-                            }
-                        }
+                        lost = self.leases.renew_ok(sent, now, self.lease_grace, &failed);
                     }
                     Some(Err(OwnershipError::Lost)) => {
-                        leases.values_mut().filter(|lease| lease.granted < sent).for_each(|lease| lease.until = now);
+                        self.leases.renew_lost_all(sent, now);
                         lost = true;
                     }
                     _ => {}
@@ -1604,27 +2218,99 @@ impl Inner {
     /// them start again without a caller once their actors have ended.
     fn lose(&self) {
         let now = Instant::now();
-        let gone: Vec<_> = {
-            let (mut leases, mut lost) = (self.leases.lock(), self.lost.lock());
-            let gone: Vec<_> = leases.extract_if(.., |_, lease| lease.until <= now).collect();
-            lost.extend(gone.iter().map(|(name, lease)| (name.clone(), lease.epoch)));
-            gone
-        };
+        let gone = self.leases.extract_expired(now);
+        if gone.is_empty() {
+            return;
+        }
         // Fenced before `unique` is looked at: a start in flight either sees its fence shut or is found here.
         gone.iter().for_each(|(_, lease)| lease.fence.hold_for(Duration::ZERO));
-        gone.iter()
-            .for_each(|(name, lease)| self.events.record("lease_lost", name.clone(), format!("epoch {}", lease.epoch)));
+        gone.iter().for_each(|(name, lease)| {
+            self.events.record("lease_lost", name.as_ref(), format!("epoch {}", lease.epoch))
+        });
         self.counters.leases_lost.fetch_add(gone.len() as u64, Relaxed);
-        let unique = self.unique.lock();
+        let kinds = self.kinds.read();
         for (name, lease) in gone {
-            let Some(slot) = slot_of(&name).map(|(kind, key)| (kind.to_owned(), key.to_owned())) else {
+            let Some((kind, key)) = slot_of(&name) else {
                 continue;
             };
-            if let Some(held) = unique.get(&slot).filter(|u| u.epoch == Some(lease.epoch)) {
+            if let Some(k) = kinds.get(kind)
+                && let Some(held) = k.state.unique.lock().get(key).filter(|u| u.epoch == Some(lease.epoch))
+            {
                 held.lifecycle.stop();
-                self.wake(&slot);
+                self.wake(kind, key);
             }
         }
+    }
+}
+
+const EXIT_LEASED: u8 = 1;
+const EXIT_SWEPT: u8 = 2;
+const EXIT_DONE: u8 = 4;
+
+/// Observes a spawned actor's exit via `std::task::Wake`, enqueueing cleanup onto the cluster's exit workers without
+/// pinning a permanent tokio task per live actor.
+pub(crate) struct KeyedExit {
+    inner: std::sync::Weak<Inner>,
+    lifecycle: LifecycleHandle,
+    endpoints: Endpoints,
+    slot: Option<SlotKey>,
+    lease: Option<Arc<str>>,
+    state: Arc<KindState>,
+    fence: Option<Fence>,
+    epoch: Option<u64>,
+    sweeps: u64,
+    flags: AtomicU8,
+}
+
+impl KeyedExit {
+    fn arm(self: Arc<Self>) {
+        if self.flags.load(Relaxed) & EXIT_DONE != 0 {
+            return;
+        }
+        let waker = std::task::Waker::from(self.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut join = self.lifecycle.join();
+        if let Poll::Ready(exit) = Pin::new(&mut join).poll(&mut cx) {
+            if self.flags.fetch_or(EXIT_DONE, Relaxed) & EXIT_DONE != 0 {
+                return;
+            }
+            let Some(inner) = self.inner.upgrade() else {
+                return;
+            };
+            if inner.engine.is_closed() {
+                for &(ep, _, _) in self.endpoints.as_slice() {
+                    inner.engine.unregister(ep);
+                }
+                inner.spawned.fetch_sub(1, Relaxed);
+                return;
+            }
+            let notify = {
+                let mut q = inner.exits.lock();
+                if inner.engine.is_closed() {
+                    for &(ep, _, _) in self.endpoints.as_slice() {
+                        inner.engine.unregister(ep);
+                    }
+                    inner.spawned.fetch_sub(1, Relaxed);
+                    return;
+                }
+                let was_empty = q.is_empty();
+                q.push_back((self, exit));
+                was_empty
+            };
+            if notify {
+                inner.exit_notify.notify_one();
+            }
+        }
+    }
+}
+
+impl std::task::Wake for KeyedExit {
+    fn wake(self: Arc<Self>) {
+        self.arm();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.clone().arm();
     }
 }
 
@@ -1746,31 +2432,51 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
             ));
         }
         let leased = wants_lease && inner.ownership.is_some();
+        let kind_name: Arc<str> = Arc::from(kind);
+        let eager = eager.map(|(args, placement)| (args, inner.intern_placement(&placement)));
         let build = Arc::new(build);
+        let factory_name = kind_name.clone();
         let factory: Factory = Box::new(move |system, inner, context, fence, args| {
             let built = catch_unwind(AssertUnwindSafe(|| build(&context, args.clone())));
-            let (build, policy, mailbox, schemas) = (build.clone(), policy.clone(), mailbox.clone(), schemas.clone());
+            let (build, policy, mailbox, schemas, name) =
+                (build.clone(), policy.clone(), mailbox.clone(), schemas.clone(), factory_name.clone());
             Box::pin(async move {
                 let failed = |e: String| (SpawnRefusal::Failed, e);
                 let actor = built.unwrap_or_else(|_| Err("factory panicked".into())).map_err(failed)?;
-                let name: Arc<str> = context.kind.as_str().into();
                 // The rule `ActorBuilder::name` checks: a key that cannot make a name runs unnamed rather than fail.
                 let named = (context.key.as_ref().map(|key| lease_of(&context.kind, key)))
                     .filter(|n| axon::valid_text(n, axon::MAX_NAME));
-                // An actor that cannot serve each schema stops.
-                let spawned = |exposed: Result<_, ClusterError>, lifecycle: &LifecycleHandle| -> Result<_, (_, _)> {
-                    let endpoints = exposed.inspect_err(|_| lifecycle.stop()).map_err(|e| failed(e.to_string()))?;
+                // An actor that cannot serve each schema stops and drops any endpoints already registered.
+                fn expose_all<M>(
+                    inner: &Inner,
+                    schemas: &[Schema<M>],
+                    lifecycle: &LifecycleHandle,
+                    mut register: impl FnMut(&Schema<M>) -> Result<u64, ClusterError>,
+                ) -> Result<Spawned, (SpawnRefusal, String)> {
+                    let mut endpoints = Vec::with_capacity(schemas.len());
+                    for s in schemas {
+                        match register(s) {
+                            Ok(ep) => endpoints.push((ep, s.schema, s.lane)),
+                            Err(e) => {
+                                for (ep, _, _) in endpoints {
+                                    inner.engine.unregister(ep);
+                                }
+                                lifecycle.stop();
+                                return Err((SpawnRefusal::Failed, e.to_string()));
+                            }
+                        }
+                    }
                     Ok(Spawned { endpoints, lifecycle: lifecycle.clone() })
-                };
+                }
                 let Some(policy) = policy else {
                     let handle = shaped(system.spawn(actor), named, execution, mailbox, idle, fence).start();
                     let handle = handle.map_err(start_refused)?;
                     // One past the start timeout would hold its name with nothing to stop it.
                     let ready = handle.ready().await.inspect_err(|_| handle.lifecycle.stop());
                     ready.map_err(|e| failed(e.to_string()))?;
-                    let exposed = (schemas.iter())
-                        .map(|s| Ok((inner.expose(&handle, *s, name.clone(), false)?, s.schema, s.lane)));
-                    return spawned(exposed.collect(), &handle.lifecycle);
+                    return expose_all(&inner, &schemas, &handle.lifecycle, |s| {
+                        inner.expose(&handle, *s, name.clone(), false, false)
+                    });
                 };
                 // A factory that fails on a restart panics, so the supervisor escalates and the lease is released.
                 let (mut first, mut context, starts) = (Some(actor), context, inner.starts.clone());
@@ -1786,9 +2492,9 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
                 // A start that fails is the policy's to retry, so there is nothing to wait for here.
                 let spawn = shaped(system.supervise(rebuild), named, execution, mailbox, idle, fence).policy(policy);
                 let handle = spawn.start_supervised().map_err(start_refused)?;
-                let exposed = (schemas.iter())
-                    .map(|s| Ok((inner.expose_supervised(&handle, *s, name.clone(), false)?, s.schema, s.lane)));
-                spawned(exposed.collect(), &handle.lifecycle)
+                expose_all(&inner, &schemas, &handle.lifecycle, |s| {
+                    inner.expose_supervised(&handle, *s, name.clone(), false, false)
+                })
             })
         });
         {
@@ -1805,8 +2511,8 @@ impl<P: ActorProtocol> KindBuilder<'_, P> {
                 return Err(ClusterError::Config("too many kinds to advertise"));
             }
             inner.record.lock().metadata.insert(KINDS.into(), advertised_all);
-            let counts = kinds.get(kind).map_or_else(Default::default, |k| k.counts.clone());
-            let entry = Kind { protocol: P::ID, schemas: advertised, factory, eager, leased, counts };
+            let state = kinds.get(kind).map_or_else(Default::default, |k| k.state.clone());
+            let entry = Kind { name: kind_name, protocol: P::ID, schemas: advertised, factory, eager, leased, state };
             kinds.insert(kind.to_owned(), Arc::new(entry));
         }
         if eager_kind {
@@ -1836,14 +2542,9 @@ fn walks_past(error: &ClusterError) -> bool {
 
 /// A node that does not serve the caller's `schema` of `kind` would start an actor the caller cannot reach.
 fn serves(view: &View, node: &str, kind: &str, schema: Option<u16>) -> Result<(), ClusterError> {
-    let mut served = view.get(node).and_then(|m| m.record.kind_schemas(kind)).unwrap_or_default();
-    match schema {
-        Some(wanted) if !served.is_empty() && !served.contains(&wanted) => {
-            served.sort_unstable();
-            Err(ClusterError::SchemaMismatch { wanted, served })
-        }
-        _ => Ok(()),
-    }
+    let Some(wanted) = schema else { return Ok(()) };
+    let Some(member) = view.get(node) else { return Ok(()) };
+    member.record.serves_schema(kind, wanted).map_err(|served| ClusterError::SchemaMismatch { wanted, served })
 }
 
 /// The lease's fence goes last: it is the one fence a keyed actor must answer to.
@@ -1891,7 +2592,7 @@ impl Cluster {
         kind: &str,
         args: Bytes,
     ) -> Result<RemoteRef<P>, ClusterError> {
-        let request = SpawnRequest::new(kind, None, Placement::default(), args);
+        let request = SpawnRequest::new(kind, None, self.0.intern_placement(&Placement::default()), args);
         self.place(node.into(), request).await
     }
 
@@ -1903,7 +2604,7 @@ impl Cluster {
         placement: &Placement,
     ) -> Result<RemoteRef<P>, ClusterError> {
         let node = self.0.choose(kind, placement).await?;
-        self.place(node, SpawnRequest::new(kind, None, placement.clone(), args)).await
+        self.place(node, SpawnRequest::new(kind, None, self.0.intern_placement(placement), args)).await
     }
 
     /// The one actor of `kind` for `key`, started on its owner node if it is not running.
@@ -1923,7 +2624,7 @@ impl Cluster {
         args: Bytes,
         placement: &Placement,
     ) -> Result<RemoteRef<P>, ClusterError> {
-        let request = SpawnRequest::new(kind, Some(key.to_owned()), placement.clone(), args);
+        let request = SpawnRequest::new(kind, Some(key.to_owned()), self.0.intern_placement(placement), args);
         self.remote(self.0.place_keyed(request, (P::ID != 0).then_some(P::SCHEMA), Follow::Held).await?)
     }
 
@@ -1963,30 +2664,44 @@ impl Cluster {
     /// The kinds registered here, the first `limit` keys here in kind and key order, and how many there are. A key
     /// is here from its start until its actor has ended, stopping included. Read from memory, no I/O.
     pub fn hosted(&self, limit: usize) -> Hosted {
-        let kind = |(kind, k): (&String, &Arc<Kind>)| {
-            let c = &k.counts;
-            HostedKind {
+        let kinds_map = self.0.kinds.read();
+        let mut kinds = Vec::with_capacity(kinds_map.len());
+        let mut keys = Vec::with_capacity(limit.min(64));
+        let mut total = 0usize;
+        for (kind, k) in kinds_map.iter() {
+            let s = &k.state;
+            let count = if keys.len() < limit {
+                let unique = s.unique.lock();
+                let need = limit - keys.len();
+                keys.extend(unique.iter().take(need).map(|(key, u)| hosted_key(kind, key, u)));
+                unique.len()
+            } else {
+                s.keys.load(Relaxed)
+            };
+            total += count;
+            kinds.push(HostedKind {
                 kind: kind.clone(),
                 eager: k.eager.is_some(),
-                count: c.keys.load(Relaxed),
-                started: std::array::from_fn(|i| c.started[i].load(Relaxed)),
-                ended: std::array::from_fn(|i| c.ended[i].load(Relaxed)),
-            }
-        };
-        let kinds = self.0.kinds.read().iter().map(kind).collect();
-        let unique = self.0.unique.lock();
-        let keys = unique.iter().take(limit);
-        Hosted { kinds, keys: keys.map(hosted_key).collect(), total: unique.len() }
+                count: s.keys.load(Relaxed),
+                started: std::array::from_fn(|i| s.started[i].load(Relaxed)),
+                ended: std::array::from_fn(|i| s.ended[i].load(Relaxed)),
+            });
+        }
+        Hosted { kinds, keys, total }
     }
 
     /// The keys of `kind` here that start with `prefix`, in key order from `from` on (`from` itself included), at most
     /// `limit`, and whether more follow. A range read under the lock each keyed start takes: O(log n + limit).
     pub fn hosted_keys(&self, kind: &str, prefix: &str, from: Option<&str>, limit: usize) -> (Vec<HostedKey>, bool) {
         let start = from.filter(|from| *from > prefix).unwrap_or(prefix);
-        let unique = self.0.unique.lock();
-        let mut keys = (unique.range((kind.to_owned(), start.to_owned())..))
-            .take_while(|((k, key), _)| k == kind && key.starts_with(prefix))
-            .map(hosted_key);
+        let Some(state) = self.0.kind_state(kind) else {
+            return (Vec::new(), false);
+        };
+        let unique = state.unique.lock();
+        let mut keys = unique
+            .range::<str, _>((std::ops::Bound::Included(start), std::ops::Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(key, u)| hosted_key(kind, key, u));
         let page = keys.by_ref().take(limit).collect();
         (page, keys.next().is_some())
     }
@@ -2028,8 +2743,8 @@ pub struct HostedKind {
     pub ended: [u64; KEYED_ENDS.len()],
 }
 
-fn hosted_key(((kind, key), u): (&(String, String), &Unique)) -> HostedKey {
-    HostedKey { kind: kind.clone(), key: key.clone(), epoch: u.epoch }
+fn hosted_key(kind: &str, key: &str, u: &Unique) -> HostedKey {
+    HostedKey { kind: kind.to_owned(), key: key.to_owned(), epoch: u.epoch }
 }
 
 /// A key here, under the lease epoch it started with; `None` without an ownership authority.
@@ -2181,14 +2896,14 @@ mod tests {
             let request = SpawnRequest {
                 kind: "session".into(),
                 key,
-                placement: placement.clone(),
+                placement: Arc::new(placement.clone()),
                 passed,
                 args: Bytes::from_static(b"args"),
             };
             let wire = request.encode();
             let back = SpawnRequest::decode(wire.clone()).unwrap();
             assert_eq!(
-                (&back.kind, &back.key, &back.placement, &back.passed, &back.args),
+                (&back.kind, &back.key, &*back.placement, &back.passed, &back.args),
                 (&request.kind, &request.key, &placement, &request.passed, &request.args)
             );
             // Everything before the args is needed: any shorter body is refused.
@@ -2201,7 +2916,7 @@ mod tests {
             assert_eq!(BytesMut::from(args).capacity(), 4, "the args pin the frame's read buffer");
         }
         // The bytes a peer reads. When this fails you changed them: bump `axon_net::VERSIONS`.
-        let placement = Placement { required: labels(&[("z", "a")]), ..Default::default() };
+        let placement = Arc::new(Placement { required: labels(&[("z", "a")]), ..Default::default() });
         let (key, passed, args) = (Some("7".into()), vec!["p".into()], Bytes::from_static(b"x"));
         let request = SpawnRequest { kind: "k".into(), key, placement, passed, args };
         assert_eq!(axon_net::VERSIONS, 8..=8, "the wire version moved: re-pin the bytes below");
@@ -2255,7 +2970,7 @@ mod tests {
         let cfg = crate::ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport, crate::MemoryDiscovery::new());
         let system = ActorSystem::builder().build().unwrap();
         let cluster = Cluster::start(&system, cfg).await.unwrap();
-        let (inner, clock, name) = (&cluster.0, system.clock(), "k/x");
+        let (inner, clock, name) = (&cluster.0, system.clock(), Arc::<str>::from("k/x"));
         const ROUNDS: usize = 20_000;
         let (go, done, fresh) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
         let started = parking_lot::Mutex::new(None);
@@ -2276,23 +2991,29 @@ mod tests {
                 }
             });
             s.spawn(|| {
+                let name = name.clone();
                 for round in 1..=ROUNDS {
                     wait(&go, round);
-                    *started.lock() = inner.hold(name, round as u64, Instant::now(), clock).ok();
+                    *started.lock() = inner.hold(&name, round as u64, Instant::now(), clock).ok();
                     done.fetch_add(1, SeqCst);
                 }
             });
             for round in 1..=ROUNDS {
                 let (until, epoch) = (Instant::now(), round as u64);
-                let lease = Lease { epoch, fence: Fence::new(clock, Duration::from_secs(60)), until, granted: until };
-                inner.leases.lock().insert(name.into(), lease);
+                let lease = Lease {
+                    epoch,
+                    fence: Fence::new(clock, Duration::from_secs(60)),
+                    until,
+                    fence_until: until,
+                    granted: until,
+                };
+                inner.leases.insert(name.clone(), lease);
                 go.store(round, SeqCst);
                 wait(&done, 2 * round);
                 if started.lock().take().is_some_and(|fence| fence.is_open()) {
                     fresh.fetch_add(1, SeqCst);
                 }
-                inner.leases.lock().clear();
-                inner.lost.lock().clear();
+                inner.leases.clear();
             }
         });
         assert_eq!(fresh.load(SeqCst), 0, "of {ROUNDS} starts racing lose(), these fenced the lost epoch anew");

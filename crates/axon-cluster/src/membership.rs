@@ -1,7 +1,7 @@
 //! The local view of the cluster: the discovery snapshot plus this node's own reachability
 //! observations. It is observer-local, never a consensus view.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -61,10 +61,6 @@ impl View {
     pub(crate) fn admitted(&self, placement: &Placement) -> impl Iterator<Item = &Member> {
         self.members.iter().filter(|m| m.available() && placement.admits(&m.record))
     }
-
-    fn admitted_ids(&self, placement: &Placement) -> impl Iterator<Item = Arc<str>> {
-        self.admitted(placement).map(|m| m.record.id.as_str().into())
-    }
 }
 
 /// The live set of the available nodes that carry every label a placement requires, from
@@ -94,17 +90,15 @@ impl Nodes {
 
     /// The members, in id order.
     pub fn ids(&self) -> Vec<Arc<str>> {
-        self.view().map(|view| view.admitted_ids(&self.placement).collect()).unwrap_or_default()
+        self.view().map(|view| view.admitted_cached(&self.placement).to_vec()).unwrap_or_default()
     }
 
     /// The members ranked for `key` by rendezvous hashing, first choice first: the same on every node with the same
     /// view, and a member leaving moves only the keys it led.
     pub fn order(&self, key: &str) -> Vec<Arc<str>> {
         let Some(view) = self.view() else { return Vec::new() };
-        crate::placement::order(key, view.admitted(&self.placement).map(|m| m.record.id.as_str()))
-            .into_iter()
-            .map(Arc::from)
-            .collect()
+        let admitted = view.admitted_cached(&self.placement);
+        crate::placement::order_arcs(key, &admitted)
     }
 
     /// `Joined` for each member now, in id order, then each change as the view moves: `Left` for each node gone, then
@@ -114,7 +108,7 @@ impl Nodes {
         NodeChanges {
             events: self.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
             placement: self.placement.clone(),
-            reported: BTreeSet::new(),
+            reported: Vec::new(),
             pending: VecDeque::new(),
         }
     }
@@ -124,7 +118,8 @@ impl Nodes {
 pub struct NodeChanges {
     events: Option<MembershipSubscription>,
     placement: Placement,
-    reported: BTreeSet<Arc<str>>,
+    /// Sorted by node id.
+    reported: Vec<Arc<str>>,
     /// One view's difference to what was reported, at most twice `max_nodes`.
     pending: VecDeque<NodeChange>,
 }
@@ -135,11 +130,36 @@ impl NodeChanges {
     }
 
     fn diff(&mut self, view: &View) {
-        let now: BTreeSet<Arc<str>> = view.admitted_ids(&self.placement).collect();
-        let left = self.reported.difference(&now).cloned().map(NodeChange::Left);
-        let joined = now.difference(&self.reported).cloned().map(NodeChange::Joined);
-        self.pending.extend(left.chain(joined));
-        self.reported = now;
+        let now = view.admitted_cached(&self.placement);
+        let mut joined: Vec<Arc<str>> = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < self.reported.len() && j < now.len() {
+            match self.reported[i].as_ref().cmp(now[j].as_ref()) {
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                std::cmp::Ordering::Less => {
+                    self.pending.push_back(NodeChange::Left(self.reported[i].clone()));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    joined.push(now[j].clone());
+                    j += 1;
+                }
+            }
+        }
+        while i < self.reported.len() {
+            self.pending.push_back(NodeChange::Left(self.reported[i].clone()));
+            i += 1;
+        }
+        while j < now.len() {
+            joined.push(now[j].clone());
+            j += 1;
+        }
+        self.pending.extend(joined.into_iter().map(NodeChange::Joined));
+        self.reported.clear();
+        self.reported.extend(now.iter().cloned());
     }
 }
 
@@ -303,12 +323,25 @@ impl Membership {
     }
 
     /// `nodes` must be validated, sorted and free of duplicate ids.
-    pub fn apply(&self, snapshot: Snapshot) -> Vec<MemberChange> {
+    pub fn apply(&self, snapshot: Snapshot) -> Arc<[MemberChange]> {
         let mut current = self.view.lock();
         let mut changes = Vec::new();
+        let mut left = Vec::new();
         let mut members = Vec::with_capacity(snapshot.nodes.len());
+        let old = &current.members;
+        let mut oi = 0usize;
         for record in snapshot.nodes {
-            let previous = current.get(&record.id);
+            while oi < old.len() && old[oi].record.id < record.id {
+                left.push(MemberChange::Left(old[oi].record.clone()));
+                oi += 1;
+            }
+            let previous = if oi < old.len() && old[oi].record.id == record.id {
+                let p = &old[oi];
+                oi += 1;
+                Some(p)
+            } else {
+                None
+            };
             let same_boot = previous.is_some_and(|p| p.record.incarnation == record.incarnation);
             match previous {
                 None => changes.push(MemberChange::Joined(record.clone())),
@@ -322,11 +355,11 @@ impl Membership {
             }
             members.push(Member { reachable: !same_boot || previous.is_some_and(|p| p.reachable), record });
         }
-        for gone in
-            current.members.iter().filter(|m| members.binary_search_by(|n| n.record.id.cmp(&m.record.id)).is_err())
-        {
-            changes.push(MemberChange::Left(gone.record.clone()));
+        while oi < old.len() {
+            left.push(MemberChange::Left(old[oi].record.clone()));
+            oi += 1;
         }
+        changes.extend(left);
         for change in &changes {
             match change {
                 MemberChange::Joined(_) => self.churn.joined.fetch_add(1, Relaxed),
@@ -335,22 +368,24 @@ impl Membership {
                 _ => 0,
             };
         }
+        let changes: Arc<[MemberChange]> = changes.into();
         if !changes.is_empty() || current.stale.is_some() || current.revision != snapshot.revision {
             let next = View { revision: snapshot.revision, members, ..View::default() };
-            let changes = changes.clone().into();
-            self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes });
+            let event_changes = changes.clone();
+            self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: event_changes });
         }
         changes
     }
 
     pub fn set_reachable(&self, id: &str, incarnation: u128, reachable: bool) {
         let mut current = self.view.lock();
-        let Some(member) = current.get(id) else { return };
+        let Ok(i) = current.index(id) else { return };
+        let member = &current.members[i];
         if member.reachable == reachable || member.record.incarnation != incarnation {
             return;
         }
         let mut next = View::clone(&current);
-        next.members.iter_mut().find(|m| m.record.id == id).expect("member present").reachable = reachable;
+        next.members[i].reachable = reachable;
         let change = if reachable {
             MemberChange::Reachable(id.to_owned())
         } else {

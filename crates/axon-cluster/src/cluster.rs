@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,7 +23,10 @@ use crate::discovery::{
 use crate::engine::{Admit, Authorizer, Engine, EngineConfig, EngineStats, Entry, Target, Tls, Waiting};
 use crate::membership::{MemberChange, Membership, MembershipEvent, MembershipSubscription, View};
 use crate::ownership::OwnershipAuthority;
-use crate::spawn::{Kind, Lease, Unique};
+use crate::spawn::{ExitJob, Kind, LeaseShards, SlotKey};
+
+pub(crate) type TakingMap = HashMap<SlotKey, usize>;
+pub(crate) type WatchMap = BTreeMap<Arc<str>, BTreeMap<Arc<str>, Arc<Notify>>>;
 use crate::wire::*;
 use crate::{ClusterError, DiscoveryError, NamedRef, Nodes, Placement, Rejection, RemoteRef};
 
@@ -364,14 +367,16 @@ pub(crate) struct Inner {
     pub ownership: Option<Arc<dyn OwnershipAuthority>>,
     pub record: Mutex<NodeRecord>,
     pub kinds: RwLock<BTreeMap<String, Arc<Kind>>>,
-    pub unique: Mutex<BTreeMap<(String, String), Unique>>,
-    /// The leases held here, by name, from the acquire until the release.
-    pub leases: Mutex<BTreeMap<String, Lease>>,
-    /// Leases given up, with the epoch lost, until the actor that held one releases it.
-    pub lost: Mutex<HashMap<String, u64>>,
+    /// Interned placements shared across live keyed actors.
+    pub placements: RwLock<Vec<std::sync::Weak<Placement>>>,
+    /// Exited spawned actors awaiting endpoint unregistration, slot vacate, and lease release.
+    pub exits: Mutex<VecDeque<ExitJob>>,
+    pub exit_notify: Notify,
+    /// The leases held here (and recently lost ones awaiting release), sharded by lease name.
+    pub leases: LeaseShards,
     pub lease_grace: Duration,
     /// One per shard of keys: a key is started, and cleared after it ends, under its gate.
-    pub gates: Box<[tokio::sync::Mutex<()>]>,
+    pub gates: Box<[Arc<tokio::sync::Mutex<()>>]>,
     /// Bumped under `unique` whenever every keyed actor is told to stop, so a start in flight notices.
     pub sweeps: AtomicU64,
     /// Bumped with `sweeps`, and also when only the keyed actors that hold no lease are told to stop.
@@ -384,7 +389,7 @@ pub(crate) struct Inner {
     /// Read by each lease release under way, which the leases map no longer lists: `release_all` waits for them.
     pub releasing: Arc<tokio::sync::RwLock<()>>,
     /// Hand-offs to this node under way, by key.
-    pub taking: Mutex<HashMap<(String, String), usize>>,
+    pub taking: Mutex<TakingMap>,
     /// When the draining record has been up a poll interval.
     withdraw_after: Mutex<Instant>,
     /// Keys asked of their new owner at once. A quarter of `max_pending`, at most 256, so a join that moves many keys
@@ -396,7 +401,8 @@ pub(crate) struct Inner {
     pub spread: AtomicUsize,
     pub rebalance: Notify,
     /// The watches held here, by key: woken when its actor starts, ends or loses its lease.
-    pub watches: Mutex<BTreeMap<(String, String), Arc<Notify>>>,
+    pub watches: Mutex<WatchMap>,
+    pub watch_count: AtomicUsize,
     pub counters: Counters,
     pub operation_timeout: Duration,
     pub max_spawned: usize,
@@ -572,11 +578,12 @@ impl Cluster {
             ownership: cfg.ownership.map(|o| Arc::new(Caught(o)) as Arc<dyn OwnershipAuthority>),
             record: Mutex::new(record),
             kinds: RwLock::default(),
-            unique: Mutex::default(),
-            leases: Mutex::default(),
-            lost: Mutex::default(),
+            placements: RwLock::default(),
+            exits: Mutex::default(),
+            exit_notify: Notify::new(),
+            leases: LeaseShards::default(),
             lease_grace,
-            gates: (0..256).map(|_| tokio::sync::Mutex::new(())).collect(),
+            gates: (0..1024).map(|_| Arc::new(tokio::sync::Mutex::new(()))).collect(),
             sweeps: AtomicU64::new(0),
             unleased_sweeps: AtomicU64::new(0),
             rebalance_settle: cfg.rebalance_settle,
@@ -591,6 +598,7 @@ impl Cluster {
             spread: AtomicUsize::new(0),
             rebalance: Notify::new(),
             watches: Mutex::default(),
+            watch_count: AtomicUsize::new(0),
             counters: Counters::default(),
             operation_timeout: cfg.operation_timeout,
             max_spawned: cfg.max_spawned,
@@ -640,6 +648,9 @@ impl Cluster {
                 tokio::spawn(inner.clone().poll_loop(poll, heartbeat)),
                 tokio::spawn(inner.clone().rebalance_loop()),
             ];
+            for _ in 0..8 {
+                tasks.push(tokio::spawn(inner.clone().exit_worker_loop()));
+            }
             if let Some(files) = view_store.clone() {
                 tasks.push(tokio::spawn(crate::view_file::keep(files, inner.engine.membership.clone(), poll)));
             }
@@ -747,7 +758,7 @@ impl Cluster {
         if name.is_empty() || name.len() > 256 {
             return Err(ClusterError::Config("name must be 1..=256 bytes"));
         }
-        let endpoint = self.0.expose(actor, Schema::of::<P>(), name.into(), true)?;
+        let endpoint = self.0.expose(actor, Schema::of::<P>(), name.into(), true, true)?;
         let (node, incarnation) = (self.0.local_node().into(), self.0.engine.local.identity.incarnation);
         let target = Target { node, incarnation, endpoint, protocol: P::ID, schema: P::SCHEMA, lane: P::LANE };
         Ok(RemoteRef::new(self.0.engine.clone(), target, None))
@@ -1078,10 +1089,11 @@ impl Inner {
         schema: Schema<M>,
         name: Arc<str>,
         published: bool,
+        watch_exit: bool,
     ) -> Result<u64, ClusterError> {
         let address = actor.address.clone();
         let admit = move |message| address.try_tell(message).map(|_| None).map_err(refused);
-        self.expose_to(admit, schema, &actor.lifecycle, name, published)
+        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit)
     }
 
     /// An endpoint on whichever generation of a supervised actor is running. Between two, a send or a request waits
@@ -1092,6 +1104,7 @@ impl Inner {
         schema: Schema<M>,
         name: Arc<str>,
         published: bool,
+        watch_exit: bool,
     ) -> Result<u64, ClusterError> {
         let supervised = actor.clone();
         let admit = move |message| match supervised.tell(message) {
@@ -1103,7 +1116,7 @@ impl Inner {
             }
             told => told.map(|_| None).map_err(refused),
         };
-        self.expose_to(admit, schema, &actor.lifecycle, name, published)
+        self.expose_to(admit, schema, &actor.lifecycle, name, published, watch_exit)
     }
 
     fn expose_to<M: Send + 'static>(
@@ -1113,6 +1126,7 @@ impl Inner {
         lifecycle: &LifecycleHandle,
         name: Arc<str>,
         published: bool,
+        watch_exit: bool,
     ) -> Result<u64, ClusterError> {
         if protocol == 0 {
             return Err(ClusterError::Config("protocol ID 0 is reserved for Unaddressed"));
@@ -1120,11 +1134,15 @@ impl Inner {
         refuse_control(lane)?;
         let admit: Admit = Arc::new(move |_, body, reply| admit(decode(body, reply)?));
         let endpoint = self.engine.register(None, published, Entry { name, protocol, schema, lane, admit })?;
-        let (engine, exited) = (self.engine.clone(), lifecycle.join());
-        self.engine.tokio.spawn(async move {
-            exited.await;
-            engine.unregister(endpoint);
-        });
+        if watch_exit {
+            Arc::new(UnregisterOnExit {
+                engine: self.engine.clone(),
+                lifecycle: lifecycle.clone(),
+                endpoint,
+                done: AtomicBool::new(false),
+            })
+            .arm();
+        }
         Ok(endpoint)
     }
 
@@ -1177,13 +1195,22 @@ impl Inner {
     pub async fn put_metadata(&self, key: &str, value: Option<&str>) -> Result<(), ClusterError> {
         {
             let mut record = self.record.lock();
-            let mut next = record.clone();
-            match value {
-                Some(value) => drop(next.metadata.insert(key.to_owned(), value.to_owned())),
-                None => drop(next.metadata.remove(key)),
+            if let Some(value) = value {
+                if !axon::valid_text(key, crate::discovery::MAX_KEY) || value.len() > crate::discovery::MAX_VALUE {
+                    return Err(DiscoveryError::Invalid("metadata entry").into());
+                }
+                if !record.metadata.contains_key(key) && record.metadata.len() >= crate::discovery::MAX_METADATA {
+                    return Err(DiscoveryError::Invalid("too many metadata entries").into());
+                }
+                if let Some(existing) = record.metadata.get_mut(key) {
+                    existing.clear();
+                    existing.push_str(value);
+                } else {
+                    record.metadata.insert(key.to_owned(), value.to_owned());
+                }
+            } else {
+                record.metadata.remove(key);
             }
-            next.validate()?;
-            *record = next;
         }
         self.announce().await?;
         self.refresh().await;
@@ -1281,7 +1308,7 @@ impl Inner {
         if changes.is_empty() {
             return false;
         }
-        for change in &changes {
+        for change in &*changes {
             match change {
                 MemberChange::Left(node) => self.engine.reset_peer(&node.id),
                 MemberChange::Replaced { previous, .. } => self.engine.reset_peer(&previous.id),
@@ -1442,7 +1469,7 @@ impl Inner {
         tokio::time::sleep_until(shown.min(deadline - budget * 5 / 8)).await;
         if let Some(authority) = &self.ownership {
             // Actors the hand-off did not stop must not run on leases given up here or by the authority.
-            self.leases.lock().values().for_each(|lease| lease.fence.hold_for(Duration::ZERO));
+            self.leases.close_all_fences();
             // A release under way can take an operation_timeout: waiting it out must not cost the close its turn, which
             // gives up the rest at once where the authority can (a Consul session). One still under way goes on alone
             // and may land after the close, which gave that lease up already.
@@ -1462,8 +1489,9 @@ impl Inner {
     }
 
     fn close(&self) {
-        self.stop_tasks();
         self.engine.close();
+        self.stop_tasks();
+        self.exits.lock().clear();
     }
 }
 
@@ -1502,6 +1530,38 @@ fn refused<M>(rejected: Reject<M>) -> Rejection {
         RejectReason::Full | RejectReason::WaiterLimit => Rejection::Full,
         RejectReason::TooLarge => Rejection::InvalidMessage,
         _ => Rejection::Stopped,
+    }
+}
+
+/// Unregisters a published endpoint when its actor exits, without pinning a tokio task per actor.
+struct UnregisterOnExit {
+    engine: Arc<Engine>,
+    lifecycle: LifecycleHandle,
+    endpoint: u64,
+    done: AtomicBool,
+}
+
+impl UnregisterOnExit {
+    fn arm(self: Arc<Self>) {
+        if self.done.load(Relaxed) {
+            return;
+        }
+        let waker = std::task::Waker::from(self.clone());
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut join = self.lifecycle.join();
+        if std::pin::Pin::new(&mut join).poll(&mut cx).is_ready() && !self.done.swap(true, Relaxed) {
+            self.engine.unregister(self.endpoint);
+        }
+    }
+}
+
+impl std::task::Wake for UnregisterOnExit {
+    fn wake(self: Arc<Self>) {
+        self.arm();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.clone().arm();
     }
 }
 

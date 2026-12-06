@@ -84,35 +84,49 @@ impl NodeRecord {
     }
 
     pub fn has_kind(&self, kind: &str) -> bool {
-        self.kind_entry(kind).is_some()
+        self.kind_raw(kind).is_some()
     }
 
     /// The `SCHEMA`s the node serves `kind` at, from `kind/2+1` in its [`KINDS`]: first the one its own callers use,
     /// the `P` of its `cluster.kind::<P>`, then each it serves `also`. `None` when it does not advertise the kind.
     pub fn kind_schemas(&self, kind: &str) -> Option<Vec<u16>> {
-        self.kind_entry(kind).map(|entry| entry.schemas)
+        let (schemas, _) = self.kind_raw(kind)?;
+        Some(schemas.split('+').filter_map(|s| s.parse().ok()).collect())
     }
 
     /// Whether the node runs `kind`'s keys under its ownership authority's leases: `kind/2+1` in its [`KINDS`], and
     /// `kind/2+1/u` for a kind registered [`unleased`](crate::KindBuilder::unleased) or on a node without one. `None`
     /// when it does not advertise the kind.
     pub fn kind_leased(&self, kind: &str) -> Option<bool> {
-        self.kind_entry(kind).map(|entry| entry.leased)
+        self.kind_raw(kind).map(|(_, leased)| leased)
     }
 
-    /// `kind`'s entry in [`KINDS`], read once for both.
-    pub(crate) fn kind_entry(&self, kind: &str) -> Option<KindEntry> {
+    /// Raw `(schemas, leased)` slice for `kind` in [`KINDS`], without allocating.
+    pub(crate) fn kind_raw(&self, kind: &str) -> Option<(&str, bool)> {
         let kinds = self.metadata.get(KINDS)?;
         let (_, entry) = kinds.split(',').map(|k| k.split_once('/').unwrap_or((k, ""))).find(|(k, _)| *k == kind)?;
-        let (schemas, leased) = entry.strip_suffix("/u").map_or((entry, true), |schemas| (schemas, false));
-        Some(KindEntry { schemas: schemas.split('+').filter_map(|s| s.parse().ok()).collect(), leased })
+        Some(entry.strip_suffix("/u").map_or((entry, true), |schemas| (schemas, false)))
     }
-}
 
-/// A kind as a node advertises it: [`NodeRecord::kind_schemas`] and [`NodeRecord::kind_leased`].
-pub(crate) struct KindEntry {
-    pub schemas: Vec<u16>,
-    pub leased: bool,
+    /// Whether the node serves `wanted` schema of `kind`, or advertises no schemas for it; allocates only on mismatch.
+    pub(crate) fn serves_schema(&self, kind: &str, wanted: u16) -> Result<(), Vec<u16>> {
+        let Some((schemas, _)) = self.kind_raw(kind) else { return Ok(()) };
+        let mut any = false;
+        for part in schemas.split('+') {
+            if let Ok(s) = part.parse::<u16>() {
+                if s == wanted {
+                    return Ok(());
+                }
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        let mut served: Vec<u16> = schemas.split('+').filter_map(|s| s.parse().ok()).collect();
+        served.sort_unstable();
+        Err(served)
+    }
 }
 
 /// What a discovery provider or an ownership authority says about itself, for consoles.
@@ -288,9 +302,22 @@ impl StaticDiscovery {
 /// Each record valid, sorted by id, and no id twice.
 pub(crate) fn check_nodes(nodes: &mut [NodeRecord]) -> Result<(), DiscoveryError> {
     nodes.iter().try_for_each(NodeRecord::validate)?;
-    nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    if nodes.windows(2).any(|w| w[0].id == w[1].id) {
-        return Err(DiscoveryError::Invalid("duplicate node id"));
+    let mut sorted = true;
+    for w in nodes.windows(2) {
+        match w[0].id.cmp(&w[1].id) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => return Err(DiscoveryError::Invalid("duplicate node id")),
+            std::cmp::Ordering::Greater => {
+                sorted = false;
+                break;
+            }
+        }
+    }
+    if !sorted {
+        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        if nodes.windows(2).any(|w| w[0].id == w[1].id) {
+            return Err(DiscoveryError::Invalid("duplicate node id"));
+        }
     }
     Ok(())
 }

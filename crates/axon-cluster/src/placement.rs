@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 use axon::trace::mix;
+use parking_lot::RwLock;
 
 use crate::discovery::NodeRecord;
 use crate::membership::{Member, View};
@@ -56,39 +58,148 @@ impl Placement {
     /// beside the new one, so every caller reaches a key placed there. Every node reads the same view, so all pick the
     /// same.
     pub fn candidates<'a>(&self, view: &'a View, kind: &str) -> Vec<&'a Member> {
-        let preferred =
-            |m: &Member| self.preferred.iter().filter(|(k, v)| m.record.label(k) == Some(v.as_str())).count();
-        let advertised: Vec<_> = view.admitted(self).filter_map(|m| Some((m, m.record.kind_entry(kind)?))).collect();
-        let leased = (view.members.iter())
-            .filter(|m| !m.record.draining() && self.admits(&m.record))
-            .any(|m| m.record.kind_leased(kind) == Some(true));
-        let eligible: Vec<_> = (advertised.into_iter())
-            .filter(|(_, entry)| entry.leased == leased)
-            .map(|(m, entry)| (m, entry.schemas))
-            .collect();
-        let own: BTreeSet<u16> = eligible.iter().filter_map(|(_, schemas)| schemas.first().copied()).collect();
-        let spoken = |schemas: &[u16]| own.iter().filter(|s| schemas.contains(s)).count();
-        let most = eligible.iter().map(|(_, schemas)| spoken(schemas)).max();
-        let eligible: Vec<_> = eligible.iter().filter(|(_, s)| Some(spoken(s)) == most).map(|(m, _)| *m).collect();
-        let best = eligible.iter().map(|m| preferred(m)).max().unwrap_or(0);
-        eligible.into_iter().filter(|m| preferred(m) == best).collect()
+        self.candidate_indices(view, kind).into_iter().map(|i| &view.members[i]).collect()
+    }
+
+    /// Indices into `view.members` of [`Self::candidates`], avoiding per-member `Vec<u16>` schema allocations.
+    pub(crate) fn candidate_indices(&self, view: &View, kind: &str) -> Vec<usize> {
+        let mut leased = false;
+        let mut advertised: Vec<(usize, &str, bool)> = Vec::new();
+        for (idx, m) in view.members.iter().enumerate() {
+            if m.record.draining() || !self.admits(&m.record) {
+                continue;
+            }
+            let Some((schemas, is_leased)) = m.record.kind_raw(kind) else { continue };
+            if is_leased {
+                leased = true;
+            }
+            if m.reachable {
+                advertised.push((idx, schemas, is_leased));
+            }
+        }
+        advertised.retain(|&(_, _, is_leased)| is_leased == leased);
+        if advertised.is_empty() {
+            return Vec::new();
+        }
+        // Collect distinct caller-own schemas (first schema in each eligible member's entry).
+        let mut own_inline = [0u16; 8];
+        let mut own_len = 0usize;
+        let mut own_overflow: Vec<u16> = Vec::new();
+        for &(_, schemas, _) in &advertised {
+            if let Some(first) = schemas.split('+').filter_map(|s| s.parse::<u16>().ok()).next() {
+                if own_len < own_inline.len() {
+                    if !own_inline[..own_len].contains(&first) {
+                        own_inline[own_len] = first;
+                        own_len += 1;
+                    }
+                } else if !own_inline.contains(&first) && !own_overflow.contains(&first) {
+                    own_overflow.push(first);
+                }
+            }
+        }
+        let spoken = |schemas: &str| -> usize {
+            let has = |target: u16| schemas.split('+').filter_map(|s| s.parse::<u16>().ok()).any(|s| s == target);
+            let mut count = 0usize;
+            for &s in &own_inline[..own_len] {
+                if has(s) {
+                    count += 1;
+                }
+            }
+            for &s in &own_overflow {
+                if has(s) {
+                    count += 1;
+                }
+            }
+            count
+        };
+        let mut most = 0usize;
+        let mut scored: Vec<(usize, usize)> = Vec::with_capacity(advertised.len());
+        for &(idx, schemas, _) in &advertised {
+            let sp = spoken(schemas);
+            if sp > most {
+                most = sp;
+            }
+            scored.push((idx, sp));
+        }
+        if self.preferred.is_empty() {
+            return scored.into_iter().filter(|&(_, sp)| sp == most).map(|(idx, _)| idx).collect();
+        }
+        let preferred_score = |idx: usize| -> usize {
+            let rec = &view.members[idx].record;
+            self.preferred.iter().filter(|(k, v)| rec.label(k) == Some(v.as_str())).count()
+        };
+        let mut best = 0usize;
+        let mut out: Vec<usize> = Vec::with_capacity(scored.len());
+        for (idx, sp) in scored {
+            if sp != most {
+                continue;
+            }
+            let pref = preferred_score(idx);
+            if pref > best {
+                best = pref;
+                out.clear();
+                out.push(idx);
+            } else if pref == best {
+                out.push(idx);
+            }
+        }
+        out
     }
 }
 
-/// The candidates of the first kinds and placements owners are looked up for in one view, each worked out once. Read
-/// without a lock or a count: every keyed start looks up its owner. A clone starts empty, since a view is cloned only
-/// to be changed.
+/// Cached candidates and admitted node sets for one view, each worked out once per distinct query.
+/// A clone starts empty, since a view is cloned only to be changed.
 #[derive(Default)]
-pub(crate) struct Candidates([OnceLock<Known>; 4]);
+pub(crate) struct Candidates {
+    maps: RwLock<CandidateMaps>,
+    /// Indices of `!m.available()` members in `View::members`, worked out once on first `unavailable_ahead`.
+    unavailable: OnceLock<Box<[usize]>>,
+}
+
+#[derive(Default)]
+struct CandidateMaps {
+    known: HashMap<u64, Vec<KnownEntry>>,
+    known_count: usize,
+    admitted: HashMap<u64, Vec<AdmittedEntry>>,
+    admitted_count: usize,
+}
+
+/// Cached candidate `(member_index, node_id)` slice for a `(kind, required, preferred)` triple.
+type KnownNodes = Arc<[(usize, Arc<str>)]>;
+
+struct KnownEntry {
+    kind: Box<str>,
+    required: BTreeMap<String, String>,
+    preferred: BTreeMap<String, String>,
+    nodes: KnownNodes,
+}
+
+struct AdmittedEntry {
+    required: BTreeMap<String, String>,
+    nodes: Arc<[Arc<str>]>,
+}
+
+const MAX_CACHED_CANDIDATES: usize = 1024;
+
+fn hash_known(kind: &str, placement: &Placement) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    kind.hash(&mut h);
+    placement.required.hash(&mut h);
+    placement.preferred.hash(&mut h);
+    h.finish()
+}
+
+fn hash_required(required: &BTreeMap<String, String>) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    required.hash(&mut h);
+    h.finish()
+}
 
 impl std::fmt::Debug for Candidates {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Candidates(..)")
     }
 }
-
-/// A kind, a placement and its candidates' node ids.
-type Known = (String, Placement, Box<[Box<str>]>);
 
 impl Clone for Candidates {
     fn clone(&self) -> Self {
@@ -102,17 +213,38 @@ impl View {
         self.owner_past(kind, key, placement, &[])
     }
 
+    /// [`Self::owner`] returning a cached `Arc<str>` with zero heap allocation on cache hit.
+    pub(crate) fn owner_arc(&self, kind: &str, key: &str, placement: &Placement) -> Option<Arc<str>> {
+        self.owner_past_arc(kind, key, placement, &[])
+    }
+
     /// The owner were the nodes `passed` gone: the next of the rendezvous order, which a keyed start falls through.
     pub(crate) fn owner_past(&self, kind: &str, key: &str, placement: &Placement, passed: &[String]) -> Option<&str> {
-        let left = |node: &&str| !passed.iter().any(|p| p == node);
-        match self.known(kind, placement) {
-            Some(nodes) => winner(kind, key, nodes.iter().map(|n| &**n).filter(left)),
-            None => winner(
-                kind,
-                key,
-                placement.candidates(self, kind).into_iter().map(|m| m.record.id.as_str()).filter(left),
-            ),
-        }
+        let nodes = self.known(kind, placement);
+        let prefix = prefix(kind, key);
+        let best = nodes
+            .iter()
+            .filter(|(_, n)| passed.is_empty() || !passed.iter().any(|p| p.as_str() == n.as_ref()))
+            .max_by_key(|(_, n)| rank(prefix, n))
+            .map(|&(idx, _)| idx);
+        best.map(|idx| self.members[idx].record.id.as_str())
+    }
+
+    /// [`Self::owner_past`] returning a cached `Arc<str>` without re-allocating the node id.
+    pub(crate) fn owner_past_arc(
+        &self,
+        kind: &str,
+        key: &str,
+        placement: &Placement,
+        passed: &[String],
+    ) -> Option<Arc<str>> {
+        let nodes = self.known(kind, placement);
+        let prefix = prefix(kind, key);
+        nodes
+            .iter()
+            .filter(|(_, n)| passed.is_empty() || !passed.iter().any(|p| p.as_str() == n.as_ref()))
+            .max_by_key(|(_, n)| rank(prefix, n))
+            .map(|(_, n)| n.clone())
     }
 
     /// Whether `node` advertises `kind` leased: a caller walks past it as past a leased owner.
@@ -123,37 +255,126 @@ impl View {
     /// The members advertising `kind` that this view finds unavailable and that would rank ahead of `node` for the
     /// key: a node whose view still has them skips them for this caller.
     pub(crate) fn unavailable_ahead(&self, kind: &str, key: &str, node: &str) -> Vec<String> {
+        let unavail = self
+            .candidates
+            .unavailable
+            .get_or_init(|| self.members.iter().enumerate().filter(|(_, m)| !m.available()).map(|(i, _)| i).collect());
+        if unavail.is_empty() {
+            return Vec::new();
+        }
         let prefix = prefix(kind, key);
         let at = rank(prefix, node);
-        (self.members.iter())
-            .filter(|m| !m.available() && rank(prefix, &m.record.id) > at && m.record.has_kind(kind))
+        unavail
+            .iter()
+            .map(|&i| &self.members[i])
+            .filter(|m| rank(prefix, &m.record.id) > at && m.record.has_kind(kind))
             .map(|m| m.record.id.clone())
             .collect()
     }
 
-    /// The candidates' node ids, worked out once per view for the first kinds and placements asked.
-    fn known(&self, kind: &str, placement: &Placement) -> Option<&[Box<str>]> {
-        let ids = || placement.candidates(self, kind).iter().map(|m| m.record.id.as_str().into()).collect();
-        for slot in &self.candidates.0 {
-            let (k, p, nodes) = slot.get_or_init(|| (kind.to_owned(), placement.clone(), ids()));
-            // Keyed placement ignores the strategy, so it does not take a slot of its own.
-            if k == kind && p.required == placement.required && p.preferred == placement.preferred {
-                return Some(nodes);
+    /// Cached `(member_index, node_id)` slice for `(kind, placement.required, placement.preferred)`.
+    fn known(&self, kind: &str, placement: &Placement) -> KnownNodes {
+        let h = hash_known(kind, placement);
+        {
+            let maps = self.candidates.maps.read();
+            if let Some(bucket) = maps.known.get(&h) {
+                for entry in bucket {
+                    if &*entry.kind == kind
+                        && entry.required == placement.required
+                        && entry.preferred == placement.preferred
+                    {
+                        return entry.nodes.clone();
+                    }
+                }
             }
         }
-        // ponytail: past four kinds or placements in one view they are worked out on every lookup.
-        None
+        let nodes: KnownNodes = placement
+            .candidate_indices(self, kind)
+            .into_iter()
+            .map(|idx| (idx, Arc::<str>::from(self.members[idx].record.id.as_str())))
+            .collect();
+        let mut maps = self.candidates.maps.write();
+        if let Some(bucket) = maps.known.get(&h) {
+            for entry in bucket {
+                if &*entry.kind == kind
+                    && entry.required == placement.required
+                    && entry.preferred == placement.preferred
+                {
+                    return entry.nodes.clone();
+                }
+            }
+        }
+        if maps.known_count < MAX_CACHED_CANDIDATES {
+            maps.known_count += 1;
+            maps.known.entry(h).or_default().push(KnownEntry {
+                kind: kind.into(),
+                required: placement.required.clone(),
+                preferred: placement.preferred.clone(),
+                nodes: nodes.clone(),
+            });
+        }
+        nodes
+    }
+
+    /// Cached sorted admitted node ids for `placement.required`.
+    pub(crate) fn admitted_cached(&self, placement: &Placement) -> Arc<[Arc<str>]> {
+        let h = hash_required(&placement.required);
+        {
+            let maps = self.candidates.maps.read();
+            if let Some(bucket) = maps.admitted.get(&h) {
+                for entry in bucket {
+                    if entry.required == placement.required {
+                        return entry.nodes.clone();
+                    }
+                }
+            }
+        }
+        let nodes: Arc<[Arc<str>]> = self.admitted(placement).map(|m| Arc::<str>::from(m.record.id.as_str())).collect();
+        let mut maps = self.candidates.maps.write();
+        if let Some(bucket) = maps.admitted.get(&h) {
+            for entry in bucket {
+                if entry.required == placement.required {
+                    return entry.nodes.clone();
+                }
+            }
+        }
+        if maps.admitted_count < MAX_CACHED_CANDIDATES {
+            maps.admitted_count += 1;
+            maps.admitted
+                .entry(h)
+                .or_default()
+                .push(AdmittedEntry { required: placement.required.clone(), nodes: nodes.clone() });
+        }
+        nodes
     }
 }
 
 /// [`hash`] of `kind`, `key` and a node id, in two steps: FNV reads a byte at a time, so the kind and key are hashed
 /// once for all the nodes.
+#[inline]
 fn prefix(kind: &str, key: &str) -> u64 {
-    fnv(FNV_OFFSET, kind.bytes().chain([0]).chain(key.bytes()).chain([0]))
+    let h = fnv_slice(FNV_OFFSET, kind.as_bytes());
+    let h = fnv_byte(h, 0);
+    let h = fnv_slice(h, key.as_bytes());
+    fnv_byte(h, 0)
 }
 
+#[inline]
 fn score(prefix: u64, node: &str) -> u64 {
-    mix(fnv(prefix, node.bytes()))
+    mix(fnv_slice(prefix, node.as_bytes()))
+}
+
+#[inline]
+fn fnv_slice(mut h: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        h = (h ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv_byte(h: u64, byte: u8) -> u64 {
+    (h ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
 }
 
 /// FNV-1a from `seed`, finished with `mix`, as FNV's high bits mix poorly: the same on every node, whatever the process.
@@ -178,22 +399,26 @@ pub fn rendezvous<'a>(kind: &str, key: &str, candidates: &[&'a Member]) -> Optio
     candidates.iter().copied().max_by_key(|m| rank(prefix, &m.record.id))
 }
 
-/// [`rendezvous`]'s winner among node ids.
-pub(crate) fn winner<'a>(kind: &str, key: &str, nodes: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-    let prefix = prefix(kind, key);
-    nodes.max_by_key(|node| rank(prefix, node))
-}
-
-/// Every node ranked for `key`, first choice first: [`winner`]'s order for no kind, so a node leaving moves only the
+/// Every node ranked for `key`, first choice first: [`rendezvous`]'s order for no kind, so a node leaving moves only the
 /// keys it led.
+#[cfg(test)]
 pub(crate) fn order<'a>(key: &str, nodes: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let prefix = prefix("", key);
-    let mut nodes: Vec<_> = nodes.collect();
-    nodes.sort_by_cached_key(|node| std::cmp::Reverse(rank(prefix, node)));
-    nodes
+    let mut ranked: Vec<(u64, &'a str)> = nodes.map(|n| (score(prefix, n), n)).collect();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    ranked.into_iter().map(|(_, n)| n).collect()
+}
+
+/// Ranks a cached slice of `Arc<str>` node ids for `key`, cloning existing `Arc<str>`s without new string allocations.
+pub(crate) fn order_arcs(key: &str, nodes: &[Arc<str>]) -> Vec<Arc<str>> {
+    let prefix = prefix("", key);
+    let mut ranked: Vec<(u64, &Arc<str>)> = nodes.iter().map(|n| (score(prefix, n), n)).collect();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+    ranked.into_iter().map(|(_, n)| n.clone()).collect()
 }
 
 /// A node's place in a key's order, highest first; the id breaks a tie.
+#[inline]
 fn rank(prefix: u64, node: &str) -> (u64, &str) {
     (score(prefix, node), node)
 }

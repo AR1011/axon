@@ -6,6 +6,7 @@ mod sim;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -230,11 +231,21 @@ async fn serve(mut listener: Listener, core: Arc<Mutex<Server>>, started: Instan
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next: SessionId = 0;
     let mut out = Vec::new();
+    let mut flush_at: Option<Instant> = None;
     loop {
         tokio::select! {
             // In this order a session's last frames, a LEAVE above all, are handled before its close.
             biased;
-            _ = tick.tick() => core.lock().tick(started.elapsed(), &mut out),
+            _ = tick.tick() => {
+                let mut c = core.lock();
+                c.tick(started.elapsed(), &mut out);
+                flush_at = c.next_flush().map(|d| started + d);
+            }
+            _ = sleep_until(flush_at.unwrap_or(started)), if flush_at.is_some() => {
+                let mut c = core.lock();
+                c.tick(started.elapsed(), &mut out);
+                flush_at = c.next_flush().map(|d| started + d);
+            }
             session = listener.accept() => {
                 let Some(Session { sender, receiver }) = session else { return };
                 next += 1;
@@ -244,7 +255,17 @@ async fn serve(mut listener: Listener, core: Arc<Mutex<Server>>, started: Instan
                 reading.insert(readers.spawn(read(next, receiver, frames_tx.clone())).id(), next);
             }
             Some((session, frame)) = frames.recv() => {
-                core.lock().frame(session, frame.into_frame(), started.elapsed(), unix_micros() / 1000, &mut out);
+                let mut c = core.lock();
+                let now = started.elapsed();
+                let unix_ms = unix_micros() / 1000;
+                c.frame(session, frame.into_frame(), now, unix_ms, &mut out);
+                for _ in 0..32 {
+                    match frames.try_recv() {
+                        Ok((session, frame)) => c.frame(session, frame.into_frame(), now, unix_ms, &mut out),
+                        Err(_) => break,
+                    }
+                }
+                flush_at = c.next_flush().map(|d| started + d);
             }
             Some(done) = readers.join_next_with_id() => {
                 let (task, idle) = done.unwrap_or_else(|e| (e.id(), false));
@@ -359,6 +380,8 @@ struct State {
 
 struct Inner {
     state: Mutex<State>,
+    /// Cached `state.node.live()` updated under `state` lock on every state-machine step.
+    live: AtomicBool,
     changed: watch::Sender<()>,
     cfg: Config,
     timings: SeedTimings,
@@ -387,6 +410,7 @@ impl Inner {
         let mut out = Vec::new();
         let mut state = self.state.lock();
         let result = step(&mut state, self.started.elapsed(), &mut out);
+        self.live.store(state.node.live(), Ordering::Release);
         let acted = !out.is_empty();
         for o in out {
             match o {
@@ -458,6 +482,7 @@ impl SeedDiscovery {
         let node = Node::new(identity.node_id.clone(), identity.incarnation, &cfg.seeds, cfg.timings)?;
         let inner = Arc::new(Inner {
             state: Mutex::new(State { node, links: BTreeMap::new(), answered: None, events: None }),
+            live: AtomicBool::new(false),
             changed: watch::Sender::new(()),
             cfg: transport,
             timings: cfg.timings,
@@ -553,6 +578,9 @@ async fn resolve_and_connect(entry: &str, cfg: &Config, tls: Option<&Arc<ClientC
         }
         None => None,
     };
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return connect(addr, Lane::Control, tls.as_ref(), cfg).await.map_err(|e| format!("{addr}: {e}"));
+    }
     let lookup = timeout(cfg.handshake_timeout, tokio::net::lookup_host(target)).await;
     let addrs = lookup.map_err(|_| "name lookup timed out".to_owned())?.map_err(|e| e.to_string())?;
     let mut error = "the name has no address".to_owned();
@@ -687,6 +715,9 @@ impl Discovery for SeedDiscovery {
 
     fn heartbeat(&self, id: &str, incarnation: u128) -> BoxFuture<'_, Result<(), DiscoveryError>> {
         let health = self.own(id, incarnation).and_then(|()| {
+            if self.0.live.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let node = &self.0.state.lock().node;
             if node.live() { Ok(()) } else { Err(node.refusal().unwrap_or_else(frozen)) }
         });
