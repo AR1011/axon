@@ -425,6 +425,64 @@ impl<P: WireProtocol> KeyedRef<P> {
             margin,
         ))
     }
+
+    /// Sends `message` to the keyed actor if it is currently running, within `within`, without ever
+    /// spawning a new actor on miss. Returns `Ok(None)` if the actor is not running.
+    pub async fn request_if_running(
+        &self,
+        message: P::Message,
+        within: Duration,
+    ) -> Result<Option<P::Reply>, ClusterError> {
+        let encoded = P::encode(message)?;
+        let deadline = Instant::now() + within.min(LONGEST);
+        // Fast path: try the cached RemoteRef first; on a Retry::Resolve failure (not delivered),
+        // invalidate it and fall through to lookup-only `find_keyed`.
+        let cached = self.0.current.lock().clone();
+        if let Some(cached) = cached {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let call_within = left.min(cached.engine.cfg.request_timeout);
+            let res = match cached
+                .engine
+                .call_fast(&cached.target, &cached.cached, cached.local, REQUEST, encoded.clone(), Some(call_within))
+                .await
+            {
+                Ok(body) => P::decode_reply(body.ok_or(CallError::NoReply)?),
+                Err(err) => Err(err),
+            };
+            match self.0.settle(&cached, res) {
+                Ok(reply) => return Ok(Some(reply)),
+                Err(err) if err.retry() == Retry::Resolve => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let cluster = self.0.cluster.upgrade().ok_or(ClusterError::Closed)?;
+        let Lookup::Key { kind, key, placement, .. } = &self.0.lookup else {
+            unreachable!("a KeyedRef looks up a key")
+        };
+        let found = timeout_at(deadline, cluster.find_keyed::<P>(kind, key, placement))
+            .await
+            .map_err(|_| ClusterError::Call(CallError::NotSent(SubmitReason::Deadline)))??;
+        let Some(remote) = found else {
+            return Ok(None);
+        };
+        let remote = Arc::new(remote);
+        *self.0.current.lock() = Some(remote.clone());
+        let left = deadline.saturating_duration_since(Instant::now());
+        let call_within = left.min(remote.engine.cfg.request_timeout);
+        let res = match remote
+            .engine
+            .call_fast(&remote.target, &remote.cached, remote.local, REQUEST, encoded, Some(call_within))
+            .await
+        {
+            Ok(body) => P::decode_reply(body.ok_or(CallError::NoReply)?),
+            Err(err) => Err(err),
+        };
+        match self.0.settle(&remote, res) {
+            Ok(reply) => Ok(Some(reply)),
+            Err(ClusterError::Call(CallError::Rejected(Rejection::UnknownActor | Rejection::Stopped))) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 impl<P: WireProtocol> NamedRef<P> {
@@ -558,6 +616,13 @@ macro_rules! follows {
             /// The fencing epoch of the reference it keeps, when published with `publish_epoch` or strictly owned.
             pub fn epoch(&self) -> Option<u64> {
                 self.0.current.lock().as_ref().and_then(|r| r.epoch())
+            }
+
+            /// The cached `(node, incarnation)` of the reference it keeps, or `None` if unresolved.
+            /// Combine with [`View::is_boot_alive`](crate::View::is_boot_alive) to detect in-place
+            /// restarts of the same node id immediately.
+            pub fn target_boot(&self) -> Option<(Arc<str>, u128)> {
+                self.0.current.lock().as_ref().map(|r| (r.target.node.clone(), r.node_incarnation()))
             }
 
             /// Drops the cached target (if `failed_node` is `None` or matches the cached node) and evicts its

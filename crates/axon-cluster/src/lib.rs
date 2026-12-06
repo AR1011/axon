@@ -17,6 +17,7 @@ mod error;
 mod fallback;
 mod membership;
 mod ownership;
+mod partition_map;
 mod paxos;
 mod pipeline;
 mod placement;
@@ -31,7 +32,7 @@ mod wire;
 
 pub use cluster::{
     AccessPolicy, Cluster, ClusterConfig, ClusterStats, ControlRequest, DrainOptions, DrainStatus, EndpointBuilder,
-    LeaseClient, LeaseGuard, Near, PendingReply, WeakCluster,
+    LeaseClient, LeaseGuard, LeaseWatch, Near, PendingReply, WeakCluster,
 };
 #[cfg(feature = "consul")]
 pub use consul::{ConsulConfig, ConsulDiscovery, ConsulLeases};
@@ -49,8 +50,10 @@ pub use membership::{
     NodeLifecycleChanges, Nodes, View,
 };
 pub use ownership::{
-    Holder, LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, MemoryAuthority, MemoryLeases, OwnershipAuthority,
+    Holder, LeaseCasOutcome, LeaseOptions, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, MemoryAuthority, MemoryLeases,
+    OwnershipAuthority,
 };
+pub use partition_map::{PartitionConfig, PartitionMap, PartitionSnapshot};
 pub use paxos::{PaxosConfig, PaxosLeases};
 pub use pipeline::{KeyedPipeline, PipelineConfig, PipelineError, PipelineStats};
 pub use placement::{Placement, Strategy, rendezvous};

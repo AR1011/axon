@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::discovery::{BoxFuture, Caught, ProviderInfo, caught, caught_some};
 use crate::{Cluster, ClusterError, OwnershipError};
@@ -69,6 +72,25 @@ pub enum LeaseCasOutcome {
     Updated { epoch: u64, seq: u64 },
     /// The current committed payload did not match `expected`; contains the observed state.
     Mismatch(LeaseSnapshot),
+}
+
+/// Options controlling standalone lease acquisition and background renewal behavior.
+#[derive(Clone, Debug, Default)]
+pub struct LeaseOptions {
+    /// Optional liveness counter `(counter, stale_after)`: if the counter's value stops advancing
+    /// for `stale_after`, the cluster's renewal loop stops renewing this lease and fires its loss signal.
+    pub liveness: Option<(Arc<AtomicU64>, Duration)>,
+}
+
+impl LeaseOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_liveness(mut self, counter: Arc<AtomicU64>, stale_after: Duration) -> Self {
+        self.liveness = Some((counter, stale_after));
+        self
+    }
 }
 
 /// Taken off what a holder believes, and added to a restarted grantor's wait.
@@ -198,6 +220,42 @@ pub trait OwnershipAuthority: Send + Sync + 'static {
             "lease metadata is not supported by this authority".into(),
         ))))
     }
+
+    /// Atomically transfers `key` held at `epoch` to `target_node`, optionally updating the committed
+    /// value when `value` is `Some(_)`, installing a short `preferred_next` reservation lasting `grace`,
+    /// and releasing this node's lease in one quorum round.
+    fn transfer_to(
+        &self,
+        key: &str,
+        epoch: u64,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        let _ = (key, epoch, target_node, value, grace);
+        Box::pin(std::future::ready(Err(OwnershipError::Unavailable(
+            "directed lease transfer is not supported by this authority".into(),
+        ))))
+    }
+
+    /// Waits until `key` may have changed relative to `last` (or `max_wait` elapses), then returns
+    /// a fresh [`LeaseSnapshot`]. Authorities with push/long-poll notifications wake immediately on
+    /// change; others fall back to waiting up to `max_wait` before inspecting.
+    fn wait_change(
+        &self,
+        key: &str,
+        last: Option<&LeaseSnapshot>,
+        max_wait: Duration,
+    ) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let key = key.to_owned();
+        let wait = last.is_some();
+        Box::pin(async move {
+            if wait && !max_wait.is_zero() {
+                tokio::time::sleep(max_wait).await;
+            }
+            self.inspect(&key).await
+        })
+    }
 }
 
 fn panicked() -> OwnershipError {
@@ -271,6 +329,26 @@ impl OwnershipAuthority for Caught<dyn OwnershipAuthority> {
     ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
         caught(panicked, || self.0.compare_and_set_value(key, epoch, expected, value))
     }
+
+    fn transfer_to(
+        &self,
+        key: &str,
+        epoch: u64,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        caught(panicked, || self.0.transfer_to(key, epoch, target_node, value, grace))
+    }
+
+    fn wait_change(
+        &self,
+        key: &str,
+        last: Option<&LeaseSnapshot>,
+        max_wait: Duration,
+    ) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        caught(panicked, || self.0.wait_change(key, last, max_wait))
+    }
 }
 
 #[derive(Default)]
@@ -280,6 +358,7 @@ struct MemorySlot {
     value_epoch: u64,
     value_seq: u64,
     value: Option<Bytes>,
+    preferred_next: Option<(String, Instant)>,
 }
 
 #[derive(Default)]
@@ -290,6 +369,7 @@ struct Leases {
     /// Single combined O(1) slot map (never iterated in hash order for ordered output).
     slots: HashMap<String, MemorySlot, MemFxBuildHasher>,
     lapsed: Vec<u64>,
+    watch_notify: Arc<Notify>,
 }
 
 /// In-process leases for tests and single-process clusters. Not a distributed quorum. Nothing expires by itself: a
@@ -331,22 +411,45 @@ impl MemoryLeases {
             }
         }
         leases.lapsed.push(authority.owner);
+        leases.watch_notify.notify_waiters();
     }
 }
 
 impl OwnershipAuthority for MemoryAuthority {
     fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
         let mut leases = self.leases.0.lock();
-        let slot = match leases.slots.get_mut(key) {
-            Some(slot) => slot,
-            None => leases.slots.entry(key.to_owned()).or_default(),
-        };
-        let result = if slot.holder == 0 || slot.holder == self.owner {
-            slot.epoch += 1;
-            slot.holder = self.owner;
-            Ok(slot.epoch)
+        let now = Instant::now();
+        let mut granted = None;
+        let mut held_by = None;
+        let mut preferred_refusal = None;
+        {
+            let slot = leases.slots.entry(key.to_owned()).or_default();
+            if let Some((target, until)) = &slot.preferred_next {
+                if now >= *until {
+                    slot.preferred_next = None;
+                } else if slot.holder == 0 && target != &self.owner_name {
+                    preferred_refusal = Some(target.clone());
+                }
+            }
+            if preferred_refusal.is_none() {
+                if slot.holder == 0 || slot.holder == self.owner {
+                    slot.epoch += 1;
+                    slot.holder = self.owner;
+                    slot.preferred_next = None;
+                    granted = Some(slot.epoch);
+                } else {
+                    held_by = Some(slot.holder);
+                }
+            }
+        }
+        let result = if let Some(target) = preferred_refusal {
+            Err(OwnershipError::Held(Some(target)))
+        } else if let Some(epoch) = granted {
+            leases.watch_notify.notify_waiters();
+            Ok(epoch)
         } else {
-            Err(OwnershipError::Held(None))
+            let holder = leases.owner_names[(held_by.unwrap_or(1) - 1) as usize].clone();
+            Err(OwnershipError::Held(Some(holder)))
         };
         Box::pin(std::future::ready(result))
     }
@@ -358,10 +461,10 @@ impl OwnershipAuthority for MemoryAuthority {
     }
 
     fn release(&self, key: &str, epoch: u64) -> BoxFuture<'_, Result<(), OwnershipError>> {
-        if let Some(slot) =
-            self.leases.0.lock().slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner)
-        {
+        let mut leases = self.leases.0.lock();
+        if let Some(slot) = leases.slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner) {
             slot.holder = 0;
+            leases.watch_notify.notify_waiters();
         }
         Box::pin(std::future::ready(Ok(())))
     }
@@ -402,6 +505,7 @@ impl OwnershipAuthority for MemoryAuthority {
         slot.value_epoch = epoch;
         slot.value_seq = seq;
         slot.value = value;
+        leases.watch_notify.notify_waiters();
         Box::pin(std::future::ready(Ok(seq)))
     }
 
@@ -434,7 +538,63 @@ impl OwnershipAuthority for MemoryAuthority {
         slot.value_epoch = epoch;
         slot.value_seq = seq;
         slot.value = value;
+        leases.watch_notify.notify_waiters();
         Box::pin(std::future::ready(Ok(LeaseCasOutcome::Updated { epoch, seq })))
+    }
+
+    fn transfer_to(
+        &self,
+        key: &str,
+        epoch: u64,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        if target_node.is_empty() {
+            return Box::pin(std::future::ready(Err(OwnershipError::Unavailable("empty transfer target".into()))));
+        }
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Box::pin(std::future::ready(Err(OwnershipError::Unavailable(format!(
+                "lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes"
+            )))));
+        }
+        let mut leases = self.leases.0.lock();
+        let Some(slot) = leases.slots.get_mut(key).filter(|s| s.epoch == epoch && s.holder == self.owner) else {
+            return Box::pin(std::future::ready(Err(OwnershipError::Lost)));
+        };
+        if let Some(bytes) = value {
+            let seq = if slot.value_epoch == epoch { slot.value_seq + 1 } else { 1 };
+            slot.value_epoch = epoch;
+            slot.value_seq = seq;
+            slot.value = Some(bytes);
+        }
+        slot.preferred_next = (!grace.is_zero()).then(|| (target_node.to_owned(), Instant::now() + grace));
+        slot.holder = 0;
+        leases.watch_notify.notify_waiters();
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn wait_change(
+        &self,
+        key: &str,
+        last: Option<&LeaseSnapshot>,
+        max_wait: Duration,
+    ) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let key = key.to_owned();
+        let last = last.cloned();
+        let notify = self.leases.0.lock().watch_notify.clone();
+        Box::pin(async move {
+            let mut notified = std::pin::pin!(notify.notified());
+            notified.as_mut().enable();
+            let current = self.inspect(&key).await?;
+            if last.as_ref().is_none_or(|prev| prev != &current) {
+                return Ok(current);
+            }
+            if !max_wait.is_zero() {
+                let _ = tokio::time::timeout(max_wait, notified).await;
+            }
+            self.inspect(&key).await
+        })
     }
 }
 

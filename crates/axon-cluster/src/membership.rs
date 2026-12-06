@@ -58,6 +58,13 @@ impl View {
         self.index(id).ok().map(|i| &self.members[i])
     }
 
+    /// Returns `true` if `node` is present in this view, reachable, and running under the exact
+    /// `incarnation` (boot id). Returns `false` if the node left, is unreachable, or restarted with
+    /// a different incarnation.
+    pub fn is_boot_alive(&self, node: &str, incarnation: u128) -> bool {
+        self.get(node).is_some_and(|m| m.reachable && m.record.incarnation == incarnation)
+    }
+
     /// Verified TLS peer principal for `id`, if learned from an authenticated session (or this node's own TLS cert).
     pub fn principal(&self, id: &str) -> Option<&PeerPrincipal> {
         self.principals.get(id)

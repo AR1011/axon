@@ -384,12 +384,15 @@ pub(crate) fn decode_held(body: Bytes) -> Option<(Vec<String>, bool)> {
 
 const META_INSPECT: u8 = 1;
 const META_PUT_VALUE: u8 = 2;
+const META_TRANSFER: u8 = 3;
+const META_WATCH: u8 = 4;
 
 const META_INSPECTED: u8 = 1;
 const META_ACCEPTED: u8 = 2;
 const META_REFUSED: u8 = 3;
 const META_WARMING: u8 = 4;
 const META_FULL: u8 = 5;
+const META_WATCHED: u8 = 6;
 
 /// Committed opaque metadata payload bound to a lease key, ordered strictly by `(epoch, seq)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,9 +403,31 @@ pub(crate) struct StoredValue {
 }
 
 /// Zero-copy borrowed request on the `axon.lease.meta` endpoint.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MetaReqBorrowed<'a> {
-    Inspect { key: &'a str },
-    PutValue { key: &'a str, epoch: u64, node: &'a str, seq: u64, value: Option<Bytes> },
+    Inspect {
+        key: &'a str,
+    },
+    PutValue {
+        key: &'a str,
+        epoch: u64,
+        node: &'a str,
+        seq: u64,
+        value: Option<Bytes>,
+    },
+    Transfer {
+        key: &'a str,
+        epoch: u64,
+        node: &'a str,
+        target_node: &'a str,
+        grace_ms: u32,
+        value: Option<(u64, Bytes)>,
+    },
+    Watch {
+        key: &'a str,
+        since_version: u64,
+        hold_ms: u32,
+    },
 }
 
 /// Reply on the `axon.lease.meta` endpoint.
@@ -413,6 +438,7 @@ pub(crate) enum MetaRep {
     Refused(u64),
     Warming,
     Full,
+    Watched(u64),
 }
 
 fn put_opt_bytes(out: &mut BytesMut, value: Option<&Bytes>) {
@@ -461,6 +487,44 @@ pub(crate) fn encode_meta_put_value(key: &str, epoch: u64, node: &str, seq: u64,
     out.freeze()
 }
 
+pub(crate) fn encode_meta_transfer(
+    key: &str,
+    epoch: u64,
+    node: &str,
+    target_node: &str,
+    grace: Duration,
+    value: Option<(u64, &Bytes)>,
+) -> Bytes {
+    let val_len = value.map_or(1, |(_, d)| 1 + 8 + 2 + d.len());
+    let cap = 1 + (2 + key.len()) + 8 + (2 + node.len()) + (2 + target_node.len()) + 4 + val_len;
+    let mut out = BytesMut::with_capacity(cap);
+    out.put_u8(META_TRANSFER);
+    put_str(&mut out, key);
+    out.put_u64(epoch);
+    put_str(&mut out, node);
+    put_str(&mut out, target_node);
+    out.put_u32(grace.as_millis().min(u32::MAX as u128) as u32);
+    match value {
+        Some((seq, data)) => {
+            out.put_u8(1);
+            out.put_u64(seq);
+            out.put_u16(data.len() as u16);
+            out.put_slice(data);
+        }
+        None => out.put_u8(0),
+    }
+    out.freeze()
+}
+
+pub(crate) fn encode_meta_watch(key: &str, since_version: u64, hold: Duration) -> Bytes {
+    let mut out = BytesMut::with_capacity(1 + 2 + key.len() + 8 + 4);
+    out.put_u8(META_WATCH);
+    put_str(&mut out, key);
+    out.put_u64(since_version);
+    out.put_u32(hold.as_millis().min(u32::MAX as u128) as u32);
+    out.freeze()
+}
+
 pub(crate) fn decode_meta_req_borrowed(body: &Bytes) -> Option<MetaReqBorrowed<'_>> {
     let mut buf = &body[..];
     let req = match take_u8(&mut buf)? {
@@ -472,6 +536,33 @@ pub(crate) fn decode_meta_req_borrowed(body: &Bytes) -> Option<MetaReqBorrowed<'
             let seq = take_u64(&mut buf)?;
             let value = take_opt_bytes_ref(body, &mut buf)?;
             MetaReqBorrowed::PutValue { key, epoch, node, seq, value }
+        }
+        META_TRANSFER => {
+            let key = take_str_slice(&mut buf)?;
+            let epoch = take_u64(&mut buf)?;
+            let node = take_str_slice(&mut buf)?;
+            let target_node = take_str_slice(&mut buf)?;
+            let grace_ms = take_u32(&mut buf)?;
+            let value = match take_u8(&mut buf)? {
+                0 => None,
+                1 => {
+                    let seq = take_u64(&mut buf)?;
+                    let len = take_u16(&mut buf)? as usize;
+                    if len > MAX_LEASE_VALUE_BYTES {
+                        return None;
+                    }
+                    let data = body.slice_ref(take_slice(&mut buf, len)?);
+                    Some((seq, data))
+                }
+                _ => return None,
+            };
+            MetaReqBorrowed::Transfer { key, epoch, node, target_node, grace_ms, value }
+        }
+        META_WATCH => {
+            let key = take_str_slice(&mut buf)?;
+            let since_version = take_u64(&mut buf)?;
+            let hold_ms = take_u32(&mut buf)?;
+            MetaReqBorrowed::Watch { key, since_version, hold_ms }
         }
         _ => return None,
     };
@@ -514,6 +605,12 @@ pub(crate) fn encode_meta_rep(rep: &MetaRep) -> Bytes {
         }
         MetaRep::Warming => Bytes::from_static(&[META_WARMING]),
         MetaRep::Full => Bytes::from_static(&[META_FULL]),
+        MetaRep::Watched(version) => {
+            let mut out = BytesMut::with_capacity(9);
+            out.put_u8(META_WATCHED);
+            out.put_u64(*version);
+            out.freeze()
+        }
     }
 }
 
@@ -547,6 +644,7 @@ pub(crate) fn decode_meta_rep(body: Bytes) -> Option<MetaRep> {
         META_REFUSED => MetaRep::Refused(take_u64(&mut buf)?),
         META_WARMING => MetaRep::Warming,
         META_FULL => MetaRep::Full,
+        META_WATCHED => MetaRep::Watched(take_u64(&mut buf)?),
         _ => return None,
     };
     buf.is_empty().then_some(rep)
@@ -556,6 +654,10 @@ struct Slot {
     promise: Ballot,
     lease: Option<(Ballot, Duration)>,
     value: Option<StoredValue>,
+    /// Short directed-transfer reservation `(target_node_id, expires_at)`.
+    preferred_next: Option<(Arc<str>, Duration)>,
+    /// Monotonic acceptor-local change version bumped on ownership/value transitions.
+    change_ver: u64,
     touched: Duration,
     /// The log's frame of its last grant, release, or value write: an answer about the key waits until it is synced.
     logged: u64,
@@ -564,6 +666,10 @@ struct Slot {
 impl Slot {
     fn live(&self, now: Duration) -> Option<&Ballot> {
         self.lease.as_ref().filter(|(_, until)| now < *until).map(|(b, _)| b)
+    }
+
+    fn preferred(&self, now: Duration) -> Option<&Arc<str>> {
+        self.preferred_next.as_ref().filter(|(_, until)| now < *until).map(|(target, _)| target)
     }
 
     /// Whether its lease, live or run out, was granted under `(epoch, node)`.
@@ -580,10 +686,12 @@ impl Slot {
     #[inline]
     fn evict_at(&self, wait: Duration) -> Duration {
         let touch_end = self.touched + wait;
+        let pref_end = self.preferred_next.as_ref().map_or(Duration::ZERO, |(_, until)| *until + wait);
+        let base = touch_end.max(pref_end);
         match &self.lease {
-            Some((_, until)) => (*until + wait.max(LISTED)).max(touch_end),
+            Some((_, until)) => (*until + wait.max(LISTED)).max(base),
             None if self.has_live_value() => Duration::MAX,
-            None => touch_end,
+            None => base,
         }
     }
 }
@@ -1003,6 +1111,8 @@ impl LoadedLog {
                             promise: placeholder_promise.clone(),
                             lease: Some((Ballot { epoch, node: node_arc }, Duration::ZERO)),
                             value: None,
+                            preferred_next: None,
+                            change_ver: 0,
                             touched: Duration::ZERO,
                             logged: 0,
                         },
@@ -1050,6 +1160,8 @@ impl LoadedLog {
                             promise: placeholder_promise.clone(),
                             lease: None,
                             value: Some(val),
+                            preferred_next: None,
+                            change_ver: 0,
                             touched: Duration::ZERO,
                             logged: 0,
                         },
@@ -1138,6 +1250,8 @@ pub(crate) struct Acceptor {
     min_evict_at: Duration,
     /// Incremented whenever any slot's lease holder is added, changed, released, or forgotten.
     held_gen: u64,
+    /// Monotonic counter bumped whenever any key's lease state or value changes, driving watch notifications.
+    change_seq: u64,
     max: usize,
     /// The restart wait; a slot without a live lease is kept this long after its last use.
     wait: Duration,
@@ -1164,6 +1278,7 @@ impl Acceptor {
             value_bytes: 0,
             min_evict_at: Duration::MAX,
             held_gen: 0,
+            change_seq: 0,
             max,
             wait,
             log: None,
@@ -1186,8 +1301,15 @@ impl Acceptor {
         if cap > 0 {
             self.slots = SlotTable::with_capacity(cap);
             for (key, ballot) in stored.leases {
-                let slot =
-                    Slot { promise: floor.clone(), lease: Some((ballot, until)), value: None, touched: now, logged: 0 };
+                let slot = Slot {
+                    promise: floor.clone(),
+                    lease: Some((ballot, until)),
+                    value: None,
+                    preferred_next: None,
+                    change_ver: 0,
+                    touched: now,
+                    logged: 0,
+                };
                 self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
                 self.slots.insert_new(key, slot);
             }
@@ -1196,7 +1318,15 @@ impl Acceptor {
                 if let Some(slot) = self.slots.get_mut(&key) {
                     slot.value = Some(val);
                 } else {
-                    let slot = Slot { promise: floor.clone(), lease: None, value: Some(val), touched: now, logged: 0 };
+                    let slot = Slot {
+                        promise: floor.clone(),
+                        lease: None,
+                        value: Some(val),
+                        preferred_next: None,
+                        change_ver: 0,
+                        touched: now,
+                        logged: 0,
+                    };
                     self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
                     self.slots.insert_new(key, slot);
                 }
@@ -1265,6 +1395,17 @@ impl Acceptor {
 
     pub fn held_gen(&self) -> u64 {
         self.held_gen
+    }
+
+    /// Monotonic acceptor-local change version for `key`, bumped on every grant, release,
+    /// transfer, or metadata value write.
+    pub fn key_version(&self, key: &str) -> u64 {
+        self.slots.get(key).map_or(0, |s| s.change_ver)
+    }
+
+    /// Expiry timestamp of a currently live lease on `key`, if any (so watchers can wake on expiry).
+    pub fn key_live_until(&self, key: &str, now: Duration) -> Option<Duration> {
+        self.slots.get(key)?.lease.as_ref().filter(|(_, until)| now < *until).map(|(_, until)| *until)
     }
 
     pub fn leases(&self, now: Duration) -> usize {
@@ -1398,6 +1539,8 @@ impl Acceptor {
                     slot.lease = None;
                     self.stored -= 1;
                     self.held_gen += 1;
+                    self.change_seq += 1;
+                    slot.change_ver = self.change_seq;
                     self.min_evict_at = self.min_evict_at.min(slot.touched + self.wait);
                     if let Some(log) = &mut self.log {
                         slot.logged = log.record_release(key, epoch);
@@ -1431,6 +1574,18 @@ impl Acceptor {
             {
                 return (Answer::Promised(Some(holder.node.clone())), slot.logged);
             }
+            // Enforce active directed-transfer preference for non-target contenders without
+            // mutating the acceptor promise so the preferred target acquires immediately.
+            if let Some(preferred) = slot.preferred(now).filter(|t| ***t != *node_of(node)) {
+                return match kind {
+                    Kind::Prepare => (Answer::Promised(Some(preferred.clone())), slot.logged),
+                    Kind::Propose(_) => {
+                        self.refused += 1;
+                        (Answer::Refused(slot.promise.epoch), slot.logged)
+                    }
+                    Kind::Release => unreachable!(),
+                };
+            }
             if slot.promise.epoch != epoch || *slot.promise.node != *node {
                 let n = node_arc.get_or_insert_with(|| intern_node(&mut self.nodes, node)).clone();
                 slot.promise = Ballot { epoch, node: n };
@@ -1441,6 +1596,7 @@ impl Acceptor {
                 Kind::Propose(lease) => {
                     let until = now + lease.min(MAX_LEASE);
                     self.top = self.top.max(epoch);
+                    slot.preferred_next = None;
                     if held_same {
                         if let Some((_, u)) = &mut slot.lease {
                             *u = until;
@@ -1450,6 +1606,8 @@ impl Acceptor {
                         let n = node_arc.get_or_insert_with(|| intern_node(&mut self.nodes, node)).clone();
                         slot.lease = Some((Ballot { epoch, node: n }, until));
                         self.held_gen += 1;
+                        self.change_seq += 1;
+                        slot.change_ver = self.change_seq;
                         if let Some(log) = self.log.as_mut() {
                             slot.logged = log.record_grant(key, epoch, node);
                         }
@@ -1480,11 +1638,14 @@ impl Acceptor {
         let n = node_arc.get_or_insert_with(|| intern_node(&mut self.nodes, node)).clone();
         let promise = Ballot { epoch, node: n };
         let mut logged = 0;
+        let mut change_ver = 0;
         let (lease, answer) = match kind {
             Kind::Propose(lease_dur) => {
                 self.top = self.top.max(epoch);
                 self.stored += 1;
                 self.held_gen += 1;
+                self.change_seq += 1;
+                change_ver = self.change_seq;
                 if let Some(log) = self.log.as_mut() {
                     logged = log.record_grant(key, epoch, node);
                 }
@@ -1492,7 +1653,7 @@ impl Acceptor {
             }
             _ => (None, Answer::Promised(None)),
         };
-        let slot = Slot { promise, lease, value: None, touched: now, logged };
+        let slot = Slot { promise, lease, value: None, preferred_next: None, change_ver, touched: now, logged };
         self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
         let k = match key_arc {
             Some(k) => k.clone(),
@@ -1626,6 +1787,84 @@ impl Acceptor {
         }
         self.value_bytes += value_wire_bytes(key, &stored);
         slot.value = Some(stored);
+        self.change_seq += 1;
+        slot.change_ver = self.change_seq;
+        let log = self.log.as_ref().filter(|l| !l.failing);
+        let wait = log.and_then(|l| (slot.logged > l.synced).then_some(slot.logged));
+        (MetaRep::Accepted, wait)
+    }
+
+    /// Atomically transfers `key` held by `(epoch, node)` to `target_node`: optionally updates
+    /// the stored metadata value, installs a drift-bounded `preferred_next` reservation lasting
+    /// `grace` (capped to `self.wait`), and releases the lease in one step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transfer_key(
+        &mut self,
+        key: &str,
+        epoch: u64,
+        node: &str,
+        target_node: &str,
+        value: Option<(u64, Bytes)>,
+        grace: Duration,
+        now: Duration,
+    ) -> (MetaRep, Option<u64>) {
+        if self.warming(now) {
+            return (MetaRep::Warming, None);
+        }
+        if target_node.is_empty()
+            || value.as_ref().is_some_and(|(seq, data)| *seq == 0 || data.len() > MAX_LEASE_VALUE_BYTES)
+        {
+            self.refused += 1;
+            return (MetaRep::Refused(self.floor), None);
+        }
+        if self.log.as_ref().is_some_and(|l| l.unwritten.len() >= MAX_UNWRITTEN) {
+            self.store_behind += 1;
+            return (MetaRep::Full, None);
+        }
+        let Some(slot) = self.slots.get_mut(key) else {
+            self.refused += 1;
+            return (MetaRep::Refused(self.floor), None);
+        };
+        if !slot.promise.admits(epoch, node) {
+            self.refused += 1;
+            return (MetaRep::Refused(slot.promise.epoch), None);
+        }
+        let live_match = slot.live(now).is_some_and(|b| b.epoch == epoch && *b.node == *node);
+        if !live_match {
+            self.refused += 1;
+            return (MetaRep::Refused(slot.promise.epoch.max(self.floor)), None);
+        }
+        if let Some((seq, data)) = value {
+            if let Some(existing) = &slot.value
+                && (epoch, seq) < (existing.epoch, existing.seq)
+            {
+                self.refused += 1;
+                return (MetaRep::Refused(existing.epoch), None);
+            }
+            let stored = StoredValue { epoch, seq, data: Some(data) };
+            self.top = self.top.max(epoch);
+            if let Some(log) = self.log.as_mut() {
+                slot.logged = log.record_value(key, &stored);
+            }
+            if let Some(old) = &slot.value {
+                self.value_bytes -= value_wire_bytes(key, old);
+            }
+            self.value_bytes += value_wire_bytes(key, &stored);
+            slot.value = Some(stored);
+        }
+        let clamped_grace = grace.min(self.wait).min(MAX_LEASE);
+        let target_arc = intern_node(&mut self.nodes, target_node);
+        slot.preferred_next = (!clamped_grace.is_zero()).then_some((target_arc, now + clamped_grace));
+        slot.lease = None;
+        self.stored -= 1;
+        self.held_gen += 1;
+        self.change_seq += 1;
+        slot.change_ver = self.change_seq;
+        slot.touched = now;
+        if let Some(log) = self.log.as_mut() {
+            slot.logged = log.record_release(key, epoch);
+        }
+        self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
         let log = self.log.as_ref().filter(|l| !l.failing);
         let wait = log.and_then(|l| (slot.logged > l.synced).then_some(slot.logged));
         (MetaRep::Accepted, wait)
@@ -2125,6 +2364,34 @@ impl Proposer {
     pub fn release_at(&mut self, key: &str, epoch: u64, now: Duration, out: &mut Vec<Out>) {
         if self.holds(key, now) == Some(epoch) {
             self.release(key, out);
+        }
+    }
+
+    /// Drops `key` from local proposer tracking without sending a separate `Release` item
+    /// (used by atomic `transfer_to`, which releases at acceptors in its own quorum round).
+    pub fn forget_local(&mut self, key: &str, epoch: u64, out: &mut Vec<Out>) {
+        let Some(&slot) = self.index.get(key) else { return };
+        let matches =
+            self.entries[slot].as_ref().is_some_and(|e| e.state.held.as_ref().is_some_and(|h| h.epoch == epoch));
+        if !matches {
+            return;
+        }
+        let Some(entry) = self.entries[slot].take() else { return };
+        self.index.remove(&entry.key);
+        self.slot_gen[slot] = self.slot_gen[slot].wrapping_add(1);
+        self.free.push(slot);
+        let mut state = entry.state;
+        match &state.round {
+            Some(r) if r.renew => drop(set_round(&mut self.renewals, &mut state, None)),
+            Some(_) => {
+                let _ = set_round(&mut self.renewals, &mut state, None);
+                out.push(Out::Done {
+                    key: entry.key,
+                    renew: false,
+                    result: Err(OwnershipError::Unavailable("superseded".into())),
+                });
+            }
+            None => {}
         }
     }
 

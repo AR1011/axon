@@ -108,12 +108,14 @@ pub enum SpawnRefusal {
     /// heard for `heartbeat_grace` and no peer lists it, as after a long pause, or at start while its seeds still warm
     /// up). Refused at once, and under an authority [`get_or_spawn`](crate::Cluster::get_or_spawn) asks the next node.
     Isolated = 9,
+    /// Lookup-only keyed resolution (`find_keyed`) found no running actor for the key.
+    NotFound = 10,
 }
 
 impl SpawnRefusal {
     pub(crate) fn from_code(code: u8) -> Self {
         use SpawnRefusal::*;
-        [UnknownKind, Forbidden, Capacity, NotOwner, Leaving, Failed, Ownership, Held, Isolated]
+        [UnknownKind, Forbidden, Capacity, NotOwner, Leaving, Failed, Ownership, Held, Isolated, NotFound]
             .into_iter()
             .find(|r| r.clone() as u8 == code)
             .unwrap_or(Failed)
@@ -226,7 +228,7 @@ impl ClusterError {
                 | Net::Closed
                 | Net::PeerClosed,
             ) => Retry::Later,
-            Self::Spawn(Refused::NotOwner | Refused::Leaving | Refused::UnknownKind, _)
+            Self::Spawn(Refused::NotOwner | Refused::Leaving | Refused::UnknownKind | Refused::NotFound, _)
             | Self::NotFound
             | Self::SchemaMismatch { .. }
             | Self::NoCandidate

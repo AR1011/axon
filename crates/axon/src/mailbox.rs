@@ -61,6 +61,11 @@ impl Fence {
     pub fn is_open(&self) -> bool {
         nanos(self.0.0.now()) < self.0.1.load(Ordering::Relaxed)
     }
+
+    /// Time remaining until this fence closes, or `Duration::ZERO` if already closed.
+    pub fn remaining(&self) -> Duration {
+        Duration::from_nanos(self.0.1.load(Ordering::Relaxed).saturating_sub(nanos(self.0.0.now())))
+    }
 }
 
 /// Whoever asks, an actor past its fence stops because of it: its owner knows why it ends.

@@ -11,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ use axon::{
 use axon_net::{Identity, Lane, PeerPrincipal};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
@@ -188,11 +189,66 @@ impl Endpoints {
     }
 }
 
+/// Shared loss signal fired the moment a lease is lost, fenced, liveness-staled, or released.
+#[derive(Default)]
+pub(crate) struct LeaseLoss {
+    lost: AtomicBool,
+    notify: Notify,
+}
+
+impl LeaseLoss {
+    pub(crate) fn fire(&self) {
+        if !self.lost.swap(true, Release) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(Acquire)
+    }
+
+    pub(crate) fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+/// Optional per-lease liveness counter tracked by the cluster's renewal loop.
+pub(crate) struct LeaseLiveness {
+    counter: Arc<AtomicU64>,
+    stale_after: Duration,
+    last_value: u64,
+    last_changed: Instant,
+}
+
+impl LeaseLiveness {
+    pub(crate) fn new(counter: Arc<AtomicU64>, stale_after: Duration, now: Instant) -> Self {
+        let last_value = counter.load(Relaxed);
+        Self { counter, stale_after, last_value, last_changed: now }
+    }
+
+    /// Samples the counter and returns `true` if it has been stuck for at least `stale_after`.
+    fn check_stale(&mut self, now: Instant) -> bool {
+        let cur = self.counter.load(Relaxed);
+        if cur != self.last_value {
+            self.last_value = cur;
+            self.last_changed = now;
+            return false;
+        }
+        now.saturating_duration_since(self.last_changed) >= self.stale_after
+    }
+
+    fn deadline(&self) -> Instant {
+        self.last_changed + self.stale_after
+    }
+}
+
 /// A lease held here, and the fence of the actor it covers: a process paused past `until` wakes to an actor
 /// that stops before handling what queued meanwhile, without waiting for the renew loop to be polled.
 pub(crate) struct Lease {
     epoch: u64,
     pub fence: Fence,
+    pub loss: Arc<LeaseLoss>,
+    liveness: Option<LeaseLiveness>,
     /// `lease_grace` after the last acquire or renew that held it was sent.
     until: Instant,
     /// Deadline currently written into `fence` (always `<= until`).
@@ -225,11 +281,61 @@ pub(crate) struct LeaseTable {
     min_fence_until: Option<Instant>,
     /// Upper bound on `granted` among `entries` (`None` when empty).
     max_granted: Option<Instant>,
+    /// Count of entries in this shard that carry a `LeaseLiveness` monitor.
+    liveness_count: usize,
+}
+
+pub(crate) enum HoldKind {
+    Actor,
+    Standalone(Option<(Arc<AtomicU64>, Duration)>),
 }
 
 impl LeaseTable {
     pub(crate) fn min_until(&self) -> Option<Instant> {
         self.min_until
+    }
+
+    pub(crate) fn next_liveness_check(&self) -> Option<Instant> {
+        if self.liveness_count == 0 {
+            return None;
+        }
+        self.entries.iter().filter_map(|e| e.lease.liveness.as_ref().map(LeaseLiveness::deadline)).min()
+    }
+
+    pub(crate) fn extract_stale_liveness(&mut self, now: Instant) -> Vec<(Arc<str>, Lease)> {
+        if self.liveness_count == 0 {
+            return Vec::new();
+        }
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            let is_stale = self.entries[i].lease.liveness.as_mut().is_some_and(|l| l.check_stale(now));
+            if is_stale {
+                let removed = self.entries.swap_remove(i);
+                self.index.remove(&removed.name);
+                if i < self.entries.len()
+                    && let Some(slot) = self.index.get_mut(&self.entries[i].name)
+                {
+                    *slot = i;
+                }
+                self.liveness_count = self.liveness_count.saturating_sub(1);
+                self.lost.insert(removed.name.clone(), removed.lease.epoch);
+                stale.push((removed.name, removed.lease));
+            } else {
+                i += 1;
+            }
+        }
+        if !stale.is_empty() {
+            if self.entries.is_empty() {
+                self.bulk = None;
+                self.min_until = None;
+                self.min_fence_until = None;
+                self.max_granted = None;
+            } else {
+                self.recompute_bounds();
+            }
+        }
+        stale
     }
 
     fn effective_until(&self, lease: &Lease) -> Instant {
@@ -252,10 +358,20 @@ impl LeaseTable {
         let until = lease.until;
         let fence_until = lease.fence_until;
         let granted = lease.granted;
+        let has_live = lease.liveness.is_some();
         if let Some(&i) = self.index.get(&name) {
+            if self.entries[i].lease.liveness.is_some() {
+                self.liveness_count = self.liveness_count.saturating_sub(1);
+            }
+            if has_live {
+                self.liveness_count += 1;
+            }
             self.entries[i].lease = lease;
             self.recompute_bounds();
             return;
+        }
+        if has_live {
+            self.liveness_count += 1;
         }
         let idx = self.entries.len();
         self.entries.push(LeaseEntry { name: name.clone(), lease });
@@ -272,8 +388,12 @@ impl LeaseTable {
         asked: Instant,
         lease_grace: Duration,
         clock: &axon::Clock,
-        standalone: bool,
-    ) -> Result<Fence, OwnershipError> {
+        kind: HoldKind,
+    ) -> Result<(Fence, Arc<LeaseLoss>), OwnershipError> {
+        let (standalone, liveness) = match kind {
+            HoldKind::Actor => (false, None),
+            HoldKind::Standalone(l) => (true, l),
+        };
         // Given up here and not yet released: the authority answered from the hold that lapsed.
         if !self.lost.is_empty() && self.lost.get(lease.as_ref()) == Some(&epoch) {
             return Err(OwnershipError::Held(None));
@@ -282,15 +402,27 @@ impl LeaseTable {
         if let Some(&i) = self.index.get(lease.as_ref())
             && self.entries[i].lease.epoch == epoch
         {
-            return Ok(self.entries[i].lease.fence.clone());
+            let existing = &self.entries[i].lease;
+            return Ok((existing.fence.clone(), existing.loss.clone()));
         }
         let (until, granted) = (asked + lease_grace, Instant::now());
         let fence = Fence::new(clock, until.saturating_duration_since(granted));
+        let loss = Arc::new(LeaseLoss::default());
+        let liveness = liveness.map(|(counter, stale_after)| LeaseLiveness::new(counter, stale_after, granted));
         self.insert(
             lease.clone(),
-            Lease { epoch, fence: fence.clone(), until, fence_until: until, granted, standalone },
+            Lease {
+                epoch,
+                fence: fence.clone(),
+                loss: loss.clone(),
+                liveness,
+                until,
+                fence_until: until,
+                granted,
+                standalone,
+            },
         );
-        Ok(fence)
+        Ok((fence, loss))
     }
 
     pub(crate) fn standalone_count(&self) -> usize {
@@ -309,7 +441,11 @@ impl LeaseTable {
                 {
                     *slot = i;
                 }
+                if removed.lease.liveness.is_some() {
+                    self.liveness_count = self.liveness_count.saturating_sub(1);
+                }
                 removed.lease.fence.hold_for(Duration::ZERO);
+                removed.lease.loss.fire();
                 out.push((removed.name, removed.lease.epoch));
             } else {
                 i += 1;
@@ -339,6 +475,9 @@ impl LeaseTable {
             {
                 *slot = i;
             }
+            if removed.lease.liveness.is_some() {
+                self.liveness_count = self.liveness_count.saturating_sub(1);
+            }
             if self.entries.is_empty() {
                 self.bulk = None;
                 self.min_until = None;
@@ -354,6 +493,7 @@ impl LeaseTable {
     pub(crate) fn close_all_fences(&self) {
         for entry in &self.entries {
             entry.lease.fence.hold_for(Duration::ZERO);
+            entry.lease.loss.fire();
         }
     }
 
@@ -481,6 +621,9 @@ impl LeaseTable {
                 {
                     *slot = i;
                 }
+                if removed.lease.liveness.is_some() {
+                    self.liveness_count = self.liveness_count.saturating_sub(1);
+                }
                 self.lost.insert(removed.name.clone(), removed.lease.epoch);
                 gone.push((removed.name, removed.lease));
             } else {
@@ -500,6 +643,7 @@ impl LeaseTable {
         self.min_until = None;
         self.min_fence_until = None;
         self.max_granted = None;
+        self.liveness_count = 0;
     }
 }
 
@@ -525,6 +669,21 @@ impl LeaseShards {
         self.0.iter().filter_map(|s| s.lock().min_until()).min()
     }
 
+    pub(crate) fn next_liveness_check(&self) -> Option<Instant> {
+        self.0.iter().filter_map(|s| s.lock().next_liveness_check()).min()
+    }
+
+    pub(crate) fn extract_stale_liveness(&self, now: Instant) -> Vec<(Arc<str>, Lease)> {
+        let mut stale = Vec::new();
+        for s in &self.0 {
+            let mut shard = s.lock();
+            if shard.liveness_count > 0 {
+                stale.extend(shard.extract_stale_liveness(now));
+            }
+        }
+        stale
+    }
+
     pub(crate) fn get_if_valid(&self, name: &str, now: Instant) -> Option<u64> {
         self.shard(name).lock().get_if_valid(name, now)
     }
@@ -537,18 +696,19 @@ impl LeaseShards {
         lease_grace: Duration,
         clock: &axon::Clock,
     ) -> Result<Fence, OwnershipError> {
-        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, false)
+        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, HoldKind::Actor).map(|(f, _)| f)
     }
 
-    pub(crate) fn hold_standalone(
+    pub(crate) fn hold_standalone_with(
         &self,
         lease: &Arc<str>,
         epoch: u64,
         asked: Instant,
         lease_grace: Duration,
         clock: &axon::Clock,
-    ) -> Result<Fence, OwnershipError> {
-        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, true)
+        liveness: Option<(Arc<AtomicU64>, Duration)>,
+    ) -> Result<(Fence, Arc<LeaseLoss>), OwnershipError> {
+        self.shard(lease).lock().hold(lease, epoch, asked, lease_grace, clock, HoldKind::Standalone(liveness))
     }
 
     pub(crate) fn standalone_count(&self) -> usize {
@@ -658,6 +818,8 @@ pub(crate) struct SpawnRequest {
     /// owned.
     passed: Vec<String>,
     args: Bytes,
+    /// When true, resolves an already-running keyed actor without ever spawning a new one on miss.
+    lookup_only: bool,
 }
 
 struct Placed {
@@ -796,13 +958,24 @@ fn epoch_suffix(epoch: Option<u64>) -> String {
 
 impl SpawnRequest {
     fn new(kind: &str, key: Option<String>, placement: Arc<Placement>, args: Bytes) -> Self {
-        Self { kind: kind.to_owned(), key, placement, passed: Vec::new(), args }
+        Self { kind: kind.to_owned(), key, placement, passed: Vec::new(), args, lookup_only: false }
+    }
+
+    fn lookup(kind: &str, key: String, placement: Arc<Placement>) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            key: Some(key),
+            placement,
+            passed: Vec::new(),
+            args: Bytes::new(),
+            lookup_only: true,
+        }
     }
 
     fn encode(&self) -> Bytes {
         let mut out = BytesMut::with_capacity(64 + self.args.len());
         let has_principals = !self.placement.required_principals.is_empty();
-        let flags = (self.key.is_some() as u8) | ((has_principals as u8) << 1);
+        let flags = (self.key.is_some() as u8) | ((has_principals as u8) << 1) | ((self.lookup_only as u8) << 2);
         out.put_u8(flags);
         put_str(&mut out, &self.kind);
         put_str(&mut out, self.key.as_deref().unwrap_or(""));
@@ -820,11 +993,12 @@ impl SpawnRequest {
 
     fn decode(mut body: Bytes) -> Option<Self> {
         let flags = body.try_get_u8().ok()?;
-        if flags > 3 {
+        if flags > 7 {
             return None;
         }
         let keyed = (flags & 1) != 0;
         let has_principals = (flags & 2) != 0;
+        let lookup_only = (flags & 4) != 0;
         let (kind, key) = (get_str(&mut body)?, get_str(&mut body)?);
         let required = get_map(&mut body)?;
         let preferred = get_map(&mut body)?;
@@ -836,7 +1010,14 @@ impl SpawnRequest {
         };
         let placement = Arc::new(Placement { required, preferred, required_principals, ..Default::default() });
         // A keyed actor keeps its args for life, and `body` is a slice of the transport's read buffer.
-        Some(Self { kind, key: keyed.then_some(key), placement, passed, args: Bytes::copy_from_slice(&body) })
+        Some(Self {
+            kind,
+            key: keyed.then_some(key),
+            placement,
+            passed,
+            args: Bytes::copy_from_slice(&body),
+            lookup_only,
+        })
     }
 }
 
@@ -1146,6 +1327,9 @@ impl Inner {
                             return Ok(placed);
                         }
                     }
+                    if request.lookup_only {
+                        return Err(ClusterError::Spawn(SpawnRefusal::NotFound, String::new()));
+                    }
                     if Instant::now() + HELD_RETRY >= deadline {
                         return Err(error);
                     }
@@ -1190,6 +1374,25 @@ impl Inner {
         let incarnation = self.engine.local.identity.incarnation;
         let route = |endpoints| Route { incarnation, epoch: 0, protocol: kind.protocol, endpoints };
         let placed = |u: &Unique| Placed { route: route(u.endpoints.to_arc()), epoch: u.epoch, started: false };
+
+        if request.lookup_only {
+            let Some(key) = request.key.as_deref() else {
+                return Err(refuse(SpawnRefusal::NotFound));
+            };
+            if let Some(existing) = kind.state.unique.lock().get(key).filter(|u| u.live()) {
+                return Ok(placed(existing));
+            }
+            if kind.leased
+                && let Some(authority) = &self.ownership
+                && let Ok(snap) = timeout(self.operation_timeout, authority.inspect(&lease_of(&kind.name, key))).await
+                && let Ok(snap) = snap
+                && let Some(holder) = snap.holder
+                && holder != self.local_node()
+            {
+                return Err((SpawnRefusal::Held, holder));
+            }
+            return Err(refuse(SpawnRefusal::NotFound));
+        }
 
         let slot = request.key.as_deref().map(|key| (kind.name.clone(), Arc::<str>::from(key)));
         let _taking = slot.as_ref().filter(|_| checked.is_some()).map(|slot| Taking::new(&self.taking, slot));
@@ -1709,7 +1912,8 @@ impl Inner {
             if !self.accepting_work() || self.system.upgrade().is_none() {
                 return Err(self.refused(SpawnRefusal::Leaving, String::new()));
             }
-            let Some((protocol, state)) = self.kinds.read().get(&request.kind).map(|k| (k.protocol, k.state.clone()))
+            let Some((protocol, leased, state)) =
+                self.kinds.read().get(&request.kind).map(|k| (k.protocol, k.leased, k.state.clone()))
             else {
                 return Err(self.refused(SpawnRefusal::UnknownKind, String::new()));
             };
@@ -1725,6 +1929,9 @@ impl Inner {
             });
             if let Some(placed) = placed {
                 return Ok(placed);
+            }
+            if request.lookup_only && (!leased || self.ownership.is_none()) {
+                return Err(ClusterError::Spawn(SpawnRefusal::NotFound, String::new()));
             }
         }
         // A caller that gives up must not leave a start half done, with its reservation, lease and slot.
@@ -2524,15 +2731,24 @@ impl Inner {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let first = self.leases.min_until();
+            let liveness_due = self.leases.next_liveness_check();
+            let wake_at = match (first, liveness_due) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             let renew = tokio::select! {
                 _ = tick.tick() => first.is_some(),
-                _ = sleep_until(first.unwrap_or_else(Instant::now)), if first.is_some() => false,
+                _ = sleep_until(wake_at.unwrap_or_else(Instant::now)), if wake_at.is_some() => false,
+                _ = self.lease_wake.notified() => false,
             };
             if self.engine.is_closed() {
                 return;
             }
+            // Release any liveness-stale leases BEFORE calling `authority.renew()` so those specific
+            // leases are never renewed while healthy leases on the same node continue renewing normally.
+            self.expire_stale_liveness(&authority).await;
             let mut lost = false;
-            if renew {
+            if renew && self.leases.min_until().is_some() {
                 let sent = Instant::now();
                 let mut renewal = std::pin::pin!(timeout(self.operation_timeout, authority.renew()));
                 // Keys come due on their own deadlines while the answer is out, and only those stop.
@@ -2564,6 +2780,21 @@ impl Inner {
         }
     }
 
+    async fn expire_stale_liveness(&self, authority: &Arc<dyn crate::OwnershipAuthority>) {
+        let stale = self.leases.extract_stale_liveness(Instant::now());
+        if stale.is_empty() {
+            return;
+        }
+        for (name, lease) in stale {
+            lease.fence.hold_for(Duration::ZERO);
+            lease.loss.fire();
+            self.events.record("lease_liveness_stale", name.as_ref(), format!("epoch {}", lease.epoch));
+            self.counters.leases_lost.fetch_add(1, Relaxed);
+            let _ = timeout(self.operation_timeout, authority.release(&name, lease.epoch)).await;
+            self.leases.remove_if_epoch(&name, lease.epoch);
+        }
+    }
+
     /// Fences and stops the actors whose leases are due, leaving every other key alone. The keys of eager kinds among
     /// them start again without a caller once their actors have ended.
     fn lose(&self) {
@@ -2573,7 +2804,10 @@ impl Inner {
             return;
         }
         // Fenced before `unique` is looked at: a start in flight either sees its fence shut or is found here.
-        gone.iter().for_each(|(_, lease)| lease.fence.hold_for(Duration::ZERO));
+        gone.iter().for_each(|(_, lease)| {
+            lease.fence.hold_for(Duration::ZERO);
+            lease.loss.fire();
+        });
         gone.iter().for_each(|(name, lease)| {
             self.events.record("lease_lost", name.as_ref(), format!("epoch {}", lease.epoch))
         });
@@ -3032,6 +3266,23 @@ impl Cluster {
         self.remote(self.0.place_keyed(request, (P::ID != 0).then_some(P::SCHEMA), Follow::Held).await?)
     }
 
+    /// Resolves an existing running keyed actor of `kind` for `key` without ever spawning a new one
+    /// on miss. Returns `Ok(None)` when the actor is not currently running.
+    pub async fn find_keyed<P: WireProtocol>(
+        &self,
+        kind: &str,
+        key: &str,
+        placement: &Placement,
+    ) -> Result<Option<RemoteRef<P>>, ClusterError> {
+        self.verify_placement_principals(Some(kind), placement).await;
+        let request = SpawnRequest::lookup(kind, key.to_owned(), self.0.intern_placement(placement));
+        match self.0.place_keyed(request, (P::ID != 0).then_some(P::SCHEMA), Follow::Held).await {
+            Ok(placed) => Ok(Some(self.remote(placed)?)),
+            Err(ClusterError::Spawn(SpawnRefusal::NotFound, _) | ClusterError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// The node this node's view places `key` on now, the first one [`get_or_spawn`](Self::get_or_spawn) asks. No
     /// I/O; `None` when no member matches.
     pub fn owner(&self, kind: &str, key: &str, placement: &Placement) -> Option<Arc<str>> {
@@ -3296,19 +3547,24 @@ mod tests {
             preferred: labels(&[("ssd", "1"), ("x", "")]),
             ..Default::default()
         };
-        for (key, passed) in [(None, vec![]), (Some("user 7".to_string()), vec!["n1".to_string(), "n2".to_string()])] {
+        for (key, passed, lookup_only) in [
+            (None, vec![], false),
+            (Some("user 7".to_string()), vec!["n1".to_string(), "n2".to_string()], false),
+            (Some("user 8".to_string()), vec![], true),
+        ] {
             let request = SpawnRequest {
                 kind: "session".into(),
                 key,
                 placement: Arc::new(placement.clone()),
                 passed,
                 args: Bytes::from_static(b"args"),
+                lookup_only,
             };
             let wire = request.encode();
             let back = SpawnRequest::decode(wire.clone()).unwrap();
             assert_eq!(
-                (&back.kind, &back.key, &*back.placement, &back.passed, &back.args),
-                (&request.kind, &request.key, &placement, &request.passed, &request.args)
+                (&back.kind, &back.key, &*back.placement, &back.passed, &back.args, back.lookup_only),
+                (&request.kind, &request.key, &placement, &request.passed, &request.args, request.lookup_only)
             );
             // Everything before the args is needed: any shorter body is refused.
             for cut in 0..wire.len() - request.args.len() {
@@ -3322,7 +3578,7 @@ mod tests {
         // The bytes a peer reads. When this fails you changed them: bump `axon_net::VERSIONS`.
         let placement = Arc::new(Placement { required: labels(&[("z", "a")]), ..Default::default() });
         let (key, passed, args) = (Some("7".into()), vec!["p".into()], Bytes::from_static(b"x"));
-        let request = SpawnRequest { kind: "k".into(), key, placement, passed, args };
+        let request = SpawnRequest { kind: "k".into(), key, placement, passed, args, lookup_only: false };
         assert_eq!(axon_net::VERSIONS, 8..=8, "the wire version moved: re-pin the bytes below");
         assert_eq!(
             &request.encode()[..],
@@ -3411,6 +3667,8 @@ mod tests {
                     fence_until: until,
                     granted: until,
                     standalone: false,
+                    liveness: None,
+                    loss: Arc::new(LeaseLoss::default()),
                 };
                 inner.leases.insert(name.clone(), lease);
                 go.store(round, SeqCst);

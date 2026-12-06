@@ -25,7 +25,7 @@ use self::core::{
     Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, META_SCHEMA, MetaRep, MetaReqBorrowed,
     Out, Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
     decode_meta_rep, decode_meta_req_borrowed, encode_answers, encode_held, encode_held_ask, encode_items,
-    encode_meta_inspect, encode_meta_put_value, encode_meta_rep, node_of,
+    encode_meta_inspect, encode_meta_put_value, encode_meta_rep, encode_meta_transfer, encode_meta_watch, node_of,
 };
 use crate::ownership::{LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, lease_hold, lease_wait};
 use crate::{
@@ -117,6 +117,8 @@ struct Shared {
     meta_seq: Mutex<HashMap<Arc<str>, (u64, u64)>>,
     /// Striped serialization locks for concurrent local metadata writes / CAS operations.
     meta_locks: Box<[tokio::sync::Mutex<()>]>,
+    /// Per-key last observed acceptor change versions, indexed by acceptor slot, for push watch long-polls.
+    watch_versions: Mutex<HashMap<Arc<str>, Vec<u64>>>,
     links: Vec<Mutex<Link>>,
     acquired: AtomicU64,
     held_by_other: AtomicU64,
@@ -132,6 +134,8 @@ struct HeldCache {
     keys: Vec<Arc<str>>,
 }
 
+const MAX_WATCHERS: usize = 1024;
+
 struct Accepting {
     core: Acceptor,
     swept: Duration,
@@ -142,6 +146,25 @@ struct Accepting {
     meta_waiting: Vec<(u64, MetaTo, MetaRep)>,
     /// Cached sorted keys for paginated `Holder::Node` scans at `core.held_gen()`.
     held_cache: Option<HeldCache>,
+    /// Active long-poll change watchers parked per key `(watch_id, reply_sink)`.
+    watchers: HashMap<Arc<str>, Vec<(u64, MetaTo)>>,
+    watcher_count: usize,
+    next_watch_id: u64,
+}
+
+impl Accepting {
+    fn wake_key_watchers(&mut self, key: &str, out: &mut Vec<(MetaTo, u64)>) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        if let Some(list) = self.watchers.remove(key) {
+            let ver = self.core.key_version(key);
+            self.watcher_count = self.watcher_count.saturating_sub(list.len());
+            for (_, to) in list {
+                out.push((to, ver));
+            }
+        }
+    }
 }
 
 /// Who an acceptor's answers go to.
@@ -229,6 +252,7 @@ impl PaxosLeases {
             gone: Mutex::default(),
             meta_seq: Mutex::default(),
             meta_locks: (0..4096).map(|_| tokio::sync::Mutex::new(())).collect(),
+            watch_versions: Mutex::default(),
             links,
             acquired: AtomicU64::new(0),
             held_by_other: AtomicU64::new(0),
@@ -411,7 +435,7 @@ impl Shared {
         };
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = acceptor_lock.lock();
-        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -421,13 +445,27 @@ impl Shared {
             self.writes.notify_one();
         }
         let (answers, frame) = core.answer_all(items, now, unix_us);
-        let Some(frame) = frame else {
-            return LocalAccept::Immediate(answers);
+        let mut woke = Vec::new();
+        if !acceptor.watchers.is_empty() {
+            for (item, ans) in items.iter().zip(&answers) {
+                if *ans == Answer::Accepted && item.kind != self::core::Kind::Prepare {
+                    acceptor.wake_key_watchers(&item.key, &mut woke);
+                }
+            }
+        }
+        let out = if let Some(frame) = frame {
+            let (tx, rx) = oneshot::channel();
+            acceptor.waiting.push((frame, To::Local(tx), answers));
+            self.writes.notify_one();
+            LocalAccept::Wait(rx)
+        } else {
+            LocalAccept::Immediate(answers)
         };
-        let (tx, rx) = oneshot::channel();
-        waiting.push((frame, To::Local(tx), answers));
-        self.writes.notify_one();
-        LocalAccept::Wait(rx)
+        drop(acceptor);
+        for (to, ver) in woke {
+            to.send(MetaRep::Watched(ver));
+        }
+        out
     }
 
     async fn finish_local(&self, acceptor: usize, rx: oneshot::Receiver<Vec<Answer>>) -> Option<Vec<Answer>> {
@@ -519,6 +557,9 @@ impl Shared {
             waiting: Vec::new(),
             meta_waiting: Vec::new(),
             held_cache: None,
+            watchers: HashMap::new(),
+            watcher_count: 0,
+            next_watch_id: 1,
         }));
         if let Some(files) = files {
             tokio::spawn(write_log(Arc::downgrade(self), self.writes.clone(), files, self.cfg.patience()));
@@ -554,7 +595,7 @@ impl Shared {
     fn accept(&self, items: &[Item], to: To) -> Result<(), &'static str> {
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -565,13 +606,25 @@ impl Shared {
             self.writes.notify_one();
         }
         let (answers, frame) = core.answer_all(items, now, unix_us);
-        let Some(frame) = frame else {
+        let mut woke = Vec::new();
+        if !acceptor.watchers.is_empty() {
+            for (item, ans) in items.iter().zip(&answers) {
+                if *ans == Answer::Accepted && item.kind != self::core::Kind::Prepare {
+                    acceptor.wake_key_watchers(&item.key, &mut woke);
+                }
+            }
+        }
+        if let Some(frame) = frame {
+            acceptor.waiting.push((frame, to, answers));
+            self.writes.notify_one();
+            drop(acceptor);
+        } else {
             drop(acceptor);
             to.send(answers);
-            return Ok(());
-        };
-        waiting.push((frame, to, answers));
-        self.writes.notify_one();
+        }
+        for (wto, ver) in woke {
+            wto.send(MetaRep::Watched(ver));
+        }
         Ok(())
     }
 
@@ -579,7 +632,7 @@ impl Shared {
     fn accept_borrowed(&self, node: &str, items: &[(&str, u64, self::core::Kind)], to: To) -> Result<(), &'static str> {
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -590,13 +643,25 @@ impl Shared {
             self.writes.notify_one();
         }
         let (answers, frame) = core.answer_borrowed(node, items, now, unix_us);
-        let Some(frame) = frame else {
+        let mut woke = Vec::new();
+        if !acceptor.watchers.is_empty() {
+            for (&(key, _, kind), ans) in items.iter().zip(&answers) {
+                if *ans == Answer::Accepted && kind != self::core::Kind::Prepare {
+                    acceptor.wake_key_watchers(key, &mut woke);
+                }
+            }
+        }
+        if let Some(frame) = frame {
+            acceptor.waiting.push((frame, to, answers));
+            self.writes.notify_one();
+            drop(acceptor);
+        } else {
             drop(acceptor);
             to.send(answers);
-            return Ok(());
-        };
-        waiting.push((frame, to, answers));
-        self.writes.notify_one();
+        }
+        for (wto, ver) in woke {
+            wto.send(MetaRep::Watched(ver));
+        }
         Ok(())
     }
 
@@ -627,7 +692,7 @@ impl Shared {
     ) -> Result<Result<MetaRep, oneshot::Receiver<MetaRep>>, &'static str> {
         let now = self.now();
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, meta_waiting, held_cache, .. } = &mut *acceptor;
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -637,21 +702,144 @@ impl Shared {
             self.writes.notify_one();
         }
         let (rep, frame) = core.put_value(key, epoch, node, seq, value, now);
-        let Some(frame) = frame else {
-            return Ok(Ok(rep));
+        let mut woke = Vec::new();
+        if rep == MetaRep::Accepted {
+            acceptor.wake_key_watchers(key, &mut woke);
+        }
+        let res = if let Some(frame) = frame {
+            let (tx, rx) = oneshot::channel();
+            acceptor.meta_waiting.push((frame, MetaTo::Local(tx), rep));
+            self.writes.notify_one();
+            Ok(Err(rx))
+        } else {
+            Ok(Ok(rep))
         };
-        let (tx, rx) = oneshot::channel();
-        meta_waiting.push((frame, MetaTo::Local(tx), rep));
-        self.writes.notify_one();
-        Ok(Err(rx))
+        drop(acceptor);
+        for (wto, ver) in woke {
+            wto.send(MetaRep::Watched(ver));
+        }
+        res
+    }
+
+    /// Synchronous local acceptor transfer, returning either an immediate reply or a sync waiter.
+    fn transfer_local_inline(
+        &self,
+        key: &str,
+        epoch: u64,
+        node: &str,
+        target_node: &str,
+        value: Option<(u64, Bytes)>,
+        grace: Duration,
+    ) -> Result<Result<MetaRep, oneshot::Receiver<MetaRep>>, &'static str> {
+        let now = self.now();
+        let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            self.writes.notify_one();
+        }
+        let (rep, frame) = core.transfer_key(key, epoch, node, target_node, value, grace, now);
+        let mut woke = Vec::new();
+        if rep == MetaRep::Accepted {
+            acceptor.wake_key_watchers(key, &mut woke);
+        }
+        let res = if let Some(frame) = frame {
+            let (tx, rx) = oneshot::channel();
+            acceptor.meta_waiting.push((frame, MetaTo::Local(tx), rep));
+            self.writes.notify_one();
+            Ok(Err(rx))
+        } else {
+            Ok(Ok(rep))
+        };
+        drop(acceptor);
+        for (wto, ver) in woke {
+            wto.send(MetaRep::Watched(ver));
+        }
+        res
+    }
+
+    /// Parks a watch waiter on this acceptor until `key` changes, its lease expires, or `hold` elapses.
+    fn park_watcher(
+        self: &Arc<Self>,
+        key: &str,
+        since_version: u64,
+        hold: Duration,
+        to: MetaTo,
+    ) -> Result<(), &'static str> {
+        let now = self.now();
+        let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
+        if acceptor.core.warming(now) {
+            drop(acceptor);
+            to.send(MetaRep::Warming);
+            return Ok(());
+        }
+        let cur_ver = acceptor.core.key_version(key);
+        if since_version != 0 && cur_ver != since_version {
+            drop(acceptor);
+            to.send(MetaRep::Watched(cur_ver));
+            return Ok(());
+        }
+        let mut wait = hold.min(self.cfg.lease);
+        if let Some(until) = acceptor.core.key_live_until(key, now) {
+            let to_expiry = until.saturating_sub(now).saturating_add(Duration::from_millis(5));
+            wait = wait.min(to_expiry);
+        }
+        if wait.is_zero() || acceptor.watcher_count >= MAX_WATCHERS {
+            drop(acceptor);
+            to.send(MetaRep::Watched(cur_ver));
+            return Ok(());
+        }
+        let watch_id = acceptor.next_watch_id;
+        acceptor.next_watch_id = watch_id.wrapping_add(1).max(1);
+        let key_arc: Arc<str> = Arc::from(key);
+        acceptor.watchers.entry(key_arc.clone()).or_default().push((watch_id, to));
+        acceptor.watcher_count += 1;
+        drop(acceptor);
+
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let Some(this) = weak.upgrade() else { return };
+            let Some(acc_lock) = this.acceptor.get() else { return };
+            let (removed, ver) = {
+                let mut acc = acc_lock.lock();
+                let ver = acc.core.key_version(&key_arc);
+                let mut found = None;
+                let mut empty = false;
+                if let Some(list) = acc.watchers.get_mut(&key_arc) {
+                    if let Some(pos) = list.iter().position(|(id, _)| *id == watch_id) {
+                        found = Some(list.swap_remove(pos).1);
+                    }
+                    empty = list.is_empty();
+                }
+                if found.is_some() {
+                    acc.watcher_count = acc.watcher_count.saturating_sub(1);
+                }
+                if empty {
+                    acc.watchers.remove(&key_arc);
+                }
+                (found, ver)
+            };
+            if let Some(to) = removed {
+                to.send(MetaRep::Watched(ver));
+            }
+        });
+        Ok(())
     }
 
     /// Handles a borrowed `MetaReqBorrowed` at this node's acceptor, encoding inspect replies directly
-    /// and holding `PutValue` replies until synced.
-    fn accept_meta_borrowed(&self, req: MetaReqBorrowed<'_>, reply: Reply) -> Result<(), &'static str> {
+    /// and holding `PutValue`/`Transfer` replies until synced.
+    fn accept_meta_borrowed(self: &Arc<Self>, req: MetaReqBorrowed<'_>, reply: Reply) -> Result<(), &'static str> {
+        if let MetaReqBorrowed::Watch { key, since_version, hold_ms } = req {
+            return self.park_watcher(key, since_version, Duration::from_millis(hold_ms.into()), MetaTo::Peer(reply));
+        }
         let now = self.now();
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, meta_waiting, held_cache, .. } = &mut *acceptor;
+        let Accepting { core, swept, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -669,15 +857,51 @@ impl Shared {
             }
             MetaReqBorrowed::PutValue { key, epoch, node, seq, value } => {
                 let (rep, frame) = core.put_value(key, epoch, node, seq, value, now);
-                let Some(frame) = frame else {
+                let mut woke = Vec::new();
+                if rep == MetaRep::Accepted {
+                    acceptor.wake_key_watchers(key, &mut woke);
+                }
+                if let Some(frame) = frame {
+                    acceptor.meta_waiting.push((frame, MetaTo::Peer(reply), rep));
+                    self.writes.notify_one();
+                    drop(acceptor);
+                } else {
                     drop(acceptor);
                     let _ = reply.send(encode_meta_rep(&rep));
-                    return Ok(());
-                };
-                meta_waiting.push((frame, MetaTo::Peer(reply), rep));
-                self.writes.notify_one();
+                }
+                for (wto, ver) in woke {
+                    wto.send(MetaRep::Watched(ver));
+                }
                 Ok(())
             }
+            MetaReqBorrowed::Transfer { key, epoch, node, target_node, grace_ms, value } => {
+                let (rep, frame) = core.transfer_key(
+                    key,
+                    epoch,
+                    node,
+                    target_node,
+                    value,
+                    Duration::from_millis(grace_ms.into()),
+                    now,
+                );
+                let mut woke = Vec::new();
+                if rep == MetaRep::Accepted {
+                    acceptor.wake_key_watchers(key, &mut woke);
+                }
+                if let Some(frame) = frame {
+                    acceptor.meta_waiting.push((frame, MetaTo::Peer(reply), rep));
+                    self.writes.notify_one();
+                    drop(acceptor);
+                } else {
+                    drop(acceptor);
+                    let _ = reply.send(encode_meta_rep(&rep));
+                }
+                for (wto, ver) in woke {
+                    wto.send(MetaRep::Watched(ver));
+                }
+                Ok(())
+            }
+            MetaReqBorrowed::Watch { .. } => unreachable!(),
         }
     }
 
@@ -1054,6 +1278,217 @@ impl Shared {
         Ok(LeaseCasOutcome::Updated { epoch, seq })
     }
 
+    async fn transfer_to_quorum(
+        self: &Arc<Self>,
+        key: &str,
+        epoch: u64,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> Result<(), OwnershipError> {
+        if key.len() > u16::MAX as usize {
+            return Err(OwnershipError::Unavailable("key longer than 64 KiB".into()));
+        }
+        if target_node.is_empty() || target_node.len() > u16::MAX as usize {
+            return Err(OwnershipError::Unavailable("invalid transfer target node".into()));
+        }
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Err(OwnershipError::Unavailable(format!("lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes")));
+        }
+        let node = self.ballot_node()?;
+        let _guard = self.meta_lock(key).lock().await;
+        if self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        let value_update = value.map(|bytes| (self.next_meta_seq(key, epoch, 0), bytes));
+        let clamped_grace = grace.min(self.cfg.lease).min(MAX_LEASE);
+
+        // Stop believing/renewing locally before releasing at acceptors.
+        self.gone.lock().remove(key);
+        let _ = self.step(|p, _, _, out| p.forget_local(key, epoch, out));
+
+        type MetaFuture<'a> = Pin<Box<dyn Future<Output = Option<MetaRep>> + Send + 'a>>;
+        let acceptors = self.cfg.acceptors.len();
+        let majority = acceptors / 2 + 1;
+        let local = self.local.get();
+        let mut futs: [Option<MetaFuture<'_>>; MAX_ACCEPTORS] = [const { None }; MAX_ACCEPTORS];
+        let mut futs_len = 0usize;
+        let (mut accepted, mut refused, mut warming, mut full, mut done) = (0usize, 0usize, 0usize, 0usize, 0usize);
+
+        let body = if acceptors > 1 || local != Some(&self.cfg.acceptors[0]) {
+            Some(encode_meta_transfer(
+                key,
+                epoch,
+                &node,
+                target_node,
+                clamped_grace,
+                value_update.as_ref().map(|(s, b)| (*s, b)),
+            ))
+        } else {
+            None
+        };
+        let mut local_waiter: Option<MetaFuture<'_>> = None;
+        for acceptor in 0..acceptors {
+            if local == Some(&self.cfg.acceptors[acceptor]) {
+                match self.transfer_local_inline(key, epoch, &node, target_node, value_update.clone(), clamped_grace) {
+                    Ok(Ok(rep)) => {
+                        done += 1;
+                        match rep {
+                            MetaRep::Accepted => accepted += 1,
+                            MetaRep::Refused(promised) => {
+                                refused += 1;
+                                if promised > epoch {
+                                    return Err(OwnershipError::Lost);
+                                }
+                            }
+                            MetaRep::Warming => warming += 1,
+                            MetaRep::Full => full += 1,
+                            _ => {}
+                        }
+                    }
+                    Ok(Err(rx)) => {
+                        let patience = self.cfg.patience();
+                        local_waiter =
+                            Some(Box::pin(async move { tokio::time::timeout(patience, rx).await.ok()?.ok() }));
+                    }
+                    Err(_) => {
+                        done += 1;
+                    }
+                }
+            } else {
+                let body = body.as_ref().expect("encoded for remote acceptors").clone();
+                futs[futs_len] = Some(Box::pin(self.ask_meta_remote(acceptor, body)));
+                futs_len += 1;
+            }
+        }
+        if let Some(waiter) = local_waiter {
+            futs[futs_len] = Some(waiter);
+            futs_len += 1;
+        }
+        if accepted >= majority {
+            return Ok(());
+        }
+        let mut remaining = futs_len;
+        while remaining > 0 && accepted + (acceptors - done) >= majority {
+            let rep = std::future::poll_fn(|cx| {
+                for slot in &mut futs[..futs_len] {
+                    if let Some(fut) = slot.as_mut()
+                        && let Poll::Ready(res) = fut.as_mut().poll(cx)
+                    {
+                        *slot = None;
+                        return Poll::Ready(res);
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            remaining -= 1;
+            done += 1;
+            match rep {
+                Some(MetaRep::Accepted) => {
+                    accepted += 1;
+                    if accepted >= majority {
+                        return Ok(());
+                    }
+                }
+                Some(MetaRep::Refused(promised)) => {
+                    refused += 1;
+                    if promised > epoch {
+                        return Err(OwnershipError::Lost);
+                    }
+                }
+                Some(MetaRep::Warming) => warming += 1,
+                Some(MetaRep::Full) => full += 1,
+                _ => {}
+            }
+        }
+        if refused > 0 {
+            return Err(OwnershipError::Lost);
+        }
+        let why = if full > 0 {
+            "no majority: acceptors are full"
+        } else if warming > 0 {
+            "no majority: acceptors are waiting out a restart"
+        } else {
+            "no majority of acceptors answered"
+        };
+        Err(OwnershipError::Unavailable(why.into()))
+    }
+
+    async fn watch_at_acceptor(
+        self: &Arc<Self>,
+        acceptor: usize,
+        key: &str,
+        since_version: u64,
+        hold: Duration,
+    ) -> Option<(usize, u64)> {
+        let target = &self.cfg.acceptors[acceptor];
+        if self.local.get() == Some(target) {
+            let (tx, rx) = oneshot::channel();
+            if self.park_watcher(key, since_version, hold, MetaTo::Local(tx)).is_err() {
+                return None;
+            }
+            let timeout_dur = hold.saturating_add(self.cfg.patience());
+            let rep = tokio::time::timeout(timeout_dur, rx).await.ok()?.ok()?;
+            return match rep {
+                MetaRep::Watched(ver) => Some((acceptor, ver)),
+                _ => None,
+            };
+        }
+        let cluster = self.cluster.get()?.upgrade()?;
+        let body = encode_meta_watch(key, since_version, hold);
+        let call = cluster.request(target, META, self.protocol, META_SCHEMA, body);
+        let timeout_dur = hold.saturating_add(self.cfg.patience());
+        let reply = tokio::time::timeout(timeout_dur, call).await.ok()?.ok()?;
+        match decode_meta_rep(reply)? {
+            MetaRep::Watched(ver) => Some((acceptor, ver)),
+            _ => None,
+        }
+    }
+
+    async fn wait_change_quorum(
+        self: &Arc<Self>,
+        key: &str,
+        last: Option<&LeaseSnapshot>,
+        max_wait: Duration,
+    ) -> Result<LeaseSnapshot, OwnershipError> {
+        if last.is_none() {
+            let (snap, _) = self.inspect_quorum(key).await?;
+            return Ok(snap);
+        }
+        let acceptors = self.cfg.acceptors.len();
+        let prev_versions: Vec<u64> = {
+            let mut map = self.watch_versions.lock();
+            map.entry(Arc::from(key)).or_insert_with(|| vec![0; acceptors]).clone()
+        };
+        let hold = max_wait.min(self.cfg.lease).min(Duration::from_secs(5));
+        if !hold.is_zero() {
+            let mut set = JoinSet::new();
+            for (idx, &prev) in prev_versions.iter().enumerate() {
+                let (shared, k) = (self.clone(), key.to_owned());
+                set.spawn(async move { shared.watch_at_acceptor(idx, &k, prev, hold).await });
+            }
+            let deadline = tokio::time::Instant::now() + hold.saturating_add(Duration::from_millis(50));
+            while let Ok(Some(res)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+                if let Ok(Some((idx, ver))) = res {
+                    let prev = prev_versions[idx];
+                    if ver != prev {
+                        if let Some(vs) = self.watch_versions.lock().get_mut(key)
+                            && idx < vs.len()
+                        {
+                            vs[idx] = ver;
+                        }
+                        set.abort_all();
+                        break;
+                    }
+                }
+            }
+            set.abort_all();
+        }
+        let (snap, _) = self.inspect_quorum(key).await?;
+        Ok(snap)
+    }
+
     /// Sends the answers the write out lets go of: those it synced once it lands (`Some(true)`), and all of them while
     /// the store fails, after a failed write (`Some(false)`) or one hung past a round's patience (`None`), until one
     /// lands. Returns whether the store fails.
@@ -1318,6 +1753,28 @@ impl OwnershipAuthority for PaxosLeases {
     ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
         let key = key.to_owned();
         Box::pin(async move { PaxosLeases::compare_and_set_value(self, &key, epoch, expected, value).await })
+    }
+
+    fn transfer_to(
+        &self,
+        key: &str,
+        epoch: u64,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        let (key, target) = (key.to_owned(), target_node.to_owned());
+        Box::pin(async move { self.0.transfer_to_quorum(&key, epoch, &target, value, grace).await })
+    }
+
+    fn wait_change(
+        &self,
+        key: &str,
+        last: Option<&LeaseSnapshot>,
+        max_wait: Duration,
+    ) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let (key, last) = (key.to_owned(), last.cloned());
+        Box::pin(async move { self.0.wait_change_quorum(&key, last.as_ref(), max_wait).await })
     }
 
     fn describe(&self) -> ProviderInfo {

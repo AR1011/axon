@@ -493,6 +493,7 @@ pub(crate) struct Inner {
     pub exit_notify: Notify,
     /// The leases held here (and recently lost ones awaiting release), sharded by lease name.
     pub leases: LeaseShards,
+    pub lease_wake: Notify,
     pub lease_grace: Duration,
     /// One per shard of keys: a key is started, and cleared after it ends, under its gate.
     pub gates: Box<[Arc<tokio::sync::Mutex<()>>]>,
@@ -711,6 +712,7 @@ impl Cluster {
             exits: Mutex::default(),
             exit_notify: Notify::new(),
             leases: LeaseShards::default(),
+            lease_wake: Notify::new(),
             lease_grace,
             gates: (0..1024).map(|_| Arc::new(tokio::sync::Mutex::new(()))).collect(),
             sweeps: AtomicU64::new(0),
@@ -1416,6 +1418,16 @@ impl LeaseClient {
     /// Acquires `key` and registers it with the cluster's single renewal loop. Dropping the
     /// returned [`LeaseGuard`] releases the lease cleanly.
     pub async fn acquire(&self, key: &str) -> Result<LeaseGuard, crate::OwnershipError> {
+        self.acquire_with(key, crate::LeaseOptions::default()).await
+    }
+
+    /// Acquires `key` with [`LeaseOptions`](crate::LeaseOptions) (for example liveness-gated renewal)
+    /// and registers it with the cluster's single renewal loop.
+    pub async fn acquire_with(
+        &self,
+        key: &str,
+        opts: crate::LeaseOptions,
+    ) -> Result<LeaseGuard, crate::OwnershipError> {
         if !self.cluster.0.accepting_work() {
             return Err(crate::OwnershipError::Unavailable("node is draining".into()));
         }
@@ -1423,37 +1435,101 @@ impl LeaseClient {
         let asked = Instant::now();
         let epoch = authority.acquire(key).await?;
         let key_arc: Arc<str> = Arc::from(key);
-        let fence = match self.cluster.0.leases.hold_standalone(
+        let has_liveness = opts.liveness.is_some();
+        let (fence, loss) = match self.cluster.0.leases.hold_standalone_with(
             &key_arc,
             epoch,
             asked,
             self.cluster.0.lease_grace,
             self.cluster.clock(),
+            opts.liveness,
         ) {
-            Ok(fence) => fence,
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = authority.release(key, epoch).await;
                 return Err(err);
             }
         };
+        if has_liveness {
+            self.cluster.0.lease_wake.notify_one();
+        }
         if !self.cluster.0.accepting_work() {
             fence.hold_for(Duration::ZERO);
+            loss.fire();
             self.cluster.0.leases.remove_if_epoch(&key_arc, epoch);
             let _ = authority.release(key, epoch).await;
             return Err(crate::OwnershipError::Unavailable("node is draining".into()));
         }
-        Ok(LeaseGuard { cluster: self.cluster.clone(), key: key_arc, epoch, fence, released: AtomicBool::new(false) })
+        Ok(LeaseGuard {
+            cluster: self.cluster.clone(),
+            key: key_arc,
+            epoch,
+            fence,
+            loss,
+            released: AtomicBool::new(false),
+        })
     }
 
     /// Acquires `key`, registers it with the renewal loop, and reads its latest committed
     /// metadata payload from a quorum.
     pub async fn acquire_with_value(&self, key: &str) -> Result<(LeaseGuard, Option<Bytes>), crate::OwnershipError> {
-        let guard = self.acquire(key).await?;
+        self.acquire_with_value_opts(key, crate::LeaseOptions::default()).await
+    }
+
+    /// Acquires `key` with [`LeaseOptions`](crate::LeaseOptions), registers it with the renewal
+    /// loop, and reads its latest committed metadata payload from a quorum.
+    pub async fn acquire_with_value_opts(
+        &self,
+        key: &str,
+        opts: crate::LeaseOptions,
+    ) -> Result<(LeaseGuard, Option<Bytes>), crate::OwnershipError> {
+        let guard = self.acquire_with(key, opts).await?;
         let snap = guard.get().await?;
         if !guard.is_valid() {
             return Err(crate::OwnershipError::Lost);
         }
         Ok((guard, snap.value))
+    }
+
+    /// Creates a push-backed [`LeaseWatch`] for `key` with automatic fallback resync, avoiding
+    /// high-frequency idle quorum polling.
+    pub fn watch(&self, key: &str) -> LeaseWatch {
+        let fallback_resync = self
+            .cluster
+            .0
+            .ownership
+            .as_ref()
+            .and_then(|o| o.hold())
+            .map_or(Duration::from_secs(2), |h| (h / 2).clamp(Duration::from_millis(200), Duration::from_secs(5)));
+        LeaseWatch { client: self.clone(), key: Arc::from(key), latest: None, fallback_resync }
+    }
+}
+
+/// Push/long-poll watcher for a lease key's ownership and committed metadata payload.
+pub struct LeaseWatch {
+    client: LeaseClient,
+    key: Arc<str>,
+    latest: Option<LeaseSnapshot>,
+    fallback_resync: Duration,
+}
+
+impl LeaseWatch {
+    /// Returns the most recently observed [`LeaseSnapshot`], if any.
+    pub fn latest(&self) -> Option<&LeaseSnapshot> {
+        self.latest.as_ref()
+    }
+
+    /// Waits for the initial snapshot (on the first call) or the next change to the lease's holder,
+    /// epoch, or committed metadata payload, updating [`latest`](Self::latest) and returning it.
+    pub async fn changed(&mut self) -> Result<LeaseSnapshot, crate::OwnershipError> {
+        let authority = self.client.authority()?.clone();
+        loop {
+            let snap = authority.wait_change(&self.key, self.latest.as_ref(), self.fallback_resync).await?;
+            if self.latest.as_ref() != Some(&snap) {
+                self.latest = Some(snap.clone());
+                return Ok(snap);
+            }
+        }
     }
 }
 
@@ -1464,6 +1540,7 @@ pub struct LeaseGuard {
     key: Arc<str>,
     epoch: u64,
     fence: axon::Fence,
+    loss: Arc<crate::spawn::LeaseLoss>,
     released: AtomicBool,
 }
 
@@ -1481,7 +1558,26 @@ impl LeaseGuard {
     }
 
     pub fn is_valid(&self) -> bool {
-        !self.released.load(Relaxed) && self.fence.is_open()
+        !self.released.load(Relaxed) && !self.loss.is_lost() && self.fence.is_open()
+    }
+
+    /// Resolves the moment this lease is lost, fenced, liveness-staled, transferred, or released.
+    pub async fn lost(&self) {
+        loop {
+            if !self.is_valid() {
+                return;
+            }
+            let mut notified = std::pin::pin!(self.loss.notified());
+            notified.as_mut().enable();
+            if !self.is_valid() {
+                return;
+            }
+            let rem = self.fence.remaining();
+            if rem.is_zero() {
+                return;
+            }
+            let _ = tokio::time::timeout(rem, notified).await;
+        }
     }
 
     /// Read-only quorum inspect of this lease key's ownership and metadata payload.
@@ -1528,12 +1624,43 @@ impl LeaseGuard {
         authority.compare_and_set_value(&self.key, self.epoch, expected, value).await
     }
 
+    /// Atomically transfers this lease to `target_node`: sets a short acceptor-enforced
+    /// `preferred_next` lasting `grace`, optionally updates the committed value when `value` is
+    /// `Some(_)`, and releases the lease in one quorum round so `target_node` acquires immediately
+    /// while non-target contenders see `OwnershipError::Held(Some(target_node))` during `grace`.
+    pub async fn transfer_to(
+        self,
+        target_node: &str,
+        value: Option<Bytes>,
+        grace: Duration,
+    ) -> Result<(), crate::OwnershipError> {
+        let valid = self.is_valid();
+        if self.released.swap(true, Relaxed) {
+            return Err(crate::OwnershipError::Lost);
+        }
+        self.fence.hold_for(Duration::ZERO);
+        self.loss.fire();
+        self.cluster.0.leases.remove_if_epoch(&self.key, self.epoch);
+        self.cluster.0.drain_progress.notify_waiters();
+        if !valid {
+            return Err(crate::OwnershipError::Lost);
+        }
+        let authority = self
+            .cluster
+            .0
+            .ownership
+            .as_ref()
+            .ok_or_else(|| crate::OwnershipError::Unavailable("cluster has no ownership authority".into()))?;
+        authority.transfer_to(&self.key, self.epoch, target_node, value, grace).await
+    }
+
     /// Explicitly releases the lease and removes it from the cluster's renewal table.
     pub async fn release(self) -> Result<(), crate::OwnershipError> {
         if self.released.swap(true, Relaxed) {
             return Ok(());
         }
         self.fence.hold_for(Duration::ZERO);
+        self.loss.fire();
         self.cluster.0.leases.remove_if_epoch(&self.key, self.epoch);
         self.cluster.0.drain_progress.notify_waiters();
         if let Some(authority) = &self.cluster.0.ownership {
@@ -1549,6 +1676,7 @@ impl Drop for LeaseGuard {
             return;
         }
         self.fence.hold_for(Duration::ZERO);
+        self.loss.fire();
         self.cluster.0.leases.remove_if_epoch(&self.key, self.epoch);
         self.cluster.0.drain_progress.notify_waiters();
         if let Some(authority) = self.cluster.0.ownership.clone() {

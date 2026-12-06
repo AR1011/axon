@@ -894,3 +894,54 @@ fn full_batches_of_renewals_go_together_and_a_release_still_waits() {
     let leased: Vec<_> = net.acceptors.iter().map(|a| a.leases(Duration::ZERO)).collect();
     assert_eq!(leased, [1099, 1099, 1099], "a lease left behind the release");
 }
+
+#[test]
+fn meta_transfer_and_watch_round_trip_and_refuse_truncation() {
+    let payload = Bytes::from_static(b"state");
+    let transfer_val = encode_meta_transfer("k", 7, "n/1", "n2", Duration::from_millis(500), Some((11, &payload)));
+    assert_eq!(
+        decode_meta_req_borrowed(&transfer_val),
+        Some(MetaReqBorrowed::Transfer {
+            key: "k",
+            epoch: 7,
+            node: "n/1",
+            target_node: "n2",
+            grace_ms: 500,
+            value: Some((11, payload)),
+        })
+    );
+    for cut in 0..transfer_val.len() {
+        assert_eq!(decode_meta_req_borrowed(&transfer_val.slice(..cut)), None, "transfer cut at {cut}");
+    }
+
+    let transfer_none = encode_meta_transfer("k", 7, "n/1", "n2", Duration::from_millis(250), None);
+    assert_eq!(
+        decode_meta_req_borrowed(&transfer_none),
+        Some(MetaReqBorrowed::Transfer {
+            key: "k",
+            epoch: 7,
+            node: "n/1",
+            target_node: "n2",
+            grace_ms: 250,
+            value: None,
+        })
+    );
+    for cut in 0..transfer_none.len() {
+        assert_eq!(decode_meta_req_borrowed(&transfer_none.slice(..cut)), None, "transfer_none cut at {cut}");
+    }
+
+    let watch = encode_meta_watch("k", 42, Duration::from_millis(1500));
+    assert_eq!(
+        decode_meta_req_borrowed(&watch),
+        Some(MetaReqBorrowed::Watch { key: "k", since_version: 42, hold_ms: 1500 })
+    );
+    for cut in 0..watch.len() {
+        assert_eq!(decode_meta_req_borrowed(&watch.slice(..cut)), None, "watch cut at {cut}");
+    }
+
+    let rep = encode_meta_rep(&MetaRep::Watched(99));
+    assert_eq!(decode_meta_rep(rep.clone()), Some(MetaRep::Watched(99)));
+    for cut in 0..rep.len() {
+        assert_eq!(decode_meta_rep(rep.slice(..cut)), None, "watched rep cut at {cut}");
+    }
+}
