@@ -6,7 +6,7 @@ mod core;
 #[cfg(test)]
 mod sim;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -14,15 +14,18 @@ use std::time::Duration;
 use axon::Lane;
 use axon::files::Files;
 use axon::trace::unix_micros as unix_us;
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use self::core::{
-    Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, Out, Proposer, SCHEMA, decode_answers,
-    decode_held, decode_held_ask, decode_items_borrowed, encode_answers, encode_held, encode_held_ask, encode_items,
+    Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, META_SCHEMA, MetaRep, MetaReq, Out,
+    Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
+    decode_meta_rep, decode_meta_req, encode_answers, encode_held, encode_held_ask, encode_items, encode_meta_rep,
+    encode_meta_req, node_of,
 };
-use crate::ownership::{lease_hold, lease_wait};
+use crate::ownership::{LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, lease_hold, lease_wait};
 use crate::{
     BoxFuture, Cluster, ClusterError, Holder, OwnershipAuthority, OwnershipError, ProviderInfo, ProviderLink,
     Rejection, Reply, WeakCluster,
@@ -31,6 +34,8 @@ use crate::{
 const SERVICE: &str = "axon.lease";
 /// Which keys a node holds, asked of an acceptor.
 const HELD: &str = "axon.lease.held";
+/// Quorum inspect and epoch-fenced metadata writes, asked of an acceptor.
+const META: &str = "axon.lease.meta";
 pub(crate) const PROTOCOL: u64 = 0x4158_4f4e_4c45_4153;
 const SWEEP_EVERY: Duration = Duration::from_secs(1);
 /// How long the log waits after a failed write before it tries again.
@@ -106,6 +111,10 @@ struct Shared {
     renewal: Mutex<Option<Renewal>>,
     /// Keys lost that no renewal has named yet, some seen by a renewal whose caller gave up.
     gone: Mutex<BTreeSet<Arc<str>>>,
+    /// Last `(epoch, seq)` written locally per key for monotonic fenced metadata writes.
+    meta_seq: Mutex<HashMap<Arc<str>, (u64, u64)>>,
+    /// Per-key serialization locks for concurrent local metadata writes / CAS operations.
+    meta_locks: Mutex<BTreeMap<Arc<str>, Weak<tokio::sync::Mutex<()>>>>,
     links: Vec<Mutex<Link>>,
     acquired: AtomicU64,
     held_by_other: AtomicU64,
@@ -127,6 +136,8 @@ struct Accepting {
     /// Answers about keys whose last grant or release is not synced yet, each with the frame it waits for: at most a
     /// round's patience of them, since a write out longer counts as failing.
     waiting: Vec<(u64, To, Vec<Answer>)>,
+    /// Metadata write replies waiting for their `LOG_VALUE` frame to sync.
+    meta_waiting: Vec<(u64, MetaTo, MetaRep)>,
     /// Cached sorted keys for paginated `Holder::Node` scans at `core.held_gen()`.
     held_cache: Option<HeldCache>,
 }
@@ -135,6 +146,20 @@ struct Accepting {
 enum To {
     Peer(Reply),
     Local(oneshot::Sender<Vec<Answer>>),
+}
+
+enum MetaTo {
+    Peer(Reply),
+    Local(oneshot::Sender<MetaRep>),
+}
+
+impl MetaTo {
+    fn send(self, rep: MetaRep) {
+        match self {
+            MetaTo::Peer(reply) => drop(reply.send(encode_meta_rep(&rep))),
+            MetaTo::Local(tx) => drop(tx.send(rep)),
+        }
+    }
 }
 
 enum LocalAccept {
@@ -200,6 +225,8 @@ impl PaxosLeases {
             acquiring: Mutex::default(),
             renewal: Mutex::new(None),
             gone: Mutex::default(),
+            meta_seq: Mutex::default(),
+            meta_locks: Mutex::default(),
             links,
             acquired: AtomicU64::new(0),
             held_by_other: AtomicU64::new(0),
@@ -211,6 +238,44 @@ impl PaxosLeases {
     /// promised before. False on a node that is not an acceptor. Restart the next acceptor only once it is false.
     pub fn warming(&self) -> bool {
         self.0.acceptor.get().is_some_and(|a| a.lock().core.warming(self.0.now()))
+    }
+
+    /// Read-only quorum query for `key`, returning the active holder (if any), highest epoch,
+    /// and committed opaque metadata payload without mutating any acceptor promise.
+    pub async fn get(&self, key: &str) -> Result<LeaseSnapshot, OwnershipError> {
+        let (snap, _) = self.0.inspect_quorum(key).await?;
+        Ok(snap)
+    }
+
+    /// Acquires `key` and reads its latest committed metadata payload from a quorum.
+    pub async fn acquire_with_value(&self, key: &str) -> Result<(u64, Option<Bytes>), OwnershipError> {
+        let epoch = self.acquire(key).await?;
+        let (snap, max_promise) = self.0.inspect_quorum(key).await?;
+        if max_promise > epoch || self.0.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        Ok((epoch, snap.value))
+    }
+
+    /// Epoch-fenced write of an optional opaque metadata payload (at most [`MAX_LEASE_VALUE_BYTES`])
+    /// associated with `key`. Requires this process to currently hold `key` at `epoch`; stale
+    /// epochs or non-holders are rejected with [`OwnershipError::Lost`]. Returns the committed
+    /// per-epoch sequence number.
+    pub async fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> Result<u64, OwnershipError> {
+        self.0.set_value_quorum(key, epoch, value).await
+    }
+
+    /// Epoch-fenced compare-and-set of the opaque metadata payload associated with `key`. Requires
+    /// this process to currently hold `key` at `epoch` and the current committed payload to equal
+    /// `expected`. Rejects stale epochs or non-holders with [`OwnershipError::Lost`].
+    pub async fn compare_and_set_value(
+        &self,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> Result<LeaseCasOutcome, OwnershipError> {
+        self.0.cas_value_quorum(key, epoch, expected, value).await
     }
 }
 
@@ -344,7 +409,7 @@ impl Shared {
         };
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = acceptor_lock.lock();
-        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
+        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -446,7 +511,13 @@ impl Shared {
             Some((loaded, files)) => (core.with_loaded_log(loaded, self.protocol, now), Some(files)),
             None => (core, None),
         };
-        let _ = self.acceptor.set(Mutex::new(Accepting { core, swept: now, waiting: Vec::new(), held_cache: None }));
+        let _ = self.acceptor.set(Mutex::new(Accepting {
+            core,
+            swept: now,
+            waiting: Vec::new(),
+            meta_waiting: Vec::new(),
+            held_cache: None,
+        }));
         if let Some(files) = files {
             tokio::spawn(write_log(Arc::downgrade(self), self.writes.clone(), files, self.cfg.patience()));
         }
@@ -481,7 +552,7 @@ impl Shared {
     fn accept(&self, items: &[Item], to: To) -> Result<(), &'static str> {
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
+        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -506,7 +577,7 @@ impl Shared {
     fn accept_borrowed(&self, node: &str, items: &[(&str, u64, self::core::Kind)], to: To) -> Result<(), &'static str> {
         let (now, unix_us) = (self.now(), unix_us());
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
-        let Accepting { core, swept, waiting, held_cache } = &mut *acceptor;
+        let Accepting { core, swept, waiting, held_cache, .. } = &mut *acceptor;
         if now >= *swept + SWEEP_EVERY {
             core.sweep(now);
             *swept = now;
@@ -527,13 +598,270 @@ impl Shared {
         Ok(())
     }
 
+    /// Handles a `MetaReq` at this node's acceptor, holding `PutValue` replies until synced.
+    fn accept_meta(&self, req: MetaReq, to: MetaTo) -> Result<(), &'static str> {
+        let now = self.now();
+        let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
+        let Accepting { core, swept, meta_waiting, held_cache, .. } = &mut *acceptor;
+        if now >= *swept + SWEEP_EVERY {
+            core.sweep(now);
+            *swept = now;
+            if held_cache.as_ref().is_some_and(|c| c.generation != core.held_gen()) {
+                *held_cache = None;
+            }
+            self.writes.notify_one();
+        }
+        let (rep, frame) = match req {
+            MetaReq::Inspect { key } => (core.inspect_key(&key, now), None),
+            MetaReq::PutValue { key, epoch, node, seq, value } => core.put_value(&key, epoch, &node, seq, value, now),
+        };
+        let Some(frame) = frame else {
+            drop(acceptor);
+            to.send(rep);
+            return Ok(());
+        };
+        meta_waiting.push((frame, to, rep));
+        self.writes.notify_one();
+        Ok(())
+    }
+
+    async fn ask_meta(&self, acceptor: usize, req: MetaReq) -> Option<MetaRep> {
+        let target = &self.cfg.acceptors[acceptor];
+        if self.local.get() == Some(target) {
+            let (tx, rx) = oneshot::channel();
+            if self.accept_meta(req, MetaTo::Local(tx)).is_err() {
+                return None;
+            }
+            return tokio::time::timeout(self.cfg.patience(), rx).await.ok()?.ok();
+        }
+        let cluster = self.cluster.get()?.upgrade()?;
+        let body = encode_meta_req(&req);
+        let call = cluster.request(target, META, self.protocol, META_SCHEMA, body);
+        let reply = tokio::time::timeout(self.cfg.patience(), call).await.ok()?.ok()?;
+        decode_meta_rep(reply)
+    }
+
+    fn holds_local(&self, key: &str) -> Option<u64> {
+        self.proposer.lock().as_ref()?.holds(key, self.now())
+    }
+
+    fn ballot_node(&self) -> Result<Arc<str>, OwnershipError> {
+        self.proposer
+            .lock()
+            .as_ref()
+            .map(Proposer::ballot_node)
+            .ok_or_else(|| OwnershipError::Unavailable("not attached to a cluster".into()))
+    }
+
+    fn meta_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.meta_locks.lock();
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        if locks.len() > 256 {
+            locks.retain(|_, w| w.strong_count() > 0);
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.clone(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn next_meta_seq(&self, key: &Arc<str>, epoch: u64, floor_seq: u64) -> u64 {
+        let mut seqs = self.meta_seq.lock();
+        let seq = match seqs.get(key).copied() {
+            Some((prev_epoch, prev_seq)) if prev_epoch == epoch => prev_seq.max(floor_seq) + 1,
+            _ => floor_seq + 1,
+        };
+        seqs.insert(key.clone(), (epoch, seq));
+        seq
+    }
+
+    async fn inspect_quorum(self: &Arc<Self>, key: &str) -> Result<(LeaseSnapshot, u64), OwnershipError> {
+        if key.len() > u16::MAX as usize {
+            return Err(OwnershipError::Unavailable("key longer than 64 KiB".into()));
+        }
+        let _ = self.ballot_node()?;
+        let key_arc: Arc<str> = Arc::from(key);
+        let acceptors = self.cfg.acceptors.len();
+        let majority = acceptors / 2 + 1;
+        let mut asks = JoinSet::new();
+        for acceptor in 0..acceptors {
+            let (shared, k) = (self.clone(), key_arc.clone());
+            asks.spawn(async move { shared.ask_meta(acceptor, MetaReq::Inspect { key: k }).await });
+        }
+        let mut answered = 0usize;
+        let mut warming = 0usize;
+        let mut max_promise = 0u64;
+        let mut best_live: Option<(u64, Arc<str>)> = None;
+        let mut best_value: Option<StoredValue> = None;
+        while let Some(res) = asks.join_next().await {
+            match res {
+                Ok(Some(MetaRep::Inspected { live_holder, promise_epoch, value })) => {
+                    answered += 1;
+                    max_promise = max_promise.max(promise_epoch);
+                    if let Some((e, n)) = live_holder
+                        && best_live.as_ref().is_none_or(|(be, _)| e > *be)
+                    {
+                        best_live = Some((e, n));
+                    }
+                    if let Some(v) = value
+                        && best_value.as_ref().is_none_or(|cur| (v.epoch, v.seq) > (cur.epoch, cur.seq))
+                    {
+                        best_value = Some(v);
+                    }
+                    if answered >= majority {
+                        break;
+                    }
+                }
+                Ok(Some(MetaRep::Warming)) => warming += 1,
+                _ => {}
+            }
+        }
+        if answered < majority {
+            let why = if warming > 0 {
+                "no majority of acceptors answered: acceptors are waiting out a restart"
+            } else {
+                "no majority of acceptors answered"
+            };
+            return Err(OwnershipError::Unavailable(why.into()));
+        }
+        let (holder, epoch) = match best_live {
+            Some((e, node)) if e >= max_promise => (Some(node_of(&node).to_owned()), e),
+            _ => (None, best_value.as_ref().map_or(0, |v| v.epoch)),
+        };
+        let (value, value_epoch, value_seq) = match best_value {
+            Some(v) => (v.data, v.epoch, v.seq),
+            None => (None, 0, 0),
+        };
+        Ok((LeaseSnapshot { holder, epoch, value, value_epoch, value_seq }, max_promise))
+    }
+
+    async fn put_value_quorum(
+        self: &Arc<Self>,
+        key: &Arc<str>,
+        epoch: u64,
+        node: &Arc<str>,
+        seq: u64,
+        value: Option<Bytes>,
+    ) -> Result<(), OwnershipError> {
+        let acceptors = self.cfg.acceptors.len();
+        let majority = acceptors / 2 + 1;
+        let mut asks = JoinSet::new();
+        for acceptor in 0..acceptors {
+            let req = MetaReq::PutValue { key: key.clone(), epoch, node: node.clone(), seq, value: value.clone() };
+            let shared = self.clone();
+            asks.spawn(async move { shared.ask_meta(acceptor, req).await });
+        }
+        let (mut accepted, mut refused, mut warming, mut full, mut done) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        while let Some(res) = asks.join_next().await {
+            done += 1;
+            match res {
+                Ok(Some(MetaRep::Accepted)) => {
+                    accepted += 1;
+                    if accepted >= majority {
+                        if self.holds_local(key) == Some(epoch) {
+                            return Ok(());
+                        }
+                        return Err(OwnershipError::Lost);
+                    }
+                }
+                Ok(Some(MetaRep::Refused(promised))) => {
+                    refused += 1;
+                    if promised > epoch {
+                        return Err(OwnershipError::Lost);
+                    }
+                }
+                Ok(Some(MetaRep::Warming)) => warming += 1,
+                Ok(Some(MetaRep::Full)) => full += 1,
+                _ => {}
+            }
+            if accepted + (acceptors - done) < majority {
+                break;
+            }
+        }
+        if refused > 0 {
+            return Err(OwnershipError::Lost);
+        }
+        let why = if full > 0 {
+            "no majority: acceptors' lease log is behind"
+        } else if warming > 0 {
+            "no majority: acceptors are waiting out a restart"
+        } else {
+            "no majority of acceptors answered"
+        };
+        Err(OwnershipError::Unavailable(why.into()))
+    }
+
+    async fn set_value_quorum(
+        self: &Arc<Self>,
+        key: &str,
+        epoch: u64,
+        value: Option<Bytes>,
+    ) -> Result<u64, OwnershipError> {
+        if key.len() > u16::MAX as usize {
+            return Err(OwnershipError::Unavailable("key longer than 64 KiB".into()));
+        }
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Err(OwnershipError::Unavailable(format!("lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes")));
+        }
+        let node = self.ballot_node()?;
+        if self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        let key_arc: Arc<str> = Arc::from(key);
+        let lock = self.meta_lock(&key_arc);
+        let _guard = lock.lock().await;
+        if self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        let seq = self.next_meta_seq(&key_arc, epoch, 0);
+        self.put_value_quorum(&key_arc, epoch, &node, seq, value).await?;
+        Ok(seq)
+    }
+
+    async fn cas_value_quorum(
+        self: &Arc<Self>,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> Result<LeaseCasOutcome, OwnershipError> {
+        if key.len() > u16::MAX as usize {
+            return Err(OwnershipError::Unavailable("key longer than 64 KiB".into()));
+        }
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Err(OwnershipError::Unavailable(format!("lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes")));
+        }
+        let node = self.ballot_node()?;
+        if self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        let key_arc: Arc<str> = Arc::from(key);
+        let lock = self.meta_lock(&key_arc);
+        let _guard = lock.lock().await;
+        if self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        let (snap, max_promise) = self.inspect_quorum(key).await?;
+        if max_promise > epoch || self.holds_local(key) != Some(epoch) {
+            return Err(OwnershipError::Lost);
+        }
+        if snap.value != expected {
+            return Ok(LeaseCasOutcome::Mismatch(snap));
+        }
+        let floor_seq = if snap.value_epoch == epoch { snap.value_seq } else { 0 };
+        let seq = self.next_meta_seq(&key_arc, epoch, floor_seq);
+        self.put_value_quorum(&key_arc, epoch, &node, seq, value).await?;
+        Ok(LeaseCasOutcome::Updated { epoch, seq })
+    }
+
     /// Sends the answers the write out lets go of: those it synced once it lands (`Some(true)`), and all of them while
     /// the store fails, after a failed write (`Some(false)`) or one hung past a round's patience (`None`), until one
     /// lands. Returns whether the store fails.
     fn written(&self, landed: Option<bool>) -> bool {
         let Some(acceptor) = self.acceptor.get() else { return false };
         let mut acceptor = acceptor.lock();
-        let Accepting { core, waiting, .. } = &mut *acceptor;
+        let Accepting { core, waiting, meta_waiting, .. } = &mut *acceptor;
         match landed {
             Some(ok) => core.written(ok),
             None => core.stalled(),
@@ -541,8 +869,10 @@ impl Shared {
         let failing = core.store_failing();
         let synced = if failing { u64::MAX } else { core.synced() };
         let answers: Vec<_> = waiting.extract_if(.., |(frame, ..)| *frame <= synced).collect();
+        let meta_answers: Vec<_> = meta_waiting.extract_if(.., |(frame, ..)| *frame <= synced).collect();
         drop(acceptor);
         answers.into_iter().for_each(|(_, to, answers)| to.send(answers));
+        meta_answers.into_iter().for_each(|(_, to, rep)| to.send(rep));
         failing
     }
 }
@@ -684,6 +1014,12 @@ impl OwnershipAuthority for PaxosLeases {
                 let _ = reply.send(encode_held(&keys, more));
                 Ok(())
             })?;
+            let shared = self.0.clone();
+            cluster.endpoint(META, self.0.protocol, META_SCHEMA).lane(Lane::Control).serve(move |_, body, reply| {
+                let reply = reply.ok_or(Rejection::InvalidMessage)?;
+                let req = decode_meta_req(body).ok_or(Rejection::InvalidMessage)?;
+                shared.accept_meta(req, MetaTo::Peer(reply)).map_err(|_| Rejection::Stopped)
+            })?;
             Ok(())
         })
     }
@@ -762,6 +1098,27 @@ impl OwnershipAuthority for PaxosLeases {
 
     fn warming(&self) -> bool {
         PaxosLeases::warming(self)
+    }
+
+    fn inspect(&self, key: &str) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let key = key.to_owned();
+        Box::pin(async move { PaxosLeases::get(self, &key).await })
+    }
+
+    fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        let key = key.to_owned();
+        Box::pin(async move { PaxosLeases::set_value(self, &key, epoch, value).await })
+    }
+
+    fn compare_and_set_value(
+        &self,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
+        let key = key.to_owned();
+        Box::pin(async move { PaxosLeases::compare_and_set_value(self, &key, epoch, expected, value).await })
     }
 
     fn describe(&self) -> ProviderInfo {
@@ -1011,5 +1368,115 @@ mod tests {
         drop(abandoned);
 
         assert_eq!(leases.renew().await, Ok(vec![("k".into(), OwnershipError::Lost)]));
+    }
+
+    #[tokio::test]
+    async fn lease_value_fenced_write_cas_and_stale_epoch_rejection() {
+        let leases = alone();
+        let fresh = leases.get("coord/a").await.unwrap();
+        assert_eq!(fresh, LeaseSnapshot { holder: None, epoch: 0, value: None, value_epoch: 0, value_seq: 0 });
+
+        // Non-holder write is rejected.
+        assert_eq!(leases.set_value("coord/a", 1, Some(Bytes::from_static(b"v0"))).await, Err(OwnershipError::Lost));
+
+        let epoch = leases.acquire("coord/a").await.unwrap();
+        // Oversized payload is rejected.
+        let too_big = Bytes::from(vec![0u8; MAX_LEASE_VALUE_BYTES + 1]);
+        assert!(matches!(leases.set_value("coord/a", epoch, Some(too_big)).await, Err(OwnershipError::Unavailable(_))));
+
+        let seq1 = leases.set_value("coord/a", epoch, Some(Bytes::from_static(b"v1"))).await.unwrap();
+        assert_eq!(seq1, 1);
+
+        let snap = leases.get("coord/a").await.unwrap();
+        assert_eq!(snap.holder.as_deref(), Some("a"));
+        assert_eq!(snap.epoch, epoch);
+        assert_eq!(snap.value, Some(Bytes::from_static(b"v1")));
+        assert_eq!((snap.value_epoch, snap.value_seq), (epoch, 1));
+
+        // Wrong expected value returns Mismatch with current state.
+        let mismatch = leases
+            .compare_and_set_value(
+                "coord/a",
+                epoch,
+                Some(Bytes::from_static(b"wrong")),
+                Some(Bytes::from_static(b"v2")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mismatch, LeaseCasOutcome::Mismatch(snap));
+
+        // Matching expected commits at seq 2.
+        let updated = leases
+            .compare_and_set_value("coord/a", epoch, Some(Bytes::from_static(b"v1")), Some(Bytes::from_static(b"v2")))
+            .await
+            .unwrap();
+        assert_eq!(updated, LeaseCasOutcome::Updated { epoch, seq: 2 });
+
+        // Clearing metadata commits at seq 3.
+        let seq3 = leases.set_value("coord/a", epoch, None).await.unwrap();
+        assert_eq!(seq3, 3);
+        assert_eq!(leases.get("coord/a").await.unwrap().value, None);
+
+        // Restoring a value, then taking over from another node rejects stale holder writes.
+        leases.set_value("coord/a", epoch, Some(Bytes::from_static(b"v3"))).await.unwrap();
+        take_over(&leases, "coord/a", epoch);
+        assert_eq!(
+            leases.set_value("coord/a", epoch, Some(Bytes::from_static(b"stale"))).await,
+            Err(OwnershipError::Lost)
+        );
+        assert_eq!(
+            leases
+                .compare_and_set_value(
+                    "coord/a",
+                    epoch,
+                    Some(Bytes::from_static(b"v3")),
+                    Some(Bytes::from_static(b"stale")),
+                )
+                .await,
+            Err(OwnershipError::Lost)
+        );
+        assert_eq!(leases.get("coord/a").await.unwrap().value, Some(Bytes::from_static(b"v3")));
+    }
+
+    #[tokio::test]
+    async fn lease_value_persists_across_acceptor_restart_and_compaction() {
+        let store = Arc::new(axon::files::MemoryFiles::new());
+        let mut cfg = PaxosConfig::new(["a"]);
+        cfg.store = Some(store.clone());
+        let leases = alone_on(cfg);
+
+        let epoch1 = leases.acquire("coord/cfg").await.unwrap();
+        let payload = Bytes::from_static(b"members=a,b,c");
+        leases.set_value("coord/cfg", epoch1, Some(payload.clone())).await.unwrap();
+        // Wait for background log writer to flush the initial compact rewrite + value frame.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(leases);
+
+        // Reboot acceptor from the same durable store and verify metadata survives intact.
+        let mut cfg2 = PaxosConfig::new(["a"]);
+        cfg2.store = Some(store);
+        let rebooted = alone_on(cfg2);
+        let snap = rebooted.get("coord/cfg").await.unwrap();
+        assert_eq!(snap.holder, None);
+        assert_eq!(snap.value, Some(payload.clone()));
+        assert_eq!(snap.value_epoch, epoch1);
+        assert_eq!(snap.value_seq, 1);
+
+        // Stale epoch is refused after restart.
+        assert_eq!(
+            rebooted.set_value("coord/cfg", epoch1, Some(Bytes::from_static(b"stale"))).await,
+            Err(OwnershipError::Lost)
+        );
+
+        // New owner acquires and reads prior committed metadata atomically, then CAS-updates it.
+        let (epoch2, prev) = rebooted.acquire_with_value("coord/cfg").await.unwrap();
+        assert!(epoch2 > epoch1);
+        assert_eq!(prev, Some(payload.clone()));
+        let cas = rebooted
+            .compare_and_set_value("coord/cfg", epoch2, Some(payload), Some(Bytes::from_static(b"members=a,b,c,d")))
+            .await
+            .unwrap();
+        assert_eq!(cas, LeaseCasOutcome::Updated { epoch: epoch2, seq: 1 });
+        assert_eq!(rebooted.get("coord/cfg").await.unwrap().value, Some(Bytes::from_static(b"members=a,b,c,d")));
     }
 }

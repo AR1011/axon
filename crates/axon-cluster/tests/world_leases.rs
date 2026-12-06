@@ -539,3 +539,66 @@ fn a_region_cut_from_the_acceptors_keeps_starting_its_unleased_keys_while_leased
     })
     .unwrap();
 }
+
+#[test]
+fn fenced_lease_metadata_survives_failover_and_rejects_paused_stale_holder() {
+    check_seeds(seeds(0..16), |seed| {
+        let (mut w, _) = accounts(WorldConfig { seed, ..WorldConfig::default() });
+        // Past the acceptors' initial warm-up.
+        w.run_for(Duration::from_secs(8).saturating_sub(w.now()));
+
+        // b acquires a standalone lease via Cluster::leases() and commits metadata v1.
+        let acquire_b = w.spawn_on("b", |n| async move {
+            let client = n.cluster.leases().expect("paxos leases attached");
+            let guard = client.acquire("coord/state").await.unwrap();
+            let epoch = guard.epoch();
+            let seq = guard.set_value(Some(Bytes::from_static(b"v1"))).await.unwrap();
+            (guard, epoch, seq)
+        });
+        let (guard_b, epoch_b, seq_b) = w.join(acquire_b).unwrap();
+        assert_eq!(seq_b, 1, "seed {seed}");
+
+        // Pause b past its lease so its renewals stop and acceptors free the key.
+        w.pause("b", Duration::from_secs(10));
+        w.run_for(Duration::from_secs(8));
+
+        // a takes over the lease, observes v1 durably, and CAS-updates to v2.
+        let takeover_a = w.spawn_on("a", |n| async move {
+            let client = n.cluster.leases().expect("paxos leases attached");
+            let (guard, prev) = client.acquire_with_value("coord/state").await.unwrap();
+            let epoch = guard.epoch();
+            let cas = guard
+                .compare_and_set_value(Some(Bytes::from_static(b"v1")), Some(Bytes::from_static(b"v2")))
+                .await
+                .unwrap();
+            (guard, epoch, prev, cas)
+        });
+        let (guard_a, epoch_a, prev_a, cas_a) = w.join(takeover_a).unwrap();
+        assert!(epoch_a > epoch_b, "seed {seed}: epoch did not advance");
+        assert_eq!(prev_a, Some(Bytes::from_static(b"v1")), "seed {seed}");
+        assert_eq!(cas_a, axon_cluster::LeaseCasOutcome::Updated { epoch: epoch_a, seq: 1 }, "seed {seed}");
+
+        // Let b resume and attempt a stale write on its old guard and directly on PaxosLeases.
+        w.run_for(Duration::from_secs(3));
+        let stale_b = w.spawn_on("b", move |n| async move {
+            let r1 = guard_b.set_value(Some(Bytes::from_static(b"stale"))).await;
+            let r2 = n.leases.set_value("coord/state", epoch_b, Some(Bytes::from_static(b"stale"))).await;
+            (r1, r2)
+        });
+        let (r1, r2) = w.join(stale_b).unwrap();
+        assert_eq!(r1, Err(axon_cluster::OwnershipError::Lost), "seed {seed}: stale guard write succeeded");
+        assert_eq!(r2, Err(axon_cluster::OwnershipError::Lost), "seed {seed}: stale paxos write succeeded");
+
+        // Final quorum read still observes a's v2.
+        let check_c = w.spawn_on("c", |n| async move { n.cluster.leases().unwrap().get("coord/state").await.unwrap() });
+        let snap = w.join(check_c).unwrap();
+        assert_eq!(snap.holder.as_deref(), Some("a"), "seed {seed}");
+        assert_eq!(snap.epoch, epoch_a, "seed {seed}");
+        assert_eq!(snap.value, Some(Bytes::from_static(b"v2")), "seed {seed}");
+
+        let release_a = w.spawn_on("a", move |_| async move { guard_a.release().await.unwrap() });
+        w.join(release_a).unwrap();
+        println!("world digest fenced_lease_meta seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}

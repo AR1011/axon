@@ -27,8 +27,8 @@ mod view_file;
 mod wire;
 
 pub use cluster::{
-    AccessPolicy, Cluster, ClusterConfig, ClusterStats, ControlRequest, EndpointBuilder, Near, PendingReply,
-    WeakCluster,
+    AccessPolicy, Cluster, ClusterConfig, ClusterStats, ControlRequest, EndpointBuilder, LeaseClient, LeaseGuard, Near,
+    PendingReply, WeakCluster,
 };
 #[cfg(feature = "consul")]
 pub use consul::{ConsulConfig, ConsulDiscovery, ConsulLeases};
@@ -41,7 +41,9 @@ pub use error::{CallError, ClusterError, DiscoveryError, OwnershipError, Rejecti
 pub use membership::{
     Member, MemberChange, MembershipEvent, MembershipSubscription, NodeChange, NodeChanges, Nodes, View,
 };
-pub use ownership::{Holder, MemoryAuthority, MemoryLeases, OwnershipAuthority};
+pub use ownership::{
+    Holder, LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, MemoryAuthority, MemoryLeases, OwnershipAuthority,
+};
 pub use paxos::{PaxosConfig, PaxosLeases};
 pub use placement::{Placement, Strategy, rendezvous};
 pub use quota::{Denied, Permit, Permits, QuotaConfig, QuotaStats, Quotas, Rate};

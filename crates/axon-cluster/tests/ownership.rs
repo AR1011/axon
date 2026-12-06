@@ -419,3 +419,76 @@ async fn a_rolling_restart_of_the_acceptors_keeps_the_lease() {
         node.system.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paxos_lease_metadata_replicates_across_quorum_and_fences_stale_holders() {
+    let (_, nodes) = paxos_cluster(&ACCEPTORS).await;
+    for node in &nodes {
+        eventually_within("acceptor warm", LEASE * 3, async || !node.cluster.warming()).await;
+    }
+    for node in &nodes {
+        eventually_within("all acceptors in view", Duration::from_secs(5), async || {
+            node.cluster.view().members.len() == ACCEPTORS.len()
+        })
+        .await;
+    }
+
+    let c0 = nodes[0].cluster.leases().expect("cluster has ownership");
+    let c1 = nodes[1].cluster.leases().expect("cluster has ownership");
+
+    // Fresh key reads empty without mutating promises.
+    let initial = c1.get("coord/shard-1").await.unwrap();
+    assert_eq!(initial.holder, None);
+    assert_eq!(initial.value, None);
+
+    // Node 0 acquires a standalone guard and writes fenced metadata.
+    let guard0 = c0.acquire("coord/shard-1").await.unwrap();
+    let old_epoch = guard0.epoch();
+    assert!(guard0.is_valid());
+    let seq1 = guard0.set_value(Some(bytes::Bytes::from_static(b"v1"))).await.unwrap();
+    assert_eq!(seq1, 1);
+
+    // Node 1 observes live holder + value via read-only quorum inspect.
+    let observed = c1.get("coord/shard-1").await.unwrap();
+    assert_eq!(observed.holder.as_deref(), Some("p-0"));
+    assert_eq!(observed.epoch, old_epoch);
+    assert_eq!(observed.value, Some(bytes::Bytes::from_static(b"v1")));
+
+    // Node 1 cannot write while node 0 holds the lease.
+    assert_eq!(
+        nodes[1].leases.set_value("coord/shard-1", old_epoch, Some(bytes::Bytes::from_static(b"hijack"))).await,
+        Err(OwnershipError::Lost)
+    );
+
+    // Node 0 performs CAS mismatch and CAS update.
+    let mis = guard0
+        .compare_and_set_value(Some(bytes::Bytes::from_static(b"other")), Some(bytes::Bytes::from_static(b"v2")))
+        .await
+        .unwrap();
+    assert!(matches!(mis, axon_cluster::LeaseCasOutcome::Mismatch(_)));
+    let ok = guard0
+        .compare_and_set_value(Some(bytes::Bytes::from_static(b"v1")), Some(bytes::Bytes::from_static(b"v2")))
+        .await
+        .unwrap();
+    assert_eq!(ok, axon_cluster::LeaseCasOutcome::Updated { epoch: old_epoch, seq: 2 });
+
+    // Clean release hands off to node 1, which sees v2 under a strictly larger epoch.
+    guard0.release().await.unwrap();
+    let (guard1, prev) = c1.acquire_with_value("coord/shard-1").await.unwrap();
+    assert!(guard1.epoch() > old_epoch);
+    assert_eq!(prev, Some(bytes::Bytes::from_static(b"v2")));
+
+    // Stale write from node 0 at old_epoch is rejected.
+    assert_eq!(
+        nodes[0].leases.set_value("coord/shard-1", old_epoch, Some(bytes::Bytes::from_static(b"stale"))).await,
+        Err(OwnershipError::Lost)
+    );
+
+    guard1.set_value(Some(bytes::Bytes::from_static(b"v3"))).await.unwrap();
+    assert_eq!(c0.get("coord/shard-1").await.unwrap().value, Some(bytes::Bytes::from_static(b"v3")));
+    guard1.release().await.unwrap();
+
+    for node in nodes {
+        node.system.shutdown().await.unwrap();
+    }
+}

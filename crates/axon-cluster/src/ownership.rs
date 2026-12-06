@@ -2,10 +2,38 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::discovery::{BoxFuture, Caught, ProviderInfo, caught, caught_some};
 use crate::{Cluster, ClusterError, OwnershipError};
+
+/// Maximum size in bytes of an opaque metadata payload stored on a lease.
+pub const MAX_LEASE_VALUE_BYTES: usize = 4096;
+
+/// Consensus-replicated state of a lease key returned by a read-only quorum query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseSnapshot {
+    /// Node id (without incarnation) holding a live lease, if any.
+    pub holder: Option<String>,
+    /// Highest lease epoch observed for the key (the active lease's epoch when held).
+    pub epoch: u64,
+    /// Latest committed opaque metadata payload associated with the key, if any.
+    pub value: Option<Bytes>,
+    /// Lease epoch under which `value` was committed (`0` if never written).
+    pub value_epoch: u64,
+    /// Per-epoch write sequence number of `value` (`0` if never written).
+    pub value_seq: u64,
+}
+
+/// Outcome of an epoch-fenced compare-and-set on a lease's metadata payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseCasOutcome {
+    /// The metadata payload was committed on a quorum at `(epoch, seq)`.
+    Updated { epoch: u64, seq: u64 },
+    /// The current committed payload did not match `expected`; contains the observed state.
+    Mismatch(LeaseSnapshot),
+}
 
 /// Taken off what a holder believes, and added to a restarted grantor's wait.
 const MARGIN: Duration = Duration::from_millis(200);
@@ -98,6 +126,42 @@ pub trait OwnershipAuthority: Send + Sync + 'static {
         let _ = cluster;
         Box::pin(async { Ok(()) })
     }
+
+    /// Read-only quorum query returning the current lease ownership and committed metadata payload
+    /// for `key`, without mutating any acceptor promise.
+    fn inspect(&self, key: &str) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let _ = key;
+        Box::pin(std::future::ready(Err(OwnershipError::Unavailable(
+            "lease metadata is not supported by this authority".into(),
+        ))))
+    }
+
+    /// Fenced write of an optional opaque metadata payload (at most [`MAX_LEASE_VALUE_BYTES`])
+    /// bound to `key`. Requires this process to currently hold `key` at `epoch`; stale epochs or
+    /// non-holders are rejected with [`OwnershipError::Lost`]. Returns the committed per-epoch
+    /// sequence number on success.
+    fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        let _ = (key, epoch, value);
+        Box::pin(std::future::ready(Err(OwnershipError::Unavailable(
+            "lease metadata is not supported by this authority".into(),
+        ))))
+    }
+
+    /// Epoch-fenced compare-and-set of the opaque metadata payload bound to `key`. Requires this
+    /// process to currently hold `key` at `epoch` and the current committed payload to equal
+    /// `expected`. Rejects stale epochs or non-holders with [`OwnershipError::Lost`].
+    fn compare_and_set_value(
+        &self,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
+        let _ = (key, epoch, expected, value);
+        Box::pin(std::future::ready(Err(OwnershipError::Unavailable(
+            "lease metadata is not supported by this authority".into(),
+        ))))
+    }
 }
 
 fn panicked() -> OwnershipError {
@@ -153,6 +217,24 @@ impl OwnershipAuthority for Caught<dyn OwnershipAuthority> {
     fn attach<'a>(&'a self, cluster: &'a Cluster) -> BoxFuture<'a, Result<(), ClusterError>> {
         self.0.attach(cluster)
     }
+
+    fn inspect(&self, key: &str) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        caught(panicked, || self.0.inspect(key))
+    }
+
+    fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        caught(panicked, || self.0.set_value(key, epoch, value))
+    }
+
+    fn compare_and_set_value(
+        &self,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
+        caught(panicked, || self.0.compare_and_set_value(key, epoch, expected, value))
+    }
 }
 
 #[derive(Default)]
@@ -160,6 +242,8 @@ struct Leases {
     owners: u64,
     /// key -> (epoch, holder); a released key keeps its epoch with holder 0.
     keys: BTreeMap<String, (u64, u64)>,
+    /// key -> (value_epoch, value_seq, value).
+    values: BTreeMap<String, (u64, u64, Option<Bytes>)>,
     lapsed: Vec<u64>,
 }
 
@@ -222,6 +306,74 @@ impl OwnershipAuthority for MemoryAuthority {
         let leases = self.leases.0.lock();
         let held = leases.keys.values().filter(|(_, holder)| *holder == self.owner).count();
         ProviderInfo::new("memory").stat("held", held).stat("keys", leases.keys.len()).stat("owners", leases.owners)
+    }
+
+    fn inspect(&self, key: &str) -> BoxFuture<'_, Result<LeaseSnapshot, OwnershipError>> {
+        let leases = self.leases.0.lock();
+        let (epoch, holder) = match leases.keys.get(key) {
+            Some(&(epoch, owner)) if owner != 0 => (epoch, Some(format!("memory-{owner}"))),
+            Some(&(epoch, _)) => (epoch, None),
+            None => (0, None),
+        };
+        let (value_epoch, value_seq, value) = match leases.values.get(key) {
+            Some((ve, vs, v)) => (*ve, *vs, v.clone()),
+            None => (0, 0, None),
+        };
+        Box::pin(std::future::ready(Ok(LeaseSnapshot { holder, epoch, value, value_epoch, value_seq })))
+    }
+
+    fn set_value(&self, key: &str, epoch: u64, value: Option<Bytes>) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Box::pin(std::future::ready(Err(OwnershipError::Unavailable(format!(
+                "lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes"
+            )))));
+        }
+        let mut leases = self.leases.0.lock();
+        let held = leases.keys.get(key).is_some_and(|&(e, o)| e == epoch && o == self.owner);
+        if !held {
+            return Box::pin(std::future::ready(Err(OwnershipError::Lost)));
+        }
+        let seq = match leases.values.get(key) {
+            Some((ve, vs, _)) if *ve == epoch => vs + 1,
+            _ => 1,
+        };
+        leases.values.insert(key.to_owned(), (epoch, seq, value));
+        Box::pin(std::future::ready(Ok(seq)))
+    }
+
+    fn compare_and_set_value(
+        &self,
+        key: &str,
+        epoch: u64,
+        expected: Option<Bytes>,
+        value: Option<Bytes>,
+    ) -> BoxFuture<'_, Result<LeaseCasOutcome, OwnershipError>> {
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) {
+            return Box::pin(std::future::ready(Err(OwnershipError::Unavailable(format!(
+                "lease value exceeds {MAX_LEASE_VALUE_BYTES} bytes"
+            )))));
+        }
+        let mut leases = self.leases.0.lock();
+        let held = leases.keys.get(key).is_some_and(|&(e, o)| e == epoch && o == self.owner);
+        if !held {
+            return Box::pin(std::future::ready(Err(OwnershipError::Lost)));
+        }
+        let (ve, vs, current) = match leases.values.get(key) {
+            Some((ve, vs, v)) => (*ve, *vs, v.clone()),
+            None => (0, 0, None),
+        };
+        if current != expected {
+            return Box::pin(std::future::ready(Ok(LeaseCasOutcome::Mismatch(LeaseSnapshot {
+                holder: Some(format!("memory-{}", self.owner)),
+                epoch,
+                value: current,
+                value_epoch: ve,
+                value_seq: vs,
+            }))));
+        }
+        let seq = if ve == epoch { vs + 1 } else { 1 };
+        leases.values.insert(key.to_owned(), (epoch, seq, value));
+        Box::pin(std::future::ready(Ok(LeaseCasOutcome::Updated { epoch, seq })))
     }
 }
 

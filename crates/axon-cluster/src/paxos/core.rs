@@ -11,6 +11,7 @@ use std::time::Duration;
 use axon::files::{FileOp, Files};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::ownership::MAX_LEASE_VALUE_BYTES;
 use crate::wire::{get_str, put_str, take};
 use crate::{Holder, OwnershipError};
 
@@ -156,6 +157,8 @@ pub(crate) const SCHEMA: u16 = 3;
 /// The schema of `held_by`'s route, its own: 4 asks for lapsed leases with a tag, where 3 sent an empty node, which an
 /// acceptor of an older build reads as a node of that name and answers with nothing.
 pub(crate) const HELD_SCHEMA: u16 = 4;
+/// The schema of `axon.lease.meta` (read-only quorum inspect and epoch-fenced metadata writes).
+pub(crate) const META_SCHEMA: u16 = 1;
 pub(crate) const MAX_ITEMS: usize = 512;
 /// Requests one proposer has in flight to one acceptor in each lane for partial batches. What it asks meanwhile waits
 /// and then leaves as one request, so a burst of keys costs a few requests, not one per key.
@@ -222,7 +225,7 @@ impl Item {
 }
 
 /// The node of a ballot's process, `node/incarnation`.
-fn node_of(process: &str) -> &str {
+pub(crate) fn node_of(process: &str) -> &str {
     process.rsplit_once('/').map_or(process, |(node, _)| node)
 }
 
@@ -428,11 +431,177 @@ pub(crate) fn decode_held(body: Bytes) -> Option<(Vec<String>, bool)> {
     Some((strs, more == 1))
 }
 
+const META_INSPECT: u8 = 1;
+const META_PUT_VALUE: u8 = 2;
+
+const META_INSPECTED: u8 = 1;
+const META_ACCEPTED: u8 = 2;
+const META_REFUSED: u8 = 3;
+const META_WARMING: u8 = 4;
+const META_FULL: u8 = 5;
+
+/// Committed opaque metadata payload bound to a lease key, ordered strictly by `(epoch, seq)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StoredValue {
+    pub epoch: u64,
+    pub seq: u64,
+    pub data: Option<Bytes>,
+}
+
+/// Request on the `axon.lease.meta` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MetaReq {
+    Inspect { key: Arc<str> },
+    PutValue { key: Arc<str>, epoch: u64, node: Arc<str>, seq: u64, value: Option<Bytes> },
+}
+
+/// Reply on the `axon.lease.meta` endpoint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MetaRep {
+    Inspected { live_holder: Option<(u64, Arc<str>)>, promise_epoch: u64, value: Option<StoredValue> },
+    Accepted,
+    Refused(u64),
+    Warming,
+    Full,
+}
+
+fn put_opt_bytes(out: &mut BytesMut, value: Option<&Bytes>) {
+    match value {
+        Some(data) => {
+            out.put_u8(1);
+            out.put_u16(data.len() as u16);
+            out.put_slice(data);
+        }
+        None => out.put_u8(0),
+    }
+}
+
+fn take_opt_bytes(buf: &mut &[u8]) -> Option<Option<Bytes>> {
+    match take_u8(buf)? {
+        0 => Some(None),
+        1 => {
+            let len = take_u16(buf)? as usize;
+            if len > MAX_LEASE_VALUE_BYTES {
+                return None;
+            }
+            Some(Some(Bytes::copy_from_slice(take_slice(buf, len)?)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn encode_meta_req(req: &MetaReq) -> Bytes {
+    let mut out = BytesMut::new();
+    match req {
+        MetaReq::Inspect { key } => {
+            out.put_u8(META_INSPECT);
+            put_str(&mut out, key);
+        }
+        MetaReq::PutValue { key, epoch, node, seq, value } => {
+            out.put_u8(META_PUT_VALUE);
+            put_str(&mut out, key);
+            out.put_u64(*epoch);
+            put_str(&mut out, node);
+            out.put_u64(*seq);
+            put_opt_bytes(&mut out, value.as_ref());
+        }
+    }
+    out.freeze()
+}
+
+pub(crate) fn decode_meta_req(body: Bytes) -> Option<MetaReq> {
+    let mut buf = &body[..];
+    let req = match take_u8(&mut buf)? {
+        META_INSPECT => MetaReq::Inspect { key: Arc::from(take_str_slice(&mut buf)?) },
+        META_PUT_VALUE => {
+            let key = Arc::from(take_str_slice(&mut buf)?);
+            let epoch = take_u64(&mut buf)?;
+            let node = Arc::from(take_str_slice(&mut buf)?);
+            let seq = take_u64(&mut buf)?;
+            let value = take_opt_bytes(&mut buf)?;
+            MetaReq::PutValue { key, epoch, node, seq, value }
+        }
+        _ => return None,
+    };
+    buf.is_empty().then_some(req)
+}
+
+pub(crate) fn encode_meta_rep(rep: &MetaRep) -> Bytes {
+    let mut out = BytesMut::new();
+    match rep {
+        MetaRep::Inspected { live_holder, promise_epoch, value } => {
+            out.put_u8(META_INSPECTED);
+            match live_holder {
+                Some((epoch, node)) => {
+                    out.put_u8(1);
+                    out.put_u64(*epoch);
+                    put_str(&mut out, node);
+                }
+                None => out.put_u8(0),
+            }
+            out.put_u64(*promise_epoch);
+            match value {
+                Some(v) => {
+                    out.put_u8(1);
+                    out.put_u64(v.epoch);
+                    out.put_u64(v.seq);
+                    put_opt_bytes(&mut out, v.data.as_ref());
+                }
+                None => out.put_u8(0),
+            }
+        }
+        MetaRep::Accepted => out.put_u8(META_ACCEPTED),
+        MetaRep::Refused(epoch) => {
+            out.put_u8(META_REFUSED);
+            out.put_u64(*epoch);
+        }
+        MetaRep::Warming => out.put_u8(META_WARMING),
+        MetaRep::Full => out.put_u8(META_FULL),
+    }
+    out.freeze()
+}
+
+pub(crate) fn decode_meta_rep(body: Bytes) -> Option<MetaRep> {
+    let mut buf = &body[..];
+    let rep = match take_u8(&mut buf)? {
+        META_INSPECTED => {
+            let live_holder = match take_u8(&mut buf)? {
+                0 => None,
+                1 => {
+                    let epoch = take_u64(&mut buf)?;
+                    let node = Arc::from(take_str_slice(&mut buf)?);
+                    Some((epoch, node))
+                }
+                _ => return None,
+            };
+            let promise_epoch = take_u64(&mut buf)?;
+            let value = match take_u8(&mut buf)? {
+                0 => None,
+                1 => {
+                    let epoch = take_u64(&mut buf)?;
+                    let seq = take_u64(&mut buf)?;
+                    let data = take_opt_bytes(&mut buf)?;
+                    Some(StoredValue { epoch, seq, data })
+                }
+                _ => return None,
+            };
+            MetaRep::Inspected { live_holder, promise_epoch, value }
+        }
+        META_ACCEPTED => MetaRep::Accepted,
+        META_REFUSED => MetaRep::Refused(take_u64(&mut buf)?),
+        META_WARMING => MetaRep::Warming,
+        META_FULL => MetaRep::Full,
+        _ => return None,
+    };
+    buf.is_empty().then_some(rep)
+}
+
 struct Slot {
     promise: Ballot,
     lease: Option<(Ballot, Duration)>,
+    value: Option<StoredValue>,
     touched: Duration,
-    /// The log's frame of its last grant or release: an answer about the key waits until it is synced.
+    /// The log's frame of its last grant, release, or value write: an answer about the key waits until it is synced.
     logged: u64,
 }
 
@@ -448,10 +617,16 @@ impl Slot {
     }
 
     #[inline]
+    fn has_live_value(&self) -> bool {
+        self.value.as_ref().is_some_and(|v| v.data.is_some())
+    }
+
+    #[inline]
     fn evict_at(&self, wait: Duration) -> Duration {
         let touch_end = self.touched + wait;
         match &self.lease {
             Some((_, until)) => (*until + wait.max(LISTED)).max(touch_end),
+            None if self.has_live_value() => Duration::MAX,
             None => touch_end,
         }
     }
@@ -558,6 +733,7 @@ const LOG_GRANT: u8 = 1;
 const LOG_RELEASE: u8 = 2;
 const LOG_FORGET: u8 = 3;
 const LOG_TOP: u8 = 4;
+const LOG_VALUE: u8 = 5;
 /// The log is rewritten once it holds this much and four times what its leases would take rewritten: three quarters
 /// of it dead, released, forgotten or granted again, never because it holds more leases.
 const COMPACT_AT: u64 = 1 << 20;
@@ -571,6 +747,7 @@ enum Record {
     Release(Arc<str>, u64),
     Forget(Arc<str>),
     Top(u64),
+    Value(Arc<str>, StoredValue),
 }
 
 #[inline]
@@ -628,6 +805,17 @@ fn put_top(out: &mut BytesMut, epoch: u64) {
     });
 }
 
+#[inline]
+fn put_value(out: &mut BytesMut, key: &str, value: &StoredValue) {
+    put_frame(out, |out| {
+        out.put_u8(LOG_VALUE);
+        put_str(out, key);
+        out.put_u64(value.epoch);
+        out.put_u64(value.seq);
+        put_opt_bytes(out, value.data.as_ref());
+    });
+}
+
 #[cfg(test)]
 fn put_record(out: &mut BytesMut, record: &Record) {
     match record {
@@ -635,6 +823,7 @@ fn put_record(out: &mut BytesMut, record: &Record) {
         Record::Release(key, epoch) => put_release(out, key, *epoch),
         Record::Forget(key) => put_forget(out, key),
         Record::Top(epoch) => put_top(out, *epoch),
+        Record::Value(key, value) => put_value(out, key, value),
     }
 }
 
@@ -662,6 +851,7 @@ enum RawRecord<'a> {
     Release(&'a str, u64),
     Forget(&'a str),
     Top(u64),
+    Value(&'a str, u64, u64, Option<&'a [u8]>),
 }
 
 /// Streams valid frames after the header, calling `on_record` until a torn frame, bad CRC, or malformed body.
@@ -693,6 +883,26 @@ fn stream_log_records(mut data: &[u8], mut on_record: impl FnMut(RawRecord<'_>))
                 let Some(key) = take_str_slice(&mut body) else { break };
                 RawRecord::Forget(key)
             }
+            LOG_VALUE => {
+                let Some(key) = take_str_slice(&mut body) else { break };
+                let Some(epoch) = take_u64(&mut body) else { break };
+                let Some(seq) = take_u64(&mut body) else { break };
+                let Some(has) = take_u8(&mut body) else { break };
+                let data = match has {
+                    0 => None,
+                    1 => {
+                        let Some(vlen) = take_u16(&mut body) else { break };
+                        let vlen = vlen as usize;
+                        if vlen > MAX_LEASE_VALUE_BYTES {
+                            break;
+                        }
+                        let Some(slice) = take_slice(&mut body, vlen) else { break };
+                        Some(slice)
+                    }
+                    _ => break,
+                };
+                RawRecord::Value(key, epoch, seq, data)
+            }
             _ => break,
         };
         if !body.is_empty() {
@@ -717,16 +927,19 @@ fn decode_log(data: Bytes) -> Option<(u64, Vec<Record>)> {
         RawRecord::Release(key, epoch) => records.push(Record::Release(Arc::from(key), epoch)),
         RawRecord::Forget(key) => records.push(Record::Forget(Arc::from(key))),
         RawRecord::Top(epoch) => records.push(Record::Top(epoch)),
+        RawRecord::Value(key, epoch, seq, data) => records
+            .push(Record::Value(Arc::from(key), StoredValue { epoch, seq, data: data.map(Bytes::copy_from_slice) })),
     });
     Some((protocol, records))
 }
 
-/// What an acceptor's log held when it started: the leases it accepted and that were not released, and the highest
-/// epoch it granted.
+/// What an acceptor's log held when it started: the leases it accepted and that were not released, any durable
+/// epoch-fenced metadata values, and the highest epoch it granted.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Stored {
     pub leases: BTreeMap<Arc<str>, Ballot>,
+    pub values: BTreeMap<Arc<str>, StoredValue>,
     pub top: u64,
 }
 
@@ -770,6 +983,17 @@ impl Stored {
             }
             RawRecord::Top(epoch) => {
                 stored.top = stored.top.max(epoch);
+            }
+            RawRecord::Value(key, epoch, seq, data) => {
+                stored.top = stored.top.max(epoch);
+                if written_for == protocol {
+                    let newer = stored.values.get(key).is_none_or(|cur| (epoch, seq) >= (cur.epoch, cur.seq));
+                    if newer {
+                        stored
+                            .values
+                            .insert(Arc::from(key), StoredValue { epoch, seq, data: data.map(Bytes::copy_from_slice) });
+                    }
+                }
             }
         });
         Ok(stored)
@@ -820,6 +1044,7 @@ impl LoadedLog {
                         Slot {
                             promise: placeholder_promise.clone(),
                             lease: Some((Ballot { epoch, node: node_arc }, Duration::ZERO)),
+                            value: None,
                             touched: Duration::ZERO,
                             logged: 0,
                         },
@@ -828,18 +1053,50 @@ impl LoadedLog {
             }
             RawRecord::Release(key, epoch) => {
                 if written_for == protocol
-                    && loaded.slots.get(key).is_some_and(|s| s.lease.as_ref().is_some_and(|(b, _)| b.epoch == epoch))
+                    && let Some(slot) = loaded.slots.get_mut(key)
+                    && slot.lease.as_ref().is_some_and(|(b, _)| b.epoch == epoch)
                 {
-                    loaded.slots.remove(key);
+                    slot.lease = None;
+                    if slot.value.is_none() {
+                        loaded.slots.remove(key);
+                    }
                 }
             }
             RawRecord::Forget(key) => {
-                if written_for == protocol {
-                    loaded.slots.remove(key);
+                if written_for == protocol
+                    && let Some(slot) = loaded.slots.get_mut(key)
+                {
+                    slot.lease = None;
+                    if slot.value.is_none() {
+                        loaded.slots.remove(key);
+                    }
                 }
             }
             RawRecord::Top(epoch) => {
                 loaded.top = loaded.top.max(epoch);
+            }
+            RawRecord::Value(key, epoch, seq, data) => {
+                loaded.top = loaded.top.max(epoch);
+                if written_for != protocol {
+                    return;
+                }
+                let val = StoredValue { epoch, seq, data: data.map(Bytes::copy_from_slice) };
+                if let Some(slot) = loaded.slots.get_mut(key) {
+                    if slot.value.as_ref().is_none_or(|cur| (epoch, seq) >= (cur.epoch, cur.seq)) {
+                        slot.value = Some(val);
+                    }
+                } else {
+                    loaded.slots.insert_new(
+                        Arc::from(key),
+                        Slot {
+                            promise: placeholder_promise.clone(),
+                            lease: None,
+                            value: Some(val),
+                            touched: Duration::ZERO,
+                            logged: 0,
+                        },
+                    );
+                }
             }
         });
         Ok(loaded)
@@ -889,6 +1146,12 @@ impl Log {
 
     fn record_forget(&mut self, key: &str) -> u64 {
         put_forget(&mut self.unwritten, key);
+        self.appended += 1;
+        self.appended
+    }
+
+    fn record_value(&mut self, key: &str, value: &StoredValue) -> u64 {
+        put_value(&mut self.unwritten, key, value);
         self.appended += 1;
         self.appended
     }
@@ -953,15 +1216,26 @@ impl Acceptor {
     pub fn with_log(mut self, stored: Stored, protocol: u64, now: Duration) -> Self {
         (self.top, self.floor) = (stored.top, self.floor.max(stored.top));
         let (until, floor) = (self.ready_at, Ballot { epoch: self.floor, node: "".into() });
-        if !stored.leases.is_empty() {
-            self.slots = SlotTable::with_capacity(stored.leases.len());
+        let cap = stored.leases.len().max(stored.values.len());
+        if cap > 0 {
+            self.slots = SlotTable::with_capacity(cap);
             for (key, ballot) in stored.leases {
-                let slot = Slot { promise: floor.clone(), lease: Some((ballot, until)), touched: now, logged: 0 };
+                let slot =
+                    Slot { promise: floor.clone(), lease: Some((ballot, until)), value: None, touched: now, logged: 0 };
                 self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
                 self.slots.insert_new(key, slot);
             }
+            for (key, val) in stored.values {
+                if let Some(slot) = self.slots.get_mut(&key) {
+                    slot.value = Some(val);
+                } else {
+                    let slot = Slot { promise: floor.clone(), lease: None, value: Some(val), touched: now, logged: 0 };
+                    self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
+                    self.slots.insert_new(key, slot);
+                }
+            }
         }
-        self.stored = self.slots.len();
+        self.stored = self.slots.values().filter(|s| s.lease.is_some()).count();
         self.log = Some(Log {
             protocol,
             bytes: 0,
@@ -980,19 +1254,18 @@ impl Acceptor {
     pub fn with_loaded_log(mut self, mut loaded: LoadedLog, protocol: u64, now: Duration) -> Self {
         (self.top, self.floor) = (loaded.top, self.floor.max(loaded.top));
         let (until, floor) = (self.ready_at, Ballot { epoch: self.floor, node: Arc::from("") });
-        let evict = (until + self.wait.max(LISTED)).max(now + self.wait);
+        let mut stored_leases = 0usize;
         for entry in loaded.slots.entries.iter_mut().flatten() {
             let slot = &mut entry.1;
             slot.promise = floor.clone();
             if let Some((_, u)) = &mut slot.lease {
                 *u = until;
+                stored_leases += 1;
             }
             slot.touched = now;
+            self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
         }
-        if loaded.slots.len() > 0 {
-            self.min_evict_at = self.min_evict_at.min(evict);
-        }
-        self.stored = loaded.slots.len();
+        self.stored = stored_leases;
         self.slots = loaded.slots;
         self.nodes = loaded.nodes;
         self.log = Some(Log {
@@ -1246,7 +1519,7 @@ impl Acceptor {
             }
             _ => (None, Answer::Promised(None)),
         };
-        let slot = Slot { promise, lease, touched: now, logged };
+        let slot = Slot { promise, lease, value: None, touched: now, logged };
         self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
         let k = match key_arc {
             Some(k) => k.clone(),
@@ -1254,6 +1527,88 @@ impl Acceptor {
         };
         self.slots.insert_new(k, slot);
         (answer, logged)
+    }
+
+    /// Read-only quorum inspect of `key`: returns the live holder (if any), highest promise epoch,
+    /// and any committed metadata value without mutating promises or eviction timestamps.
+    pub fn inspect_key(&self, key: &str, now: Duration) -> MetaRep {
+        if self.warming(now) {
+            return MetaRep::Warming;
+        }
+        match self.slots.get(key) {
+            Some(slot) => MetaRep::Inspected {
+                live_holder: slot.live(now).map(|b| (b.epoch, b.node.clone())),
+                promise_epoch: slot.promise.epoch.max(self.floor),
+                value: slot.value.clone(),
+            },
+            None => MetaRep::Inspected { live_holder: None, promise_epoch: self.floor, value: None },
+        }
+    }
+
+    /// Fenced write of an opaque metadata value bound to `key`. Requires a live lease held by
+    /// `(epoch, node)`, an admitted promise, and a non-decreasing `(epoch, seq)` version.
+    /// Returns the reply and the log frame that must be synced before answering, if any.
+    pub fn put_value(
+        &mut self,
+        key: &str,
+        epoch: u64,
+        node: &str,
+        seq: u64,
+        value: Option<Bytes>,
+        now: Duration,
+    ) -> (MetaRep, Option<u64>) {
+        if self.warming(now) {
+            return (MetaRep::Warming, None);
+        }
+        if value.as_ref().is_some_and(|v| v.len() > MAX_LEASE_VALUE_BYTES) || seq == 0 {
+            self.refused += 1;
+            return (MetaRep::Refused(self.floor), None);
+        }
+        if self.log.as_ref().is_some_and(|l| l.unwritten.len() >= MAX_UNWRITTEN) {
+            self.store_behind += 1;
+            return (MetaRep::Full, None);
+        }
+        let Some(slot) = self.slots.get_mut(key) else {
+            self.refused += 1;
+            return (MetaRep::Refused(self.floor), None);
+        };
+        if !slot.promise.admits(epoch, node) {
+            self.refused += 1;
+            return (MetaRep::Refused(slot.promise.epoch), None);
+        }
+        let live_match = slot.live(now).is_some_and(|b| b.epoch == epoch && *b.node == *node);
+        if !live_match {
+            self.refused += 1;
+            return (MetaRep::Refused(slot.promise.epoch.max(self.floor)), None);
+        }
+        if let Some(existing) = &slot.value {
+            match (epoch, seq).cmp(&(existing.epoch, existing.seq)) {
+                std::cmp::Ordering::Less => {
+                    self.refused += 1;
+                    return (MetaRep::Refused(existing.epoch), None);
+                }
+                std::cmp::Ordering::Equal => {
+                    if existing.data == value {
+                        let log = self.log.as_ref().filter(|l| !l.failing);
+                        let wait = log.and_then(|l| (slot.logged > l.synced).then_some(slot.logged));
+                        return (MetaRep::Accepted, wait);
+                    }
+                    self.refused += 1;
+                    return (MetaRep::Refused(existing.epoch), None);
+                }
+                std::cmp::Ordering::Greater => {}
+            }
+        }
+        let stored = StoredValue { epoch, seq, data: value };
+        self.top = self.top.max(epoch);
+        slot.touched = now;
+        if let Some(log) = self.log.as_mut() {
+            slot.logged = log.record_value(key, &stored);
+        }
+        slot.value = Some(stored);
+        let log = self.log.as_ref().filter(|l| !l.failing);
+        let wait = log.and_then(|l| (slot.logged > l.synced).then_some(slot.logged));
+        (MetaRep::Accepted, wait)
     }
 
     /// Collects all sorted keys matching `holder` and `kinds`, or `None` while warming.
@@ -1342,11 +1697,15 @@ impl Acceptor {
             } else {
                 *floor = (*floor).max(slot.promise.epoch);
                 if slot.lease.is_some() {
+                    slot.lease = None;
                     *stored -= 1;
                     *held_gen += 1;
                     if let Some(log) = log.as_mut() {
                         log.record_forget(key);
                     }
+                }
+                if slot.has_live_value() {
+                    return true;
                 }
             }
             alive
@@ -1355,32 +1714,44 @@ impl Acceptor {
     }
 
     /// The next write of the log, unless one is out or there is nothing to write: the whole log as one `GRANT` per
-    /// lease and `TOP`, replacing the file, or the frames logged since the last.
+    /// lease, one `VALUE` per stored metadata value, and `TOP`, replacing the file, or the frames logged since the last.
     pub fn take_write(&mut self) -> Option<Vec<FileOp>> {
         let leases = self.stored;
         let log = self.log.as_mut().filter(|l| l.writing.is_none())?;
         let live = leases as u64 * log.per_lease;
-        let (ops, writing) = if log.compact || log.bytes + log.unwritten.len() as u64 > COMPACT_AT.max(4 * live) {
-            let cap = if live > 0 { live as usize + 64 } else { leases * 64 + 64 };
-            let mut out = BytesMut::with_capacity(cap);
-            put_log_header(&mut out, log.protocol);
-            for (key, slot) in self.slots.iter() {
-                if let Some((ballot, _)) = &slot.lease {
-                    put_grant(&mut out, key, ballot.epoch, &ballot.node);
+        let value_bytes: u64 = self
+            .slots
+            .iter()
+            .filter_map(|(k, s)| {
+                let v = s.value.as_ref()?;
+                Some((28 + k.len() + v.data.as_ref().map_or(0, Bytes::len)) as u64)
+            })
+            .sum();
+        let (ops, writing) =
+            if log.compact || log.bytes + log.unwritten.len() as u64 > COMPACT_AT.max(4 * (live + value_bytes)) {
+                let cap = if live > 0 { live as usize + 64 } else { leases * 64 + 64 } + value_bytes as usize;
+                let mut out = BytesMut::with_capacity(cap);
+                put_log_header(&mut out, log.protocol);
+                for (key, slot) in self.slots.iter() {
+                    if let Some((ballot, _)) = &slot.lease {
+                        put_grant(&mut out, key, ballot.epoch, &ballot.node);
+                    }
+                    if let Some(val) = &slot.value {
+                        put_value(&mut out, key, val);
+                    }
                 }
-            }
-            put_top(&mut out, self.top);
-            log.unwritten.clear();
-            let bytes = out.len() as u64;
-            let ops = vec![FileOp::Replace(LOG_FILE.into(), out.freeze())];
-            (ops, Writing { through: log.appended, bytes, rewrite: Some(leases) })
-        } else if !log.unwritten.is_empty() {
-            let bytes = log.bytes + log.unwritten.len() as u64;
-            let ops = vec![FileOp::Append(LOG_FILE.into(), log.unwritten.split().freeze())];
-            (ops, Writing { through: log.appended, bytes, rewrite: None })
-        } else {
-            return None;
-        };
+                put_top(&mut out, self.top);
+                log.unwritten.clear();
+                let bytes = out.len() as u64;
+                let ops = vec![FileOp::Replace(LOG_FILE.into(), out.freeze())];
+                (ops, Writing { through: log.appended, bytes, rewrite: Some(leases) })
+            } else if !log.unwritten.is_empty() {
+                let bytes = log.bytes + log.unwritten.len() as u64;
+                let ops = vec![FileOp::Append(LOG_FILE.into(), log.unwritten.split().freeze())];
+                (ops, Writing { through: log.appended, bytes, rewrite: None })
+            } else {
+                return None;
+            };
         log.writing = Some(writing);
         Some(ops)
     }
@@ -1572,6 +1943,11 @@ impl Proposer {
     pub fn holds(&self, key: &str, now: Duration) -> Option<u64> {
         let &slot = self.index.get(key)?;
         self.entries[slot].as_ref()?.state.held.as_ref().filter(|h| now < h.until).map(|h| h.epoch)
+    }
+
+    /// Process ballot identifier (`node/incarnation`) used by this proposer.
+    pub fn ballot_node(&self) -> Arc<str> {
+        self.node.clone()
     }
 
     /// Whether a renewal is still waiting for its majority.
