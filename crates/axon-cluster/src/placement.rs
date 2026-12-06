@@ -21,6 +21,9 @@ pub enum Strategy {
     /// Picks among eligible nodes whose measured round-trip time is within `slack` of the lowest measured RTT,
     /// falling back to any eligible node when no RTT sample is available yet.
     Nearest { slack: Duration },
+    /// Ranks eligible nodes consistently by rendezvous hash and distributes across the top `k` candidates
+    /// (clamped to at least 1), preserving affinity without extra load-probe round trips.
+    RendezvousTopK { k: usize },
 }
 
 /// Which nodes may host an actor. Labels are matched against node metadata; principal patterns are

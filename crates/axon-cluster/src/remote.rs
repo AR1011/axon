@@ -541,7 +541,15 @@ impl<P: WireProtocol> ServiceRef<P> {
             return Vec::new();
         }
         if let Some(key) = key {
-            return crate::placement::order_arcs_with(&self.0.name, key, &admitted);
+            let mut ranked = crate::placement::order_arcs_with(&self.0.name, key, &admitted);
+            if let Strategy::RendezvousTopK { k } = self.0.placement.strategy {
+                let top = k.max(1).min(ranked.len());
+                if top > 1 {
+                    let start = self.0.spread.fetch_add(1, Relaxed) % top;
+                    ranked[..top].rotate_left(start);
+                }
+            }
+            return ranked;
         }
         let mut nodes = admitted.to_vec();
         match self.0.placement.strategy {
@@ -549,6 +557,16 @@ impl<P: WireProtocol> ServiceRef<P> {
                 let start = self.0.spread.fetch_add(1, Relaxed) % nodes.len();
                 nodes.rotate_left(start);
                 nodes
+            }
+            Strategy::RendezvousTopK { k } => {
+                let mut ranked =
+                    crate::placement::order_arcs_with(&self.0.name, &cluster.identity().node_id, &admitted);
+                let top = k.max(1).min(ranked.len());
+                if top > 1 {
+                    let start = self.0.spread.fetch_add(1, Relaxed) % top;
+                    ranked[..top].rotate_left(start);
+                }
+                ranked
             }
             Strategy::Nearest { slack } => {
                 let mut measured: Vec<(Duration, Arc<str>)> = Vec::with_capacity(nodes.len());

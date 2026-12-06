@@ -6,7 +6,7 @@ mod sim;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -25,7 +25,9 @@ use tokio::time::{Instant, MissedTickBehavior, sleep, sleep_until, timeout};
 
 use self::core::{MAX_FRAME, MAX_MEMBERS, Node, NodeOut, Out, SYNCED, Server, SessionId, parse_seed};
 pub(crate) use self::core::{get_record, put_record};
-use crate::{BoxFuture, Discovery, DiscoveryError, NodeRecord, ProviderInfo, ProviderLink, Snapshot, Tls};
+use crate::{
+    BoxFuture, Discovery, DiscoveryError, DiscoveryStatus, NodeRecord, ProviderInfo, ProviderLink, Snapshot, Tls,
+};
 
 const KEEPALIVE: Duration = Duration::from_secs(1);
 /// The cap of a seed dial's backoff.
@@ -497,8 +499,9 @@ struct State {
 
 struct Inner {
     state: Mutex<State>,
-    /// Cached `state.node.live()` updated under `state` lock on every state-machine step.
-    live: AtomicBool,
+    /// Cached `state.node.status()` updated under `state` lock on every state-machine step.
+    /// `0 = Live`, `1 = Thawing`, `2 = Frozen`.
+    status: AtomicU8,
     changed: watch::Sender<()>,
     cfg: Config,
     timings: SeedTimings,
@@ -506,6 +509,22 @@ struct Inner {
     started: Instant,
     /// `set_seeds` and `stats` may be called from a thread outside the runtime, and read its clock.
     runtime: tokio::runtime::Handle,
+}
+
+fn encode_status(status: DiscoveryStatus) -> u8 {
+    match status {
+        DiscoveryStatus::Live => 0,
+        DiscoveryStatus::Thawing => 1,
+        DiscoveryStatus::Frozen => 2,
+    }
+}
+
+fn decode_status(raw: u8) -> DiscoveryStatus {
+    match raw {
+        0 => DiscoveryStatus::Live,
+        1 => DiscoveryStatus::Thawing,
+        _ => DiscoveryStatus::Frozen,
+    }
 }
 
 impl Drop for Inner {
@@ -527,7 +546,7 @@ impl Inner {
         let mut out = Vec::new();
         let mut state = self.state.lock();
         let result = step(&mut state, self.started.elapsed(), &mut out);
-        self.live.store(state.node.live(), Ordering::Release);
+        self.status.store(encode_status(state.node.status()), Ordering::Release);
         let acted = !out.is_empty();
         for o in out {
             match o {
@@ -599,7 +618,7 @@ impl SeedDiscovery {
         let node = Node::new(identity.node_id.clone(), identity.incarnation, &cfg.seeds, cfg.timings)?;
         let inner = Arc::new(Inner {
             state: Mutex::new(State { node, links: BTreeMap::new(), answered: None, events: None }),
-            live: AtomicBool::new(false),
+            status: AtomicU8::new(encode_status(DiscoveryStatus::Frozen)),
             changed: watch::Sender::new(()),
             cfg: transport,
             timings: cfg.timings,
@@ -647,6 +666,11 @@ impl SeedDiscovery {
         let client = self.0.tls.as_ref().ok_or(DiscoveryError::Invalid("this node started without TLS"))?;
         *client.lock() = tls.client;
         Ok(())
+    }
+
+    /// Current quorum connectivity status (`Live`, `Thawing`, or `Frozen`).
+    pub fn status(&self) -> DiscoveryStatus {
+        decode_status(self.0.status.load(Ordering::Acquire))
     }
 
     pub fn stats(&self) -> SeedStats {
@@ -832,13 +856,17 @@ impl Discovery for SeedDiscovery {
 
     fn heartbeat(&self, id: &str, incarnation: u128) -> BoxFuture<'_, Result<(), DiscoveryError>> {
         let health = self.own(id, incarnation).and_then(|()| {
-            if self.0.live.load(Ordering::Acquire) {
+            if self.status() == DiscoveryStatus::Live {
                 return Ok(());
             }
             let node = &self.0.state.lock().node;
             if node.live() { Ok(()) } else { Err(node.refusal().unwrap_or_else(frozen)) }
         });
         Box::pin(std::future::ready(health))
+    }
+
+    fn status(&self) -> DiscoveryStatus {
+        SeedDiscovery::status(self)
     }
 
     /// Never answers with a revision that did not move, and at most once per `VIEW_FLOOR`: the same change

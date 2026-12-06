@@ -18,6 +18,7 @@ all-features = true
 [features]
 system-metrics = ["dep:sysinfo"]
 clickhouse = ["dep:reqwest", "dep:zstd"]
+otlp = ["dep:reqwest"]
 health = [
   "tokio/macros",
   "tokio/net",

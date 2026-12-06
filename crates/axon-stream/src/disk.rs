@@ -108,6 +108,23 @@ pub struct DiskStats {
     pub truncated_bytes: u64,
 }
 
+/// Per-stream disk retention and segment summary from [`StreamNode::disk_info`](crate::StreamNode::disk_info).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct StreamDiskInfo {
+    pub namespace: String,
+    pub name: String,
+    pub generation: u64,
+    /// Number of active and retained segments currently tracked for this stream.
+    pub segments: usize,
+    /// Total bytes across tracked segments (including unwritten bytes queued for flush).
+    pub bytes: u64,
+    /// First sequence number retained on disk (`last_sequence + 1` when empty).
+    pub first_sequence: u64,
+    /// Last admitted sequence number (`0` when no records have been admitted yet).
+    pub last_sequence: u64,
+}
+
 /// One write: its file ops, and the batches that are durable once they succeed.
 #[derive(Default)]
 struct Flush {
@@ -832,6 +849,8 @@ pub(crate) struct DiskStore {
     /// The write being made, or one that failed and is taken again first.
     flush: Option<Flush>,
     retained_ms: u64,
+    /// Set by explicit compaction, pruning, or retention updates so `take` sweeps immediately.
+    force_retain: bool,
     /// One past the newest `created_ms` of the files found at open, the least a new segment is named with: a clock
     /// that repeats a millisecond across restarts would otherwise give it the name of a file the boot removes.
     created_min: u64,
@@ -851,6 +870,7 @@ impl DiskStore {
             pending: Vec::new(),
             flush: None,
             retained_ms: 0,
+            force_retain: false,
             created_min: 0,
             stats: DiskStats::default(),
             shelf: Arc::default(),
@@ -1233,7 +1253,11 @@ impl DiskStore {
         flush_epoch(&mut flush.ops, &mut epoch_ops, &mut epoch_idx);
         flush.batches.append(&mut self.pending);
         // A wall clock stepped back would otherwise hold retention off for as long as the step.
-        if now_ms >= self.retained_ms.saturating_add(RETAIN_EVERY.as_millis() as u64) || now_ms < self.retained_ms {
+        let forced = std::mem::take(&mut self.force_retain);
+        if forced
+            || now_ms >= self.retained_ms.saturating_add(RETAIN_EVERY.as_millis() as u64)
+            || now_ms < self.retained_ms
+        {
             self.retained_ms = now_ms;
             self.retain(now_ms, &mut flush.ops, &mut shelve);
         }
@@ -1250,7 +1274,86 @@ impl DiskStore {
 
     /// Whether a write waits to be taken.
     pub(crate) fn queued(&self) -> bool {
-        !self.unwritten.is_empty() || self.shelf.asked(self.cfg.max_read_segments)
+        !self.unwritten.is_empty() || self.force_retain || self.shelf.asked(self.cfg.max_read_segments)
+    }
+
+    /// Per-stream segment count, byte footprint, and retained sequence bounds, or `None` if not open on disk.
+    pub(crate) fn stream_info(&self, key: &StreamKey) -> Option<StreamDiskInfo> {
+        let d = self.streams.get(key)?;
+        let bytes = d.segments.iter().map(|s| s.bytes).sum();
+        let first_sequence = d.segments.front().map_or(d.next, |s| s.first);
+        Some(StreamDiskInfo {
+            namespace: key.namespace().to_owned(),
+            name: key.name().to_owned(),
+            generation: d.generation,
+            segments: d.segments.len(),
+            bytes,
+            first_sequence,
+            last_sequence: d.next.saturating_sub(1),
+        })
+    }
+
+    /// Updates the retention policy of a configured namespace for both open and future streams and schedules an
+    /// immediate retention sweep. Returns `false` if the namespace is not configured for disk storage.
+    pub(crate) fn set_retention(&mut self, retention: Retention) -> bool {
+        let Some(slot) = self.cfg.namespaces.iter_mut().find(|r| r.namespace == retention.namespace) else {
+            return false;
+        };
+        *slot = retention.clone();
+        for (key, durable) in &mut self.streams {
+            if key.namespace() == retention.namespace {
+                durable.retention = retention.clone();
+            }
+        }
+        self.force_retain = true;
+        true
+    }
+
+    /// Forces a fresh checkpoint segment roll for an open `Compacted` stream on disk so older segments become
+    /// eligible for retention pruning immediately. Returns `Ok(false)` if the stream has no new records since its last
+    /// checkpoint segment, `Err(UnknownStream)` if not open on disk, or `Err(InvalidOptions)` if not compacted.
+    pub(crate) fn compact_stream(&mut self, key: &StreamKey) -> Result<bool, StreamError> {
+        let durable = self.streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
+        let Some(state) = &durable.state else {
+            return Err(StreamError::InvalidOptions);
+        };
+        if durable.segments.is_empty() || durable.segments.back().is_some_and(|s| s.first == durable.next) {
+            return Ok(false);
+        }
+        let latest = state.latest();
+        let state_len = frame_len(&latest);
+        let refused = self.stats.failing.or_else(|| {
+            (self.stats.unwritten_bytes + state_len > self.cfg.max_unwritten_bytes).then_some(DiskError::Behind)
+        });
+        if let Some(error) = refused {
+            self.stats.refused += 1;
+            return Err(StreamError::Disk(error));
+        }
+        durable.segments.push_back(Segment {
+            first: durable.next,
+            created_ms: None,
+            name: None,
+            bytes: state_len as u64,
+        });
+        self.stats.unwritten_bytes += state_len;
+        self.unwritten.push(Op::Append {
+            key: key.clone(),
+            id: durable.id,
+            first: durable.next,
+            len: state_len,
+            frame: PendingFrame::State(durable.next - 1, latest),
+        });
+        self.force_retain = true;
+        Ok(true)
+    }
+
+    /// Schedules an immediate retention sweep on the next disk flush without waiting for `RETAIN_EVERY`.
+    pub(crate) fn prune_now(&mut self) -> bool {
+        if !self.may_retain() {
+            return false;
+        }
+        self.force_retain = true;
+        true
     }
 
     /// Whether retention may yet remove a segment: some stream has more than the one being written.

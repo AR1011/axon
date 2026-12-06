@@ -1633,3 +1633,63 @@ fn coalesce_by_key_folds_compacted_batches_and_falls_back_on_too_many_keys() {
     }
     assert_eq!(hub.poll(sub), Some(StreamEvent::ResetRequired(ResetReason::SlowConsumer)));
 }
+
+#[test]
+fn relay_compacted_cache_serves_snapshots_locally_and_clears_on_reset_or_overflow() {
+    let mut hub = StreamHub::new(AllowAll, HubLimits::default()).unwrap();
+    let alice = PeerId::new("alice", 1);
+    let bob = PeerId::new("bob", 1);
+    for s in [&me(), &alice, &bob] {
+        hub.open_session(s).unwrap();
+    }
+    let k = StreamKey::new("books", "a");
+    let limits = CompactLimits { max_keys: 2, max_bytes: 256 };
+    hub.open_relay_stream(&me(), &k, DeliveryPolicy::Compacted(limits)).unwrap();
+    assert!(!hub.has_local_snapshot(&k), "cold relay has no cached state before sequence 1 or snapshot");
+
+    // Receiving batch starting at sequence 1 warms the relay's local compacted cache immediately.
+    let b1 = SequencedBatch::new(1, 1, vec![keyed(b"k1", b"v1"), keyed(b"k2", b"v2")]).unwrap();
+    hub.accept_batch(&me(), &k, b1).unwrap();
+    assert!(hub.has_local_snapshot(&k), "relay cache should warm from sequence 1");
+
+    // A later batch updates the cached state in place.
+    let b2 = SequencedBatch::new(1, 3, vec![keyed(b"k1", b"v3")]).unwrap();
+    hub.accept_batch(&me(), &k, b2).unwrap();
+
+    // SnapshotThenLive subscriber is served immediately from the local relay cache.
+    let sub = hub
+        .subscribe(&alice, &k, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() }, None)
+        .unwrap();
+    assert_eq!(hub.poll(sub), Some(StreamEvent::Ready { start: Some(Cursor { generation: 1, sequence: 3 }) }));
+    assert_eq!(
+        hub.poll(sub),
+        Some(StreamEvent::Snapshot(Snapshot::new(
+            Cursor { generation: 1, sequence: 3 },
+            vec![keyed(b"k1", b"v3"), keyed(b"k2", b"v2")],
+        )))
+    );
+    assert_eq!(hub.poll(sub), Some(StreamEvent::CaughtUp { through: Cursor { generation: 1, sequence: 3 } }));
+
+    // Exceeding relay CompactLimits (3rd distinct key) gracefully drops the local cache without rejecting the batch.
+    let b3 = SequencedBatch::new(1, 4, vec![keyed(b"k3", b"v4")]).unwrap();
+    assert!(hub.accept_batch(&me(), &k, b3).is_ok());
+    assert!(!hub.has_local_snapshot(&k), "overflowing relay cache drops local state cleanly");
+
+    // A reset clears the cache; accepting a snapshot warms it again.
+    hub.reset_relay_stream(&me(), &k, ResetReason::Gap).unwrap();
+    assert!(!hub.has_local_snapshot(&k));
+    let b_gen2 = SequencedBatch::new(2, 10, vec![keyed(b"k1", b"g2")]).unwrap();
+    hub.accept_batch(&me(), &k, b_gen2).unwrap();
+    assert!(!hub.has_local_snapshot(&k), "joining mid-stream at seq 10 does not warm cache until snapshot arrives");
+    let snap = Snapshot::new(Cursor { generation: 2, sequence: 10 }, vec![keyed(b"k1", b"g2")]);
+    hub.accept_snapshot(&me(), &k, snap).unwrap();
+    assert!(hub.has_local_snapshot(&k), "accept_snapshot warms the relay compacted cache");
+    let sub2 = hub
+        .subscribe(&bob, &k, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() }, None)
+        .unwrap();
+    assert_eq!(hub.poll(sub2), Some(StreamEvent::Ready { start: Some(Cursor { generation: 2, sequence: 10 }) }));
+    assert_eq!(
+        hub.poll(sub2),
+        Some(StreamEvent::Snapshot(Snapshot::new(Cursor { generation: 2, sequence: 10 }, vec![keyed(b"k1", b"g2")],)))
+    );
+}

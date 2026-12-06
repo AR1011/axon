@@ -33,8 +33,8 @@ pub use cluster::{
 #[cfg(feature = "consul")]
 pub use consul::{ConsulConfig, ConsulDiscovery, ConsulLeases};
 pub use discovery::{
-    BoxFuture, DRAINING, Discovery, KINDS, LEAVE_REASON, LIFECYCLE, MemoryDiscovery, NodeRecord, ProviderInfo,
-    ProviderLink, Snapshot, StaticDiscovery,
+    BoxFuture, DRAINING, Discovery, DiscoveryStatus, KINDS, LEAVE_REASON, LIFECYCLE, MemoryDiscovery, NodeRecord,
+    ProviderInfo, ProviderLink, Snapshot, StaticDiscovery,
 };
 pub use engine::{Action, Authorizer, EngineStats, LinkMeter, Parts, PeerStats, REJECTION_NAMES, Reply, Tls, Upload};
 pub use error::{CallError, ClusterError, DiscoveryError, OwnershipError, Rejection, Retry, SpawnRefusal};

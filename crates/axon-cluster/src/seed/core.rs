@@ -637,6 +637,18 @@ impl Node {
         matches!(self.thaw, Thaw::Done) && self.attached() && (self.record.is_none() || self.listed(0) && !superseded())
     }
 
+    /// Current lifecycle state: `Live` once attached and thawed, `Thawing` when quorum is attached
+    /// while waiting for `warm_up` or own registration, and `Frozen` when detached from seed quorum.
+    pub fn status(&self) -> crate::DiscoveryStatus {
+        if self.live() {
+            crate::DiscoveryStatus::Live
+        } else if self.attached() {
+            crate::DiscoveryStatus::Thawing
+        } else {
+            crate::DiscoveryStatus::Frozen
+        }
+    }
+
     /// Sessions that reach a seed another entry already reached; they count once.
     pub fn duplicates(&self) -> usize {
         let mut seen = [""; MAX_SEEDS];

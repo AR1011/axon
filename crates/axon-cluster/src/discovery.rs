@@ -185,6 +185,19 @@ pub struct Snapshot {
     pub nodes: Vec<NodeRecord>,
 }
 
+/// Live connectivity state of a [`Discovery`] provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum DiscoveryStatus {
+    /// Connected to discovery and serving current membership views.
+    #[default]
+    Live,
+    /// Reconnected to quorum and warming up before publishing a fresh view.
+    Thawing,
+    /// Detached from discovery quorum; serving cached or stale membership only.
+    Frozen,
+}
+
 /// Where nodes find each other. Discovery never confers ownership of anything.
 pub trait Discovery: Send + Sync + 'static {
     fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, DiscoveryError>>;
@@ -207,6 +220,12 @@ pub trait Discovery: Send + Sync + 'static {
     /// watches polls every `resync_interval` instead of every `poll_interval`.
     fn watch(&self, _after: u64) -> Option<BoxFuture<'_, Result<Snapshot, DiscoveryError>>> {
         None
+    }
+
+    /// Current provider status (`Live`, `Thawing`, or `Frozen`). Providers without a quorum thaw
+    /// lifecycle default to `Live`.
+    fn status(&self) -> DiscoveryStatus {
+        DiscoveryStatus::Live
     }
 
     /// How soon a peer can drop a node that went quiet from this provider's view, where the provider does that
@@ -274,6 +293,10 @@ impl Discovery for Caught<dyn Discovery> {
 
     fn watch(&self, after: u64) -> Option<BoxFuture<'_, Result<Snapshot, DiscoveryError>>> {
         caught_some(panicked, || self.0.watch(after))
+    }
+
+    fn status(&self) -> DiscoveryStatus {
+        self.0.status()
     }
 
     fn drops_after(&self) -> Option<Duration> {

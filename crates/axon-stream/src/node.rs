@@ -25,12 +25,12 @@ use crate::core::{
     Claim, CoreConfig, Demand, Item, Parents, Push, PushAnswer, PushId, RelayCore, RelayEvent, RelayStats,
     RelayTimings, Reply, StreamInfo, Wake,
 };
-use crate::disk::{self, DiskConfig, DiskStore, RETAIN_EVERY, RETRY_WRITE};
+use crate::disk::{self, DiskConfig, DiskStore, RETAIN_EVERY, RETRY_WRITE, Retention, StreamDiskInfo};
 use crate::hub::{
-    Access, Authorizer, BranchLimits, DeliveryPolicy, NamespaceLimit, NamespaceLimits, PeerId, PublishError,
-    QueueUsage, StreamError, StreamEvent, SubscribeOptions,
+    Access, Authorizer, BranchLimits, DeliveryPolicy, EndReason, FollowMode, NamespaceLimit, NamespaceLimits, OnReset,
+    PeerId, PublishError, QueueUsage, StartPosition, StreamError, StreamEvent, SubscribeOptions,
 };
-use crate::recovery::{Cursor, Payload, RecoverySource, StreamKey};
+use crate::recovery::{CompactLimits, Cursor, Payload, RecoverySource, StreamKey};
 use crate::wire;
 
 /// Interests, from a child to its parent.
@@ -231,6 +231,13 @@ impl StreamNodeConfig {
     /// Overrides the downstream branch queue bounds for `namespace`.
     pub fn branch_limits_for(mut self, namespace: impl Into<String>, limits: BranchLimits) -> Self {
         self.core.branch_by_namespace.insert(namespace.into(), limits);
+        self
+    }
+
+    /// Enables local compacted state caching on relays for `namespace` within `limits`, allowing
+    /// downstream `SnapshotThenLive` subscribers to be served locally without crossing upstream.
+    pub fn cache_compacted(mut self, namespace: impl Into<String>, limits: CompactLimits) -> Self {
+        self.core.cache_compacted.insert(namespace.into(), limits);
         self
     }
 }
@@ -1154,6 +1161,42 @@ impl StreamNode {
         self.0.core.lock().stored(key)
     }
 
+    /// Per-stream disk retention and segment summary for an open durable stream, or `None` if not kept on disk.
+    pub fn disk_info(&self, key: &StreamKey) -> Option<StreamDiskInfo> {
+        self.0.core.lock().disk_info(key)
+    }
+
+    /// Updates the disk retention policy for a configured namespace on both open and future streams and wakes
+    /// the disk writer to enforce it immediately. Returns `false` if no disk store or namespace matches.
+    pub fn set_disk_retention(&self, retention: Retention) -> bool {
+        let updated = self.0.core.lock().set_disk_retention(retention);
+        if updated {
+            self.0.writes.notify_one();
+        }
+        updated
+    }
+
+    /// Forces a fresh state checkpoint segment roll for an open `Compacted` stream kept on disk so older
+    /// segments become eligible for retention pruning immediately. Returns `Ok(false)` when no new records
+    /// have been admitted since the last checkpoint segment.
+    pub fn compact_disk(&self, key: &StreamKey) -> Result<bool, StreamError> {
+        let compacted = self.0.core.lock().compact_disk(key)?;
+        if compacted {
+            self.0.writes.notify_one();
+        }
+        Ok(compacted)
+    }
+
+    /// Schedules an immediate disk retention sweep across all durable streams without waiting for `RETAIN_EVERY`.
+    /// Returns `true` if any stream has segments eligible for retention inspection.
+    pub fn prune_disk(&self) -> bool {
+        let scheduled = self.0.core.lock().prune_disk();
+        if scheduled {
+            self.0.writes.notify_one();
+        }
+        scheduled
+    }
+
     /// On a node with upstream tiers, subscribing to a stream it does not have starts pulling it. A
     /// `Live` subscription follows the key: a restart or a close and re-open is a new `Ready`, not an end.
     pub fn subscribe(&self, key: &StreamKey, options: SubscribeOptions) -> Result<Subscription, StreamError> {
@@ -1161,6 +1204,32 @@ impl StreamNode {
         let id = self.0.with(|core| core.subscribe(key, options))?;
         self.0.locals.lock().insert(id, LocalTarget::Single(inbox.clone()));
         Ok(Subscription { node: self.0.clone(), id, inbox })
+    }
+
+    /// Subscribes to `key` with automatic continuity and reset recovery governed by [`FollowMode`].
+    /// [`Follower`] implements `axon::Stream<Item = StreamEvent>` and can be attached directly via `cx.attach`.
+    pub fn follow(
+        &self,
+        key: &StreamKey,
+        options: SubscribeOptions,
+        mode: FollowMode,
+    ) -> Result<Follower, StreamError> {
+        let sub = self.subscribe(key, options)?;
+        let initial_cursor = match options.start {
+            StartPosition::After(c) | StartPosition::FollowAfter(c) => Some(c),
+            _ => None,
+        };
+        Ok(Follower {
+            node: self.clone(),
+            key: key.clone(),
+            options,
+            mode,
+            sub: Some(sub),
+            cursor: initial_cursor,
+            resets: 0,
+            resubscribes: 0,
+            halted: false,
+        })
     }
 
     /// Creates a multiplexed subscription set sharing one waker and draining ready keys in fair
@@ -1355,6 +1424,138 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         self.node.locals.lock().remove(&self.id);
         self.node.with(|core| core.unsubscribe(self.id));
+    }
+}
+
+/// Auto-continuing subscription wrapper created by [`StreamNode::follow`].
+/// Tracks the last applied cursor and transparently re-subscribes according to [`FollowMode`],
+/// while halting cleanly on authorization revocation, session termination, or unrecoverable errors.
+pub struct Follower {
+    node: StreamNode,
+    key: StreamKey,
+    options: SubscribeOptions,
+    mode: FollowMode,
+    sub: Option<Subscription>,
+    cursor: Option<Cursor>,
+    resets: u64,
+    resubscribes: u64,
+    halted: bool,
+}
+
+impl Follower {
+    /// Returns the next event, or `None` once the follower has halted.
+    pub async fn next(&mut self) -> Option<StreamEvent> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self).poll_next(cx)).await
+    }
+
+    /// Last cursor observed from `Ready`, `Batch`, `Replacement`, or `Snapshot`.
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.cursor
+    }
+
+    /// Number of `ResetRequired` events recovered automatically under [`FollowMode::FollowForever`].
+    pub fn resets(&self) -> u64 {
+        self.resets
+    }
+
+    /// Number of automatic re-subscriptions performed.
+    pub fn resubscribes(&self) -> u64 {
+        self.resubscribes
+    }
+
+    /// Current queued bytes, records, and events on the active underlying subscription, if any.
+    pub fn usage(&self) -> QueueUsage {
+        self.sub.as_ref().map_or_default(Subscription::usage)
+    }
+
+    fn note_event(&mut self, event: &StreamEvent) {
+        match event {
+            StreamEvent::Ready { start: Some(cursor) } => self.cursor = Some(*cursor),
+            StreamEvent::Batch(batch) | StreamEvent::Replacement { batch } => self.cursor = Some(batch.cursor()),
+            StreamEvent::Snapshot(snapshot) => self.cursor = Some(snapshot.through()),
+            _ => {}
+        }
+    }
+
+    fn resubscribe(&mut self, start: StartPosition) -> bool {
+        let opts = SubscribeOptions { start, ..self.options };
+        // Drop old subscription first so namespace subscription quotas stay balanced.
+        self.sub = None;
+        match self.node.subscribe(&self.key, opts) {
+            Ok(sub) => {
+                self.sub = Some(sub);
+                self.resubscribes += 1;
+                true
+            }
+            Err(_) => {
+                self.halted = true;
+                false
+            }
+        }
+    }
+}
+
+impl Stream for Follower {
+    type Item = StreamEvent;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<StreamEvent>> {
+        let this = self.get_mut();
+        loop {
+            if this.halted {
+                return Poll::Ready(None);
+            }
+            let Some(sub) = this.sub.as_mut() else {
+                this.halted = true;
+                return Poll::Ready(None);
+            };
+            match Pin::new(sub).poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.halted = true;
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Some(event)) => {
+                    this.note_event(&event);
+                    match event {
+                        StreamEvent::End(reason) => {
+                            let transient = matches!(reason, EndReason::StreamClosed | EndReason::UpstreamLost);
+                            match this.mode {
+                                FollowMode::FollowGeneration | FollowMode::FollowForever { .. } if transient => {
+                                    let start =
+                                        this.cursor.map(StartPosition::FollowAfter).unwrap_or(this.options.start);
+                                    if this.resubscribe(start) {
+                                        continue;
+                                    }
+                                    return Poll::Ready(Some(StreamEvent::End(reason)));
+                                }
+                                _ => {
+                                    this.halted = true;
+                                    return Poll::Ready(Some(StreamEvent::End(reason)));
+                                }
+                            }
+                        }
+                        StreamEvent::ResetRequired(reason) => match this.mode {
+                            FollowMode::FollowForever { on_reset } => {
+                                this.resets += 1;
+                                this.cursor = None;
+                                let next_start = match on_reset {
+                                    OnReset::Latest => StartPosition::Live,
+                                    OnReset::First => StartPosition::First,
+                                    OnReset::SnapshotThenLive => StartPosition::SnapshotThenLive,
+                                };
+                                let _ = this.resubscribe(next_start);
+                                return Poll::Ready(Some(StreamEvent::ResetRequired(reason)));
+                            }
+                            FollowMode::Once | FollowMode::FollowGeneration => {
+                                this.halted = true;
+                                return Poll::Ready(Some(StreamEvent::ResetRequired(reason)));
+                            }
+                        },
+                        other => return Poll::Ready(Some(other)),
+                    }
+                }
+            }
+        }
     }
 }
 

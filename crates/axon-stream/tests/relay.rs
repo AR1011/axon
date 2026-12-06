@@ -875,3 +875,203 @@ async fn stream_node_seeded_open_mux_usage_and_by_key_routing() {
     drop((origin_b.stream, origin_b.cluster));
     origin_b.system.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_cache_compacted_follower_continuity_and_disk_compaction_hooks() {
+    let discovery = MemoryDiscovery::new();
+    let files = Arc::new(axon::files::MemoryFiles::new());
+
+    // Origin with DiskConfig on namespace "state" and small segment_bytes to exercise compaction & pruning.
+    let mut origin_transport =
+        axon_net::Config::new("origin-cap4", SharedSecret::new(*b"0123456789abcdef0123").unwrap());
+    origin_transport.allow_plaintext = true;
+    let mut origin_ccfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), origin_transport, discovery.clone());
+    common::short_cluster(&mut origin_ccfg);
+    origin_ccfg.labels = labels(&[("role", "origin"), ("region", "eu")]);
+    let origin_sys = ActorSystem::builder().build().unwrap();
+    let origin_cluster = Cluster::start(&origin_sys, origin_ccfg).await.unwrap();
+    let mut disk_cfg = DiskConfig::new(
+        files.clone(),
+        vec![Retention {
+            namespace: "state".into(),
+            max_bytes: 1 << 20,
+            // Long initial retention so segments stay until we tighten it dynamically.
+            max_age: Duration::from_secs(3600),
+        }],
+    );
+    disk_cfg.segment_bytes = 96;
+    let mut origin_scfg = StreamNodeConfig::new(vec![]);
+    common::short_stream(&mut origin_scfg);
+    origin_scfg.disk = Some(disk_cfg);
+    let origin = StreamNode::start(&origin_cluster, origin_scfg).await.unwrap();
+
+    // Relay with local compacted state caching enabled for "state".
+    let limits = CompactLimits { max_keys: 64, max_bytes: 8192 };
+    let mut relay_transport = axon_net::Config::new("relay-cap4", SharedSecret::new(*b"0123456789abcdef0123").unwrap());
+    relay_transport.allow_plaintext = true;
+    let mut relay_ccfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), relay_transport, discovery.clone());
+    common::short_cluster(&mut relay_ccfg);
+    relay_ccfg.labels = labels(&[("role", "relay"), ("region", "eu")]);
+    let relay_sys = ActorSystem::builder().build().unwrap();
+    let relay_cluster = Cluster::start(&relay_sys, relay_ccfg).await.unwrap();
+    let mut relay_scfg = StreamNodeConfig::new(vec![labels(&[("role", "origin")])]).cache_compacted("state", limits);
+    common::short_stream(&mut relay_scfg);
+    let relay = StreamNode::start(&relay_cluster, relay_scfg).await.unwrap();
+
+    eventually("relay sees origin", || async { relay_cluster.view().get("origin-cap4").is_some() }).await;
+
+    let key = StreamKey::new("state", "cfg");
+    origin.open_stream(&key, 1, DeliveryPolicy::Compacted(limits)).await.unwrap();
+    for i in 1u8..=6 {
+        let val = format!("value-{i:04}");
+        let at = origin.publish(&key, vec![keyed(b"alpha", val.as_bytes()), keyed(b"beta", b"keep")]).unwrap();
+        origin.wait_cursor(&key, at).await.unwrap();
+    }
+
+    // 1. Inspect disk_info, compact_disk, tighten retention dynamically, and prune immediately.
+    let info_before = origin.disk_info(&key).expect("durable stream info");
+    assert_eq!(info_before.generation, 1);
+    assert_eq!(info_before.last_sequence, 12);
+    assert!(info_before.segments >= 2, "expected multiple segments before compaction: {info_before:?}");
+
+    assert!(origin.compact_disk(&key).unwrap(), "compact_disk should roll a checkpoint segment");
+    assert!(!origin.compact_disk(&key).unwrap(), "second compact_disk with no new publishes is a no-op");
+    assert!(origin.set_disk_retention(Retention {
+        namespace: "state".into(),
+        max_bytes: 1,
+        // Keep retention tight by bytes so only the newest checkpoint segment remains.
+        max_age: Duration::from_secs(3600),
+    }));
+    let _ = origin.prune_disk();
+    eventually("pruning reclaims old segments down to compacted checkpoint", || async {
+        origin.disk_info(&key).is_some_and(|i| i.segments == 1 && i.first_sequence == 13)
+    })
+    .await;
+
+    // 2. Relay warms its local compacted state cache on the first SnapshotThenLive and serves subsequent
+    // SnapshotThenLive subscribers locally with zero additional upstream snapshot requests.
+    let mut first_sub = relay
+        .subscribe(&key, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    let snap1 = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(StreamEvent::Snapshot(s)) = first_sub.next().await {
+                return s;
+            }
+        }
+    })
+    .await
+    .expect("first SnapshotThenLive arrives through relay");
+    assert_eq!(snap1.through(), Cursor { generation: 1, sequence: 12 });
+    assert_eq!(snap1.records(), &[keyed(b"alpha", b"value-0006"), keyed(b"beta", b"keep")]);
+
+    let mut second_sub = relay
+        .subscribe(&key, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    let ready2 = second_sub.next().await;
+    let snap2 = second_sub.next().await;
+    assert_eq!(ready2, Some(StreamEvent::Ready { start: Some(Cursor { generation: 1, sequence: 12 }) }));
+    assert_eq!(snap2, Some(StreamEvent::Snapshot(snap1)));
+    drop((first_sub, second_sub));
+
+    // 3. Follower with FollowForever { on_reset: SnapshotThenLive } auto-recovers across generation restart
+    // and halts cleanly on authorization revocation.
+    let mut follower = origin
+        .follow(
+            &key,
+            SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() },
+            FollowMode::FollowForever { on_reset: OnReset::SnapshotThenLive },
+        )
+        .unwrap();
+    assert!(matches!(follower.next().await, Some(StreamEvent::Ready { .. })));
+    assert!(matches!(follower.next().await, Some(StreamEvent::Snapshot(_))));
+    assert!(matches!(follower.next().await, Some(StreamEvent::CaughtUp { .. })));
+    assert_eq!(follower.cursor(), Some(Cursor { generation: 1, sequence: 12 }));
+
+    origin.restart_stream(&key, 2).unwrap();
+    let at_g2 = origin.publish(&key, vec![keyed(b"alpha", b"gen2")]).unwrap();
+    origin.wait_cursor(&key, at_g2).await.unwrap();
+
+    // Follower notifies ResetRequired then automatically re-subscribes with SnapshotThenLive on generation 2.
+    assert_eq!(follower.next().await, Some(StreamEvent::ResetRequired(ResetReason::GenerationChanged)));
+    assert_eq!(follower.resets(), 1);
+    assert_eq!(follower.resubscribes(), 1);
+    let recovered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match follower.next().await {
+                Some(StreamEvent::Snapshot(s)) if s.through().generation == 2 => return s,
+                Some(StreamEvent::Batch(b)) if b.generation() == 2 => {
+                    return Snapshot::new(b.cursor(), b.records().to_vec());
+                }
+                Some(_) => continue,
+                None => panic!("follower ended unexpectedly"),
+            }
+        }
+    })
+    .await
+    .expect("follower recovers on generation 2");
+    assert_eq!(recovered.through().generation, 2);
+
+    // Revoking access halts FollowForever cleanly.
+    struct DenyAll;
+    impl Authorizer for DenyAll {
+        fn authorize(&self, _: &PeerId, _: &StreamKey, _: Access) -> bool {
+            false
+        }
+    }
+    origin.set_authorizer(Arc::new(DenyAll));
+    let terminal = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match follower.next().await {
+                Some(StreamEvent::End(reason)) => return reason,
+                Some(_) => continue,
+                None => panic!("expected End(Revoked)"),
+            }
+        }
+    })
+    .await
+    .expect("revoked follower halts");
+    assert_eq!(terminal, EndReason::Revoked);
+    assert_eq!(follower.next().await, None);
+
+    drop((follower, relay, relay_cluster));
+    relay_sys.shutdown().await.unwrap();
+    drop((origin, origin_cluster));
+    origin_sys.shutdown().await.unwrap();
+
+    // 4. Reopen from the compacted disk files and verify full state survived checkpoint + prune.
+    let mut reopen_transport =
+        axon_net::Config::new("origin-cap4-reopen", SharedSecret::new(*b"0123456789abcdef0123").unwrap());
+    reopen_transport.allow_plaintext = true;
+    let mut reopen_ccfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), reopen_transport, discovery);
+    common::short_cluster(&mut reopen_ccfg);
+    let reopen_sys = ActorSystem::builder().build().unwrap();
+    let reopen_cluster = Cluster::start(&reopen_sys, reopen_ccfg).await.unwrap();
+    let mut reopen_scfg = StreamNodeConfig::new(vec![]);
+    common::short_stream(&mut reopen_scfg);
+    reopen_scfg.disk = Some(DiskConfig::new(
+        files,
+        vec![Retention {
+            namespace: "state".into(),
+            max_bytes: 1 << 20,
+            // Standard retention on reopen.
+            max_age: Duration::from_secs(3600),
+        }],
+    ));
+    let reopened = StreamNode::start(&reopen_cluster, reopen_scfg).await.unwrap();
+    assert_eq!(reopened.stored(&key), Some(Cursor { generation: 2, sequence: 1 }));
+    reopened.open_stream(&key, 2, DeliveryPolicy::Compacted(limits)).await.unwrap();
+    let mut check_sub = reopened
+        .subscribe(&key, SubscribeOptions { start: StartPosition::SnapshotThenLive, ..Default::default() })
+        .unwrap();
+    assert_eq!(check_sub.next().await, Some(StreamEvent::Ready { start: Some(Cursor { generation: 2, sequence: 1 }) }));
+    assert_eq!(
+        check_sub.next().await,
+        Some(StreamEvent::Snapshot(Snapshot::new(
+            Cursor { generation: 2, sequence: 1 },
+            vec![keyed(b"alpha", b"gen2")],
+        )))
+    );
+    drop((check_sub, reopened, reopen_cluster));
+    reopen_sys.shutdown().await.unwrap();
+}

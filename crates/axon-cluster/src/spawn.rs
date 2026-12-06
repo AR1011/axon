@@ -1781,6 +1781,12 @@ impl Inner {
                 return Ok(near[pick].clone());
             }
         }
+        if let Strategy::RendezvousTopK { k } = placement.strategy {
+            let ranked = crate::placement::order_arcs_with(kind, self.local_node(), &nodes);
+            let top = k.max(1).min(ranked.len());
+            let pick = self.spread.fetch_add(1, Relaxed) % top;
+            return Ok(ranked[pick].clone());
+        }
         let pick = match placement.strategy {
             Strategy::Spread => self.spread.fetch_add(1, Relaxed),
             _ => random_u64() as usize,

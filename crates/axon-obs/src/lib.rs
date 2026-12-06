@@ -12,6 +12,7 @@ mod dashboard;
 mod health;
 mod metrics;
 mod model;
+pub mod otlp;
 pub mod prometheus;
 mod provider;
 mod sources;
@@ -30,6 +31,9 @@ pub use metrics::{
     history_sources, query_metrics,
 };
 pub use model::*;
+#[cfg(feature = "otlp")]
+pub use otlp::{OtlpConfig, OtlpExporter, OtlpStats};
+pub use otlp::{OtlpResource, encode_otlp_traces_json};
 pub use prometheus::{
     ActorMetrics, ConnectionMetrics, HistogramMode, MetricSections, MetricsScraper, ScrapeConfig, StreamMetrics,
     TimingMode, scrape_prometheus,

@@ -243,6 +243,33 @@ pub struct SubscribeOptions {
     pub limits: BranchLimits,
 }
 
+/// How [`FollowMode::FollowForever`] recovers after a `ResetRequired` event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnReset {
+    /// Re-subscribe at the live edge (`StartPosition::Live`).
+    #[default]
+    Latest,
+    /// Re-subscribe from record 1 of the current generation (`StartPosition::First`).
+    First,
+    /// Re-subscribe with a fresh compacted snapshot followed by live records (`StartPosition::SnapshotThenLive`).
+    SnapshotThenLive,
+}
+
+/// Automatic re-subscription continuity policy for [`StreamNode::follow`](crate::StreamNode::follow).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FollowMode {
+    /// Deliver events for a single subscription lifecycle and halt on the first `End` or `ResetRequired`.
+    #[default]
+    Once,
+    /// Automatically re-subscribe from the last applied cursor on transient ends (`StreamClosed`, `UpstreamLost`),
+    /// halting on `ResetRequired`, `Revoked`, `SessionReplaced`, `SessionExpired`, `SlowConsumer`, or `Unsubscribed`.
+    FollowGeneration,
+    /// Like [`FollowGeneration`](Self::FollowGeneration), and also automatically re-subscribes after `ResetRequired`
+    /// using `on_reset` (emitting `ResetRequired` first so callers can clear local state), while still halting cleanly
+    /// on `Revoked`, `SessionReplaced`, `SessionExpired`, or `Unsubscribed`.
+    FollowForever { on_reset: OnReset },
+}
+
 pub const RESET_REASONS: [&str; 6] =
     ["generation_changed", "slow_consumer", "history_unavailable", "gap", "invalid_recovery", "global_capacity"];
 pub const END_REASONS: [&str; 7] = [
@@ -566,6 +593,11 @@ struct Stream {
 }
 
 impl Stream {
+    /// Whether this stream can serve `SnapshotThenLive` locally without asking an upstream parent.
+    fn has_local_snapshot(&self) -> bool {
+        !self.relay || (self.cursor.is_some() && self.state.is_some())
+    }
+
     /// `None` before a relay stream has a position.
     fn snapshot(&mut self) -> Option<Snapshot> {
         let cursor = self.cursor?;
@@ -573,6 +605,26 @@ impl Stream {
             Some(state) => state.snapshot(cursor),
             None => Snapshot::new(Cursor { sequence: 0, ..cursor }, Vec::new()),
         })
+    }
+
+    /// Updates a relay stream's optional cached compacted state as batches arrive.
+    /// Never rejects a valid relayed batch: if limits are exceeded or a record is not keyed,
+    /// the local cache is cleared and future snapshots fall back to upstream.
+    fn apply_relay_batch(&mut self, batch: &SequencedBatch) {
+        if !self.relay {
+            return;
+        }
+        let DeliveryPolicy::Compacted(limits) = self.policy else { return };
+        if let Some(state) = &mut self.state {
+            if state.apply(batch.records(), &mut |_| Ok(())).is_err() {
+                self.state = None;
+            }
+        } else if batch.first() == 1 {
+            let mut state = MemoryState::new(limits);
+            if state.apply(batch.records(), &mut |_| Ok(())).is_ok() {
+                self.state = Some(state);
+            }
+        }
     }
 }
 
@@ -2043,7 +2095,9 @@ impl<A: Authorizer> StreamHub<A> {
         reason: ResetReason,
     ) -> Result<(), StreamError> {
         self.allowed(publisher, key, Access::Publish)?;
-        self.streams.get_mut(key).ok_or(StreamError::UnknownStream)?.cursor = None;
+        let stream = self.streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
+        stream.cursor = None;
+        stream.state = None;
         self.terminate_key(key, StreamEvent::ResetRequired(reason));
         Ok(())
     }
@@ -2065,6 +2119,11 @@ impl<A: Authorizer> StreamHub<A> {
 
     pub fn has_stream(&self, key: &StreamKey) -> bool {
         self.streams.contains_key(key)
+    }
+
+    /// Whether `key` is present and can serve `SnapshotThenLive` locally (origin or warm cached relay).
+    pub fn has_local_snapshot(&self, key: &StreamKey) -> bool {
+        self.streams.get(key).is_some_and(Stream::has_local_snapshot)
     }
 
     /// Current queued bytes, records, and events for subscription `id`, or `None` if unknown.
@@ -2227,6 +2286,7 @@ impl<A: Authorizer> StreamHub<A> {
             let fresh = batch.after(published);
             stats.duplicate_records += (offered - fresh.as_ref().map_or(0, SequencedBatch::len)) as u64;
             if let Some(batch) = &fresh {
+                stream.apply_relay_batch(batch);
                 deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
                 self.check();
             }
@@ -2238,6 +2298,7 @@ impl<A: Authorizer> StreamHub<A> {
         if let Some(batch) = &fresh {
             let Self { streams, subs, total, limits, stats, ns_stats, demand, .. } = self;
             let stream = streams.get_mut(key).expect("checked above");
+            stream.apply_relay_batch(batch);
             deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
             self.check();
         }
@@ -2305,8 +2366,9 @@ impl<A: Authorizer> StreamHub<A> {
         let stream = self.streams.get_mut(key).expect("checked above");
         let cut = stream.cursor;
         let ns_idx = stream.ns_idx;
-        // A relay holds no state: the subscriber waits for the one its parent sends.
-        let pending = (asked == StartPosition::SnapshotThenLive && stream.relay).then(|| source.clone());
+        // A relay without a warm local compacted cache waits for the snapshot its parent sends.
+        let pending =
+            (asked == StartPosition::SnapshotThenLive && !stream.has_local_snapshot()).then(|| source.clone());
         let waiting = match (asked, cut) {
             (StartPosition::After(_) | StartPosition::First, None) => true,
             (StartPosition::After(after), Some(cut)) => {
@@ -2413,8 +2475,18 @@ impl<A: Authorizer> StreamHub<A> {
         key: &StreamKey,
         snapshot: Snapshot,
     ) -> Result<(), StreamError> {
+        self.accept_snapshot_with_ring(publisher, key, snapshot, None)
+    }
+
+    pub(crate) fn accept_snapshot_with_ring(
+        &mut self,
+        publisher: &PeerId,
+        key: &StreamKey,
+        snapshot: Snapshot,
+        ring: Option<&dyn RecoverySource>,
+    ) -> Result<(), StreamError> {
         self.allowed(publisher, key, Access::Publish)?;
-        let stream = self.streams.get(key).ok_or(StreamError::UnknownStream)?;
+        let stream = self.streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
         let (cut, through) = (stream.cursor.ok_or(RecoveryError::InvalidSnapshot)?, snapshot.through());
         if through.generation != cut.generation {
             return Err(RecoveryError::GenerationMismatch.into());
@@ -2422,7 +2494,45 @@ impl<A: Authorizer> StreamHub<A> {
         if through.sequence > cut.sequence {
             return Err(RecoveryError::InvalidSnapshot.into());
         }
-        for slot in stream.subscribers.clone() {
+        if stream.relay
+            && let DeliveryPolicy::Compacted(limits) = stream.policy
+        {
+            let mut cached = MemoryState::new(limits);
+            let mut ok = cached.apply(snapshot.records(), &mut |_| Ok(())).is_ok();
+            let mut pos = through.sequence;
+            if ok && pos < cut.sequence {
+                if let Some(ring) = ring {
+                    while ok && pos < cut.sequence {
+                        let after = Cursor { generation: cut.generation, sequence: pos };
+                        let bounds = ReadBounds { max_records: usize::MAX, max_bytes: usize::MAX };
+                        match ring.read_after(key, after, cut.sequence, bounds) {
+                            Ok(batches) if !batches.is_empty() => {
+                                for batch in batches {
+                                    if batch.first() != pos + 1
+                                        || cached.apply(batch.records(), &mut |_| Ok(())).is_err()
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                    pos = batch.last();
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    ok = false;
+                }
+            }
+            if ok && pos == cut.sequence {
+                stream.state = Some(cached);
+            }
+        }
+        let subscribers = stream.subscribers.clone();
+        for slot in subscribers {
             let Some(mut sub) = self.subs.slot_mut(slot) else { continue };
             let id = sub.cold.id;
             let Phase::Snapshot(source) = &sub.cold.phase else {
@@ -2460,12 +2570,12 @@ impl<A: Authorizer> StreamHub<A> {
         Ok(())
     }
 
-    /// A branch asks for the state. An origin sends it now, after every record it covers; a relay has none and
-    /// answers `true`: the branch gets the next one [`accept_snapshot`](Self::accept_snapshot) takes.
+    /// A branch asks for the state. An origin or warm cached relay sends it now, after every record it covers;
+    /// an uncached relay answers `true`: the branch gets the next one [`accept_snapshot`](Self::accept_snapshot) takes.
     pub(crate) fn want_snapshot(&mut self, id: u64) -> bool {
         let Some(sub) = self.subs.get_mut(id) else { return false };
         let Some(stream) = self.streams.get_mut(&sub.cold.key) else { return false };
-        if stream.relay {
+        if !stream.has_local_snapshot() {
             sub.cold.awaits_state = true;
             return true;
         }

@@ -464,3 +464,155 @@ async fn seed_server_attach_warming_and_graceful_shutdown_frees_port() {
     let rebound = tokio::net::TcpListener::bind(addr).await;
     assert!(rebound.is_ok(), "seed server port should be free after system shutdown");
 }
+
+#[tokio::test]
+async fn rendezvous_top_k_preserves_affinity_and_distributes_across_top_k_replicas() {
+    let discovery = MemoryDiscovery::new();
+    let a = node("a", &discovery).await;
+    let b = node("b", &discovery).await;
+    let c = node("c", &discovery).await;
+    let d = node("d", &discovery).await;
+
+    for (n, tag) in [(&a, "a"), (&b, "b"), (&c, "c"), (&d, "d")] {
+        let actor = n.system.spawn(Counter { total: 0, tag: tag.into() }).start().unwrap();
+        n.cluster.publish::<CounterApi>(&actor, "api").unwrap();
+        let kind_tag = tag.to_owned();
+        n.cluster
+            .kind::<CounterApi>("worker")
+            .register(move |_, _| Ok(Counter { total: 0, tag: kind_tag.clone() }))
+            .await
+            .unwrap();
+    }
+
+    let top2 = Placement::default().strategy(Strategy::RendezvousTopK { k: 2 });
+    eventually("a sees all 4 replicas", || async {
+        a.cluster.view().members.len() == 4 && top2.candidates(&a.cluster.view(), "worker").len() == 4
+    })
+    .await;
+
+    // ServiceRef with RendezvousTopK { k: 2 } keeps affinity to the top 2 ranked nodes for a key
+    // while spreading requests between those 2 and retaining the full ranked failover tail.
+    let svc = a.cluster.service::<CounterApi>("api", &top2);
+    let first_order = svc.candidates_for("shard-7");
+    assert_eq!(first_order.len(), 4);
+    let top_two: std::collections::BTreeSet<String> = first_order[..2].iter().map(|s| s.to_string()).collect();
+    let mut seen_tags = std::collections::BTreeSet::new();
+    for _ in 0..8 {
+        let ans = svc.request_for("shard-7", Op::Tag).await.unwrap();
+        seen_tags.insert(String::from_utf8(ans.to_vec()).unwrap());
+    }
+    assert_eq!(seen_tags, top_two, "RendezvousTopK {{ k: 2 }} should distribute strictly across top 2 replicas");
+
+    // Non-keyed spawn with RendezvousTopK { k: 2 } also stays within the top 2 affinity hosts for caller `a`.
+    let mut spawned_nodes = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        let r = a.cluster.spawn::<CounterApi>("worker", Bytes::new(), &top2).await.unwrap();
+        spawned_nodes.insert(r.node().to_owned());
+    }
+    assert_eq!(
+        spawned_nodes.len(),
+        2,
+        "expected spawns distributed across exactly 2 affinity nodes: {spawned_nodes:?}"
+    );
+
+    for n in [a, b, c, d] {
+        n.system.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn discovery_status_and_view_max_age_enforce_startup_freshness() {
+    // 1. SeedDiscovery reports Frozen -> Live transitions via Discovery::status and Cluster::discovery_status.
+    let mut seed_cfg = SeedServerConfig::new("127.0.0.1:0".parse().unwrap(), &transport("seed-1"));
+    seed_cfg.timings = SeedTimings {
+        // Keep test quick while staying within SeedTimings validation (>= 3s warm_up).
+        idle: Duration::from_secs(3),
+        idle_hold: Duration::from_secs(3),
+        closed_grace: Duration::from_secs(1),
+        warm_up: Duration::from_secs(3),
+    };
+    let seed = SeedServer::bind(seed_cfg).await.unwrap();
+    let seed_addr = seed.local_addr();
+
+    let member_transport = transport("member-1");
+    let mut client_cfg = SeedConfig::new([seed_addr.to_string()], &member_transport);
+    client_cfg.timings = SeedTimings {
+        // Match the seed server timings above.
+        idle: Duration::from_secs(3),
+        idle_hold: Duration::from_secs(3),
+        closed_grace: Duration::from_secs(1),
+        warm_up: Duration::from_secs(3),
+    };
+    let seed_disc = SeedDiscovery::start(client_cfg).await.unwrap();
+    assert_ne!(seed_disc.status(), DiscoveryStatus::Live, "starts non-live while seed warms up");
+    let sys = ActorSystem::builder().build().unwrap();
+    let mut ccfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), member_transport, seed_disc.clone());
+    // Fast poll and short heartbeat grace to fit the 1s drops_after of the shortened SeedTimings above.
+    ccfg.poll_interval = Duration::from_millis(50);
+    ccfg.heartbeat_interval = Duration::from_millis(100);
+    ccfg.heartbeat_grace = Duration::from_millis(400);
+    let cluster = Cluster::start(&sys, ccfg).await.unwrap();
+    eventually("seed discovery becomes live after warm_up", || async {
+        cluster.discovery_status() == DiscoveryStatus::Live
+    })
+    .await;
+    assert_eq!(seed_disc.status(), DiscoveryStatus::Live);
+
+    // Closing the seed detaches the member and flips discovery_status to Frozen.
+    seed.close();
+    eventually("discovery status becomes frozen when seed closes", || async {
+        cluster.discovery_status() == DiscoveryStatus::Frozen
+    })
+    .await;
+    sys.shutdown().await.unwrap();
+
+    // 2. ClusterConfig::view_max_age accepts fresh cached views and rejects expired ones.
+    use axon::files::Files;
+    let files = Arc::new(axon::files::MemoryFiles::new());
+    let live_disc = MemoryDiscovery::new();
+    let peer = node("peer-x", &live_disc).await;
+    let writer = node_with("writer-y", live_disc.clone(), {
+        let files = files.clone();
+        move |cfg| {
+            cfg.view_store = Some(files);
+        }
+    })
+    .await;
+    eventually("writer persists view containing peer-x", || async {
+        writer.cluster.view().get("peer-x").is_some() && files.read("view").await.is_ok()
+    })
+    .await;
+    writer.system.shutdown().await.unwrap();
+
+    // Start against a failing discovery provider with generous view_max_age -> cached peer-x is loaded.
+    struct FailingDiscovery;
+    impl Discovery for FailingDiscovery {
+        fn snapshot(&self) -> BoxFuture<'_, Result<Snapshot, DiscoveryError>> {
+            Box::pin(std::future::ready(Err(DiscoveryError::Unavailable("down".into()))))
+        }
+
+        fn register(&self, _: &NodeRecord) -> BoxFuture<'_, Result<(), DiscoveryError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+    let fresh_sys = ActorSystem::builder().build().unwrap();
+    let mut fresh_cfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport("writer-y"), FailingDiscovery);
+    fresh_cfg.view_store = Some(files.clone());
+    // Generous age bound keeps the just-written cached view valid.
+    fresh_cfg.view_max_age = Some(Duration::from_secs(60));
+    let fresh_cluster = Cluster::start(&fresh_sys, fresh_cfg).await.unwrap();
+    assert!(fresh_cluster.view().get("peer-x").is_some(), "fresh cached view should be loaded");
+    fresh_sys.shutdown().await.unwrap();
+
+    // Sleep briefly so elapsed age > 1ms, then enforce view_max_age = 1ms -> expired view is rejected.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let stale_sys = ActorSystem::builder().build().unwrap();
+    let mut stale_cfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport("writer-y"), FailingDiscovery);
+    stale_cfg.view_store = Some(files);
+    // Strict 1ms bound ensures the cached view written 15ms ago is treated as expired.
+    stale_cfg.view_max_age = Some(Duration::from_millis(1));
+    let stale_cluster = Cluster::start(&stale_sys, stale_cfg).await.unwrap();
+    assert!(stale_cluster.view().get("peer-x").is_none(), "expired cached view must be rejected");
+    stale_sys.shutdown().await.unwrap();
+    peer.system.shutdown().await.unwrap();
+}

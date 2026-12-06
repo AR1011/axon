@@ -48,6 +48,9 @@ pub struct ClusterConfig {
     /// stale, rather than with none; peers whose views are stale too take its new boot from their handshakes with it.
     /// A file that is missing or does not read starts the node with an empty view.
     pub view_store: Option<Arc<dyn Files>>,
+    /// Maximum age of a cached view loaded from [`view_store`](Self::view_store) on startup. When set, cached views
+    /// older than this duration (or without a timestamp) are ignored. `None` imposes no age limit.
+    pub view_max_age: Option<Duration>,
     /// Advertised in discovery metadata and matched by `Placement`. Bounded so that every provider, Consul included,
     /// takes them: at most 60 entries, the cluster's own `axon.*` ones included, keys of 1 to 60 bytes with no control
     /// character, and values of at most 512 bytes.
@@ -133,6 +136,7 @@ impl ClusterConfig {
             tls: None,
             discovery: Arc::new(discovery),
             view_store: None,
+            view_max_age: None,
             labels: BTreeMap::new(),
             authorizer: None,
             ownership: None,
@@ -583,6 +587,7 @@ impl Cluster {
     pub async fn start(system: &ActorSystem, cfg: ClusterConfig) -> Result<Self, ClusterError> {
         let advertised = cfg.advertise.unwrap_or(cfg.bind);
         let view_store = cfg.view_store.clone();
+        let view_max_age = cfg.view_max_age;
         if advertised.ip().is_unspecified() {
             return Err(ClusterError::Config("binding a wildcard address requires `advertise`"));
         }
@@ -740,7 +745,11 @@ impl Cluster {
         inner.discovery.attach(&inner.events);
         let started = async {
             if let Some(files) = &view_store {
-                let cached = timeout(inner.operation_timeout, crate::view_file::load(&**files, inner.local_node()));
+                let now_ms = axon::trace::unix_micros() / 1000;
+                let cached = timeout(
+                    inner.operation_timeout,
+                    crate::view_file::load(&**files, inner.local_node(), view_max_age, now_ms),
+                );
                 if let Ok(Some(nodes)) = cached.await
                     && nodes.len() <= inner.max_nodes
                 {
@@ -1147,6 +1156,11 @@ impl Cluster {
     /// Whether discovery cannot hear this node and no peer vouches for it, so its keyed actors are down.
     pub fn isolated(&self) -> bool {
         self.0.isolated.load(Relaxed)
+    }
+
+    /// Current connectivity state of the configured discovery provider (`Live`, `Thawing`, or `Frozen`).
+    pub fn discovery_status(&self) -> crate::DiscoveryStatus {
+        self.0.discovery.status()
     }
 
     /// Begins a cooperative node drain before [`ActorSystem::shutdown`]: announces `axon.lifecycle = draining`,

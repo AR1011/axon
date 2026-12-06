@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use axon::{IdHash, Lane};
 use bytes::Bytes;
 
-use crate::disk::{Asked, DiskRead, DiskStats, DiskStore, FileOp, Files, ReadError, Resume, SegmentRead};
+use crate::disk::{
+    Asked, DiskRead, DiskStats, DiskStore, FileOp, Files, ReadError, Resume, Retention, SegmentRead, StreamDiskInfo,
+};
 use crate::hub::*;
 use crate::recovery::*;
 use crate::wire;
@@ -274,6 +276,9 @@ pub struct CoreConfig {
     pub branch: BranchLimits,
     /// Per-namespace downstream branch queue bounds overriding [`branch`](Self::branch).
     pub branch_by_namespace: BTreeMap<String, BranchLimits>,
+    /// Namespaces for which relays maintain a bounded local `MemoryState` cache so downstream
+    /// `SnapshotThenLive` subscribers are served locally without crossing upstream to the origin.
+    pub cache_compacted: BTreeMap<String, CompactLimits>,
     /// Whether this node pulls streams it does not originate from a parent. A `StreamNode` sets it from its tiers.
     pub relay: bool,
     /// The timings of every namespace without its own in `timings_by_namespace`.
@@ -332,6 +337,7 @@ impl Default for CoreConfig {
             namespaces: BTreeMap::new(),
             branch: BranchLimits::BRANCH,
             branch_by_namespace: BTreeMap::new(),
+            cache_compacted: BTreeMap::new(),
             relay: true,
             timings: RelayTimings::default(),
             timings_by_namespace: BTreeMap::new(),
@@ -1416,6 +1422,7 @@ impl<A: Authorizer> RelayCore<A> {
                     || b.max_bytes < h.max_batch_bytes
                     || b.max_events < cfg.max_push_items
             })
+            || cfg.cache_compacted.values().any(|l| l.max_keys == 0 || l.max_bytes == 0)
             || cfg.max_keys_per_interest == 0
             || cfg.max_push_bytes.min(cfg.max_interest_bytes)
                 < wire::INTEREST_HEADER + 3 * (wire::WANT_HEADER + h.max_key_bytes)
@@ -2019,6 +2026,15 @@ impl<A: Authorizer> RelayCore<A> {
         Ok(())
     }
 
+    /// The delivery policy used when this node opens a relay stream for `key`.
+    fn relay_policy(&self, key: &StreamKey) -> DeliveryPolicy {
+        self.cfg
+            .cache_compacted
+            .get(key.namespace())
+            .copied()
+            .map_or(DeliveryPolicy::ReplayRequired, DeliveryPolicy::Compacted)
+    }
+
     /// For a key this node has no stream of: local followers that still want it wait on an empty relay stream for it
     /// to be opened again, here or on another node. It is asked of the parents at the refusal backoff, after `last`,
     /// the position it closed at, so an open of the same generation goes on from there; then from its record 1, as
@@ -2030,7 +2046,8 @@ impl<A: Authorizer> RelayCore<A> {
             }
             return;
         }
-        let _ = self.hub.open_relay_stream(&self.local, key, DeliveryPolicy::ReplayRequired);
+        let policy = self.relay_policy(key);
+        let _ = self.hub.open_relay_stream(&self.local, key, policy);
         if !self.feeds.contains_key(key) {
             self.feed_keys.insert(key.clone());
         }
@@ -2047,6 +2064,25 @@ impl<A: Authorizer> RelayCore<A> {
     /// The generation and last record the disk holds of a stream not opened since the node started.
     pub(crate) fn stored(&self, key: &StreamKey) -> Option<Cursor> {
         self.disk.as_ref()?.stored(key)
+    }
+
+    pub(crate) fn disk_info(&self, key: &StreamKey) -> Option<StreamDiskInfo> {
+        self.disk.as_ref()?.stream_info(key)
+    }
+
+    pub(crate) fn set_disk_retention(&mut self, retention: Retention) -> bool {
+        self.disk.as_mut().is_some_and(|disk| disk.set_retention(retention))
+    }
+
+    pub(crate) fn compact_disk(&mut self, key: &StreamKey) -> Result<bool, StreamError> {
+        let Some(disk) = &mut self.disk else {
+            return Err(StreamError::UnknownStream);
+        };
+        disk.compact_stream(key)
+    }
+
+    pub(crate) fn prune_disk(&mut self) -> bool {
+        self.disk.as_mut().is_some_and(DiskStore::prune_now)
     }
 
     /// The ops of the next write of what was published to streams kept on disk, with the store's `Files`: hand them
@@ -2175,7 +2211,9 @@ impl<A: Authorizer> RelayCore<A> {
             StartPosition::Live => self.hub.follow(&self.local, key, options)?,
             StartPosition::SnapshotThenLive => {
                 let id = self.hub.subscribe(&self.local, key, options, Some(self.history(key)))?;
-                self.ask_snapshot(key);
+                if !self.hub.has_local_snapshot(key) {
+                    self.ask_snapshot(key);
+                }
                 id
             }
             start => {
@@ -2290,7 +2328,8 @@ impl<A: Authorizer> RelayCore<A> {
         if !self.cfg.relay {
             return Err(StreamError::UnknownStream);
         }
-        self.hub.open_relay_stream(&self.local, key, DeliveryPolicy::ReplayRequired)?;
+        let policy = self.relay_policy(key);
+        self.hub.open_relay_stream(&self.local, key, policy)?;
         self.feeds.insert(key.clone(), Feed::default());
         self.feed_keys.insert(key.clone());
         self.touch(key);
@@ -3501,7 +3540,8 @@ impl<A: Authorizer> RelayCore<A> {
             }
             Item::Path { path, origin } => self.learn_path(key, from, epoch, path, origin, now),
             Item::Snapshot(snapshot) => {
-                let accepted = self.hub.accept_snapshot(&self.local, key, snapshot).is_ok();
+                let accepted =
+                    self.hub.accept_snapshot_with_ring(&self.local, key, snapshot, Some(&*self.store)).is_ok();
                 let feed = self.feeds.get_mut(key).expect("looked up above");
                 if accepted {
                     feed.wants_snapshot = false;
