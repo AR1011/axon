@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use axon::files::{FileOp, Files, MemoryFiles, OsFiles};
+use axon::files::{Address, Entry, FileOp, Files, Log, LogConfig, Lsn, MemoryFiles, OsFiles};
 use axon_testkit::world::Disk;
-use axon_testkit::{check_seeds, crash_points, crashed, crashes, seeds};
+use axon_testkit::{FaultyFiles, check_seeds, crash_points, crashed, crashes, crashes_with_writes, seeds};
 use bytes::Bytes;
 use common::{NAMES, contents, now, writes_over};
 
@@ -129,4 +129,151 @@ fn a_crash_inside_a_write_ends_in_every_way_files_allow() {
     assert_eq!(ends, expected);
     assert_eq!(crashed(&write, 20), crashed(&write, 0), "n wraps");
     assert_eq!(contents(&files), held, "the files crashed are copies");
+}
+
+#[tokio::test]
+async fn faulty_files_injects_write_sync_capacity_and_async_stall_faults() {
+    let (faulty, mem) = FaultyFiles::memory();
+    let files: std::sync::Arc<dyn Files> = std::sync::Arc::new(faulty.clone());
+
+    // 1. Pre-write failure does not mutate inner store.
+    faulty.fail_next_write(ErrorKind::BrokenPipe);
+    let err = files.apply(vec![append("x", b"abc")]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    assert!(mem.read("x").await.is_err());
+
+    // 2. Post-write sync failure mutates inner store then returns error.
+    faulty.fail_next_sync(ErrorKind::Interrupted);
+    let err = files.apply(vec![append("x", b"abc")]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+    assert_eq!(mem.read("x").await.unwrap(), b"abc");
+
+    // 3. Capacity limit refuses with StorageFull without mutating inner store.
+    faulty.set_capacity(Some(5));
+    let err = files.apply(vec![append("x", b"def")]).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::StorageFull);
+    assert_eq!(mem.read("x").await.unwrap(), b"abc");
+    faulty.set_capacity(None);
+    files.apply(vec![append("x", b"def")]).await.unwrap();
+    assert_eq!(mem.read("x").await.unwrap(), b"abcdef");
+
+    // 4. Async stall gate holds writes until unstalled.
+    faulty.stall_writes(true);
+    let f2 = files.clone();
+    let stalled_task = tokio::spawn(async move { f2.apply(vec![append("y", b"1")]).await });
+    axon_testkit::eventually("write hits stall gate", || async { faulty.stalled_writes() == 1 }).await;
+    assert!(mem.read("y").await.is_err());
+    faulty.stall_writes(false);
+    stalled_task.await.unwrap().unwrap();
+    assert_eq!(mem.read("y").await.unwrap(), b"1");
+    assert_eq!(faulty.stalled_writes(), 0);
+}
+
+#[tokio::test]
+async fn crashes_with_writes_proves_log_meta_truncate_and_reader_crash_safety() {
+    // Capture exact FileOps emitted by a preallocated Log (which uses FileOp::Write overwrites!).
+    #[derive(Clone)]
+    struct Capture {
+        inner: MemoryFiles,
+        ops: std::sync::Arc<std::sync::Mutex<Vec<Vec<FileOp>>>>,
+    }
+    impl Files for Capture {
+        fn list(&self) -> axon::files::FileFuture<Vec<(String, u64)>> {
+            self.inner.list()
+        }
+        fn read(&self, name: &str) -> axon::files::FileFuture<Vec<u8>> {
+            self.inner.read(name)
+        }
+        fn read_range(&self, name: &str, offset: u64, len: usize) -> axon::files::FileFuture<Vec<u8>> {
+            self.inner.read_range(name, offset, len)
+        }
+        fn apply(&self, ops: Vec<FileOp>) -> axon::files::FileFuture<()> {
+            self.ops.lock().unwrap().push(ops.clone());
+            self.inner.apply(ops)
+        }
+    }
+
+    let largest = 35 + 65_535 + 1024;
+    let cfg = LogConfig {
+        name: "log".into(),
+        segment_bytes: 64 + largest as u64,
+        preallocate: true,
+        fill_ahead: 4096,
+        max_record: 1024,
+        max_unwritten_bytes: 4 * largest,
+        max_write_bytes: largest,
+        max_bytes: 1 << 30,
+        max_keys: 1024,
+    };
+
+    let mem = MemoryFiles::new();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let cap = Capture { inner: mem.clone(), ops: captured.clone() };
+    let mut log = Log::open(std::sync::Arc::new(cap), cfg.clone()).await.unwrap();
+
+    // Batch 1 (durable base): put_meta("term", "1") + records (1,1), (1,2), (1,3).
+    log.put_meta(b"term", Bytes::from_static(b"1")).unwrap();
+    log.append(b"k", 1, Bytes::from_static(b"r1")).unwrap();
+    log.append(b"k", 1, Bytes::from_static(b"r2")).unwrap();
+    log.append(b"k", 1, Bytes::from_static(b"r3")).unwrap();
+    while let Some(w) = log.take_write(1_000) {
+        w.await.unwrap();
+        log.written(Ok(()));
+    }
+    let durable_before = log.durable();
+
+    // Snapshot durable base before Batch 2.
+    let base = MemoryFiles::new();
+    for (name, _) in mem.list().await.unwrap() {
+        let data = mem.read(&name).await.unwrap();
+        base.apply(vec![FileOp::Replace(name, data.into())]).await.unwrap();
+    }
+
+    // Batch 2 (overwrites preallocated zeros via FileOp::Write!):
+    // truncate_after (1,1) + put_meta("term", "2") + append (2,1).
+    captured.lock().unwrap().clear();
+    log.truncate_after(b"k", Address { epoch: 1, seq: 1 }).unwrap();
+    log.put_meta(b"term", Bytes::from_static(b"2")).unwrap();
+    log.append(b"k", 2, Bytes::from_static(b"r2-new")).unwrap();
+    while let Some(w) = log.take_write(2_000) {
+        w.await.unwrap();
+        log.written(Ok(()));
+    }
+    let batch2_ops: Vec<FileOp> = captured.lock().unwrap().iter().flatten().cloned().collect();
+    assert!(
+        batch2_ops.iter().any(|op| matches!(op, FileOp::Write(..))),
+        "preallocated log must emit FileOp::Write overwrites: {batch2_ops:?}"
+    );
+
+    // Exhaustively test torn overwrites across prefix + tail-first crash states!
+    let states = crashes_with_writes(&base, &batch2_ops, 128);
+    assert!(states.len() >= 16 && states.len() <= 128);
+    for (crash_id, crashed_files) in states {
+        let reopened = Log::open(std::sync::Arc::new(crashed_files), cfg.clone())
+            .await
+            .unwrap_or_else(|e| panic!("crash state {crash_id} failed to open: {e}"));
+        assert!(reopened.durable() >= durable_before, "crash state {crash_id} lost durable LSN");
+
+        let reader = reopened.reader();
+        let page = reader.read_page(b"k", Address::default(), Lsn(u64::MAX), usize::MAX).await.unwrap();
+        assert_eq!(page.durable, reopened.durable());
+
+        // Every crash state must be a valid exact prefix of Batch 2:
+        // 0 frames: term="1", [r1, r2, r3]
+        // 1 frame (truncate): term="1", [r1]
+        // 2 frames (truncate + meta): term="2", [r1]
+        // 3 frames (truncate + meta + r2-new): term="2", [r1, r2-new]
+        let term = reopened.meta(b"term");
+        assert_eq!(reader.meta(b"term"), term);
+        let r1 = Entry::Record { at: Address { epoch: 1, seq: 1 }, body: Bytes::from_static(b"r1") };
+        let r2 = Entry::Record { at: Address { epoch: 1, seq: 2 }, body: Bytes::from_static(b"r2") };
+        let r3 = Entry::Record { at: Address { epoch: 1, seq: 3 }, body: Bytes::from_static(b"r3") };
+        let r2_new = Entry::Record { at: Address { epoch: 2, seq: 1 }, body: Bytes::from_static(b"r2-new") };
+        let valid = match term.as_deref() {
+            Some(b"1") => page.entries == [r1.clone(), r2, r3] || page.entries == [r1],
+            Some(b"2") => page.entries == [r1.clone()] || page.entries == [r1, r2_new],
+            _ => false,
+        };
+        assert!(valid, "crash state {crash_id} produced invalid state: term={term:?}, entries={:?}", page.entries);
+    }
 }

@@ -55,13 +55,7 @@ pub fn crashed(ops: &[FileOp], n: u64) -> Vec<FileOp> {
 /// Every crash inside a write of `ops` to `files`, each on a copy of them, with the `n` that [`crashed`] takes for
 /// it: `files` stays as it is.
 pub fn crashes(files: &MemoryFiles, ops: &[FileOp]) -> impl Iterator<Item = (u64, MemoryFiles)> + use<> {
-    let held: Vec<FileOp> = ready(files.list())
-        .into_iter()
-        .map(|(name, _)| {
-            let data = ready(files.read(&name));
-            FileOp::Replace(name, data.into())
-        })
-        .collect();
+    let held: Vec<FileOp> = snapshot_ops(files);
     let ops = ops.to_vec();
     (0..crash_points(&ops)).map(move |n| {
         let copy = MemoryFiles::new();
@@ -69,6 +63,146 @@ pub fn crashes(files: &MemoryFiles, ops: &[FileOp]) -> impl Iterator<Item = (u64
         ready(copy.apply(crashed(&ops, n)));
         (n, copy)
     })
+}
+
+/// Deterministically enumerates crash states of `ops` applied to `files`, including partial prefix and tail-first
+/// torn [`FileOp::Write`] overwrites and torn [`FileOp::Append`] writes (matching real preallocated-segment crash
+/// semantics on ext4/XFS/NVMe), bounded to at most `sample_budget` states.
+///
+/// Key structural boundaries (nothing landed, every op boundary, header/frame/sector offsets, midpoints, and
+/// complete landing) are always prioritized before strided interior byte offsets.
+pub fn crashes_with_writes(files: &MemoryFiles, ops: &[FileOp], sample_budget: usize) -> Vec<(u64, MemoryFiles)> {
+    if sample_budget == 0 {
+        return Vec::new();
+    }
+    let held = snapshot_ops(files);
+
+    #[derive(Clone, Copy)]
+    enum Tear {
+        WholePrefix(usize),
+        /// Op `idx` landed its first `bytes` bytes (`tail_first == false`) or its bytes from `bytes..` (`tail_first == true`).
+        Partial {
+            idx: usize,
+            bytes: usize,
+            tail_first: bool,
+        },
+    }
+
+    let mut priority = Vec::new();
+    let mut interior = Vec::new();
+
+    // Always include untouched base state and every op boundary.
+    priority.push(Tear::WholePrefix(0));
+    for (idx, op) in ops.iter().enumerate() {
+        let len = match op {
+            FileOp::Append(_, b) | FileOp::Write(_, _, b) => b.len(),
+            FileOp::Truncate(..) | FileOp::Remove(_) | FileOp::Replace(..) => 0,
+        };
+        if len > 0 {
+            // Prioritize protocol-relevant offsets: header/CRC/frame boundaries, sector edges, and midpoint.
+            let mut key_cuts: Vec<usize> = [1, 4, 8, 16, 32, 35, 44, 64, 512, 4096, len / 2, len.saturating_sub(1)]
+                .into_iter()
+                .filter(|&k| k > 0 && k < len)
+                .collect();
+            key_cuts.sort_unstable();
+            key_cuts.dedup();
+            for &k in &key_cuts {
+                priority.push(Tear::Partial { idx, bytes: k, tail_first: false });
+                priority.push(Tear::Partial { idx, bytes: k, tail_first: true });
+            }
+            for k in 1..len {
+                if key_cuts.binary_search(&k).is_err() {
+                    interior.push(Tear::Partial { idx, bytes: k, tail_first: false });
+                    interior.push(Tear::Partial { idx, bytes: k, tail_first: true });
+                }
+            }
+        }
+        priority.push(Tear::WholePrefix(idx + 1));
+    }
+
+    let mut chosen: Vec<(u64, Tear)> = Vec::with_capacity(sample_budget.min(priority.len() + interior.len()));
+    let mut next_id = 0u64;
+    if priority.len() <= sample_budget {
+        for tear in priority {
+            chosen.push((next_id, tear));
+            next_id += 1;
+        }
+        let rem = sample_budget - chosen.len();
+        if rem > 0 && !interior.is_empty() {
+            if interior.len() <= rem {
+                for tear in interior {
+                    chosen.push((next_id, tear));
+                    next_id += 1;
+                }
+            } else {
+                // Deterministic uniform stride across remaining interior points.
+                let total = interior.len();
+                for s in 0..rem {
+                    let pos = (s * total) / rem;
+                    chosen.push((next_id + pos as u64, interior[pos]));
+                }
+            }
+        }
+    } else {
+        // Priority set itself exceeds sample_budget: always keep 0 and full end, stride the middle.
+        chosen.push((0, priority[0]));
+        if sample_budget > 1 {
+            let last = priority.len() - 1;
+            let middle = sample_budget - 2;
+            for s in 0..middle {
+                let pos = 1 + (s * (last - 1)) / middle.max(1);
+                chosen.push((pos as u64, priority[pos]));
+            }
+            chosen.push((last as u64, priority[last]));
+        }
+    }
+
+    chosen
+        .into_iter()
+        .map(|(id, tear)| {
+            let copy = MemoryFiles::new();
+            ready(copy.apply(held.clone()));
+            match tear {
+                Tear::WholePrefix(count) => {
+                    if count > 0 {
+                        ready(copy.apply(ops[..count].to_vec()));
+                    }
+                }
+                Tear::Partial { idx, bytes, tail_first } => {
+                    if idx > 0 {
+                        ready(copy.apply(ops[..idx].to_vec()));
+                    }
+                    let partial = match &ops[idx] {
+                        FileOp::Append(name, b) if tail_first => {
+                            let mut data = vec![0u8; bytes];
+                            data.extend_from_slice(&b[bytes..]);
+                            Some(FileOp::Append(name.clone(), data.into()))
+                        }
+                        FileOp::Append(name, b) => Some(FileOp::Append(name.clone(), b.slice(..bytes))),
+                        FileOp::Write(name, offset, b) if tail_first => {
+                            Some(FileOp::Write(name.clone(), offset + bytes as u64, b.slice(bytes..)))
+                        }
+                        FileOp::Write(name, offset, b) => Some(FileOp::Write(name.clone(), *offset, b.slice(..bytes))),
+                        _ => None,
+                    };
+                    if let Some(op) = partial {
+                        ready(copy.apply(vec![op]));
+                    }
+                }
+            }
+            (id, copy)
+        })
+        .collect()
+}
+
+fn snapshot_ops(files: &MemoryFiles) -> Vec<FileOp> {
+    ready(files.list())
+        .into_iter()
+        .map(|(name, _)| {
+            let data = ready(files.read(&name));
+            FileOp::Replace(name, data.into())
+        })
+        .collect()
 }
 
 /// Where the ops kept whole end: none, or each op that is not an append, just after it.
