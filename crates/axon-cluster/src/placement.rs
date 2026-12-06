@@ -194,8 +194,8 @@ pub(crate) struct AdmittedSet {
     pub(crate) nodes: Arc<[Arc<str>]>,
     packed: Box<[u8]>,
     spans: Box<[(u32, u16)]>,
-    /// True when every node id has exact length 8 bytes (unrolled 4-way ILP fast path).
-    all_len_8: bool,
+    /// Pre-packed little-endian 8-byte words when every node id has exact length 8 bytes.
+    packed_u64: Box<[u64]>,
 }
 
 impl AdmittedSet {
@@ -203,21 +203,26 @@ impl AdmittedSet {
         let total_bytes: usize = nodes.iter().map(|n| n.len()).sum();
         let can_pack = total_bytes <= u32::MAX as usize && nodes.iter().all(|n| n.len() <= u16::MAX as usize);
         if !can_pack {
-            return Self { nodes, packed: Box::new([]), spans: Box::new([]), all_len_8: false };
+            return Self { nodes, packed: Box::new([]), spans: Box::new([]), packed_u64: Box::new([]) };
+        }
+        let all_len_8 = !nodes.is_empty() && nodes.iter().all(|n| n.len() == 8);
+        if all_len_8 {
+            let mut words = Vec::with_capacity(nodes.len());
+            for n in nodes.iter() {
+                let bytes: [u8; 8] = n.as_bytes().try_into().expect("checked len == 8");
+                words.push(u64::from_le_bytes(bytes));
+            }
+            return Self { nodes, packed: Box::new([]), spans: Box::new([]), packed_u64: words.into_boxed_slice() };
         }
         let mut packed = Vec::with_capacity(total_bytes);
         let mut spans = Vec::with_capacity(nodes.len());
-        let mut all_len_8 = !nodes.is_empty();
         for n in nodes.iter() {
             let off = packed.len() as u32;
             let len = n.len() as u16;
-            if len != 8 {
-                all_len_8 = false;
-            }
             packed.extend_from_slice(n.as_bytes());
             spans.push((off, len));
         }
-        Self { nodes, packed: packed.into_boxed_slice(), spans: spans.into_boxed_slice(), all_len_8 }
+        Self { nodes, packed: packed.into_boxed_slice(), spans: spans.into_boxed_slice(), packed_u64: Box::new([]) }
     }
 
     /// Ranks all admitted nodes for a precomputed `(scope, key)` FNV prefix, highest rendezvous rank first.
@@ -226,23 +231,34 @@ impl AdmittedSet {
         if n <= 1 {
             return self.nodes.to_vec();
         }
+        if n <= 40 {
+            let mut buf = [(0u64, 0u32); 40];
+            self.fill_scores(prefix, &mut buf[..n]);
+            buf[..n].sort_unstable();
+            let mut out = Vec::with_capacity(n);
+            for &(_, inv_idx) in &buf[..n] {
+                out.push(self.nodes[(!inv_idx) as usize].clone());
+            }
+            return out;
+        }
+        if n <= 96 {
+            let mut buf = [(0u64, 0u32); 96];
+            self.fill_scores(prefix, &mut buf[..n]);
+            let mut out_buf = [(0u64, 0u32); 96];
+            bucket_sort_64(&buf[..n], &mut out_buf[..n]);
+            let mut out = Vec::with_capacity(n);
+            for &(_, inv_idx) in &out_buf[..n] {
+                out.push(self.nodes[(!inv_idx) as usize].clone());
+            }
+            return out;
+        }
         if n <= 256 {
             let mut buf = [(0u64, 0u32); 256];
             self.fill_scores(prefix, &mut buf[..n]);
-            let sorted: &[(u64, u32)] = if n <= 40 {
-                buf[..n].sort_unstable();
-                &buf[..n]
-            } else {
-                let mut out_buf = [(0u64, 0u32); 256];
-                bucket_sort_32(&buf[..n], &mut out_buf[..n]);
-                let mut out = Vec::with_capacity(n);
-                for &(_, inv_idx) in &out_buf[..n] {
-                    out.push(self.nodes[(!inv_idx) as usize].clone());
-                }
-                return out;
-            };
+            let mut out_buf = [(0u64, 0u32); 256];
+            bucket_sort_64(&buf[..n], &mut out_buf[..n]);
             let mut out = Vec::with_capacity(n);
-            for &(_, inv_idx) in sorted {
+            for &(_, inv_idx) in &out_buf[..n] {
                 out.push(self.nodes[(!inv_idx) as usize].clone());
             }
             return out;
@@ -261,26 +277,22 @@ impl AdmittedSet {
     /// Since `self.nodes` is sorted ascending by node id, ascending `(!score, !idx)` matches descending `(score, node_id)`.
     #[inline]
     fn fill_scores(&self, prefix: u64, dst: &mut [(u64, u32)]) {
-        let packed = &self.packed;
-        let spans = &self.spans;
         let n = self.nodes.len();
-        if spans.is_empty() {
-            for (i, node) in self.nodes.iter().enumerate() {
-                dst[i] = (!mix(fnv_slice(prefix, node.as_bytes())), !(i as u32));
-            }
-            return;
-        }
-        if self.all_len_8 {
-            let (chunks, _) = packed.as_chunks::<8>();
+        if !self.packed_u64.is_empty() {
+            let words = &self.packed_u64;
             let mut i = 0usize;
             while i + 4 <= n {
-                let (c0, c1, c2, c3) = (&chunks[i], &chunks[i + 1], &chunks[i + 2], &chunks[i + 3]);
+                let (mut w0, mut w1, mut w2, mut w3) = (words[i], words[i + 1], words[i + 2], words[i + 3]);
                 let (mut h0, mut h1, mut h2, mut h3) = (prefix, prefix, prefix, prefix);
-                for k in 0..8 {
-                    h0 = (h0 ^ c0[k] as u64).wrapping_mul(FNV_PRIME);
-                    h1 = (h1 ^ c1[k] as u64).wrapping_mul(FNV_PRIME);
-                    h2 = (h2 ^ c2[k] as u64).wrapping_mul(FNV_PRIME);
-                    h3 = (h3 ^ c3[k] as u64).wrapping_mul(FNV_PRIME);
+                for _ in 0..8 {
+                    h0 = (h0 ^ (w0 & 0xff)).wrapping_mul(FNV_PRIME);
+                    h1 = (h1 ^ (w1 & 0xff)).wrapping_mul(FNV_PRIME);
+                    h2 = (h2 ^ (w2 & 0xff)).wrapping_mul(FNV_PRIME);
+                    h3 = (h3 ^ (w3 & 0xff)).wrapping_mul(FNV_PRIME);
+                    w0 >>= 8;
+                    w1 >>= 8;
+                    w2 >>= 8;
+                    w3 >>= 8;
                 }
                 dst[i] = (!mix(h0), !(i as u32));
                 dst[i + 1] = (!mix(h1), !((i + 1) as u32));
@@ -289,8 +301,22 @@ impl AdmittedSet {
                 i += 4;
             }
             while i < n {
-                dst[i] = (!mix(fnv_slice(prefix, &chunks[i])), !(i as u32));
+                let mut w = words[i];
+                let mut h = prefix;
+                for _ in 0..8 {
+                    h = (h ^ (w & 0xff)).wrapping_mul(FNV_PRIME);
+                    w >>= 8;
+                }
+                dst[i] = (!mix(h), !(i as u32));
                 i += 1;
+            }
+            return;
+        }
+        let packed = &self.packed;
+        let spans = &self.spans;
+        if spans.is_empty() {
+            for (i, node) in self.nodes.iter().enumerate() {
+                dst[i] = (!mix(fnv_slice(prefix, node.as_bytes())), !(i as u32));
             }
             return;
         }
@@ -320,32 +346,31 @@ impl AdmittedSet {
     }
 }
 
-/// 5-bit MSB bucket distribution + tiny insertion sort per bucket for `40 < n <= 256`.
+/// 6-bit MSB bucket distribution + tiny insertion sort per bucket for `40 < n <= 256`.
 #[inline]
-fn bucket_sort_32(src: &[(u64, u32)], dst: &mut [(u64, u32)]) {
-    const BUCKETS: usize = 32;
+fn bucket_sort_64(src: &[(u64, u32)], dst: &mut [(u64, u32)]) {
+    const BUCKETS: usize = 64;
     let mut counts = [0u16; BUCKETS];
     for &(k, _) in src {
-        counts[(k >> 59) as usize] += 1;
+        counts[(k >> 58) as usize] += 1;
     }
-    let mut starts = [0usize; BUCKETS];
-    let mut sum = 0usize;
+    let mut starts = [0u16; BUCKETS];
+    let mut sum = 0u16;
     for b in 0..BUCKETS {
         starts[b] = sum;
-        sum += counts[b] as usize;
+        sum += counts[b];
     }
     let mut cursors = starts;
     for &item in src {
-        let b = (item.0 >> 59) as usize;
-        let p = cursors[b];
+        let b = (item.0 >> 58) as usize;
+        let p = cursors[b] as usize;
         dst[p] = item;
-        cursors[b] = p + 1;
+        cursors[b] = (p + 1) as u16;
     }
     for b in 0..BUCKETS {
-        let s = starts[b];
-        let e = cursors[b];
+        let s = starts[b] as usize;
+        let e = cursors[b] as usize;
         if e - s > 1 {
-            // Insertion sort over average ~3 elements per bucket.
             for idx in (s + 1)..e {
                 let val = dst[idx];
                 let mut j = idx;
@@ -613,6 +638,9 @@ impl View {
     }
 }
 
+/// Precomputed FNV-1a prefix for the empty scope `""` followed by a zero separator byte.
+pub(crate) const EMPTY_SCOPE_PREFIX: u64 = FNV_OFFSET.wrapping_mul(FNV_PRIME);
+
 /// Precomputes the FNV-1a prefix for `scope` followed by a zero separator byte.
 #[inline]
 pub(crate) fn scope_prefix(scope: &str) -> u64 {
@@ -737,11 +765,6 @@ pub(crate) fn order<'a>(key: &str, nodes: impl Iterator<Item = &'a str>) -> Vec<
     ranked.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Ranks a cached slice of `Arc<str>` node ids for `key`, cloning existing `Arc<str>`s without new string allocations.
-pub(crate) fn order_arcs(key: &str, nodes: &[Arc<str>]) -> Vec<Arc<str>> {
-    order_arcs_with("", key, nodes)
-}
-
 /// Ranks a cached slice of `Arc<str>` node ids for `(scope, key)`, highest rendezvous rank first.
 pub(crate) fn order_arcs_with(scope: &str, key: &str, nodes: &[Arc<str>]) -> Vec<Arc<str>> {
     let prefix = prefix(scope, key);
@@ -759,6 +782,22 @@ fn rank(prefix: u64, node: &str) -> (u64, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packed_order_is_the_order_of_the_ids() {
+        for (n, width) in [(1, 8), (5, 8), (40, 8), (41, 8), (97, 8), (256, 8), (300, 8), (7, 0), (60, 0), (257, 0)] {
+            let nodes: Arc<[Arc<str>]> = (0..n)
+                .map(|i| Arc::from(if width == 8 { format!("node-{i:03}") } else { format!("n{}", i * 37) }))
+                .collect::<std::collections::BTreeSet<Arc<str>>>()
+                .into_iter()
+                .collect();
+            let set = AdmittedSet::from_nodes(nodes.clone());
+            for key in ["", "k", "route-key-0042", "a much longer key than the others"] {
+                let got = set.order_with_prefix(key_prefix_from(EMPTY_SCOPE_PREFIX, key));
+                assert_eq!(got, order_arcs_with("", key, &nodes), "{n} nodes, key {key:?}");
+            }
+        }
+    }
     use crate::discovery::{KINDS, NodeRecord};
 
     fn view(nodes: &[(&str, &str)]) -> View {

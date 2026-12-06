@@ -470,6 +470,7 @@ struct ServiceInner<P> {
     placement: Placement,
     resend_on_lost_reply: bool,
     spread: AtomicUsize,
+    cached_admitted: Mutex<(u64, Option<Arc<crate::placement::AdmittedSet>>)>,
     protocol: PhantomData<fn() -> P>,
 }
 
@@ -507,6 +508,7 @@ impl<P: WireProtocol> ServiceRef<P> {
             placement: placement.clone(),
             resend_on_lost_reply: false,
             spread: AtomicUsize::new(0),
+            cached_admitted: Mutex::new((0, None)),
             protocol: PhantomData,
         }))
     }
@@ -521,8 +523,31 @@ impl<P: WireProtocol> ServiceRef<P> {
             placement: self.0.placement.clone(),
             resend_on_lost_reply: allow,
             spread: AtomicUsize::new(self.0.spread.load(Relaxed)),
+            cached_admitted: Mutex::new((0, None)),
             protocol: PhantomData,
         }))
+    }
+
+    #[inline]
+    fn admitted_for(&self, cluster: &Cluster) -> Arc<crate::placement::AdmittedSet> {
+        let view = cluster.view();
+        let seq = view.sequence;
+        if seq != 0 {
+            let guard = self.0.cached_admitted.lock();
+            if guard.0 == seq
+                && let Some(ref set) = guard.1
+            {
+                return set.clone();
+            }
+        }
+        let set = view.admitted_set_cached(&self.0.placement);
+        if seq != 0 {
+            let mut guard = self.0.cached_admitted.lock();
+            if guard.0 < seq {
+                *guard = (seq, Some(set.clone()));
+            }
+        }
+        set
     }
 
     /// Healthy, non-draining candidate replicas matching this service's placement, in current ranking order.
@@ -538,8 +563,7 @@ impl<P: WireProtocol> ServiceRef<P> {
     }
 
     fn ranked(&self, cluster: &Cluster, key: Option<&str>) -> Vec<Arc<str>> {
-        let view = cluster.view();
-        let admitted = view.admitted_set_cached(&self.0.placement);
+        let admitted = self.admitted_for(cluster);
         if admitted.nodes.is_empty() {
             return Vec::new();
         }

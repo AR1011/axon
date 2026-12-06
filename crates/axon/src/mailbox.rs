@@ -955,7 +955,7 @@ impl<M: Send + 'static> Mailbox<M> {
         pre_now: Option<Duration>,
     ) -> (Option<Duration>, Option<TraceContext>) {
         let trace = ambient.or_else(|| self.tracer.as_ref()?.sample(ordinal));
-        let at = if trace.is_some() || sampled(self.sample_every, ordinal) {
+        let at = if trace.is_some_and(TraceContext::is_sampled) || sampled(self.sample_every, ordinal) {
             Some(pre_now.unwrap_or_else(|| self.clock.now()))
         } else {
             None
@@ -1063,11 +1063,12 @@ impl<M: Send + 'static> Mailbox<M> {
         if self.full.load(Ordering::Acquire) && self.phase.load(Ordering::Acquire) <= Phase::Running as u8 {
             return Err(Reject { reason: RejectReason::Full, message: msg });
         }
-        let pre_now = if (ambient.is_some() || self.auto_stamp == 2) && self.clock.is_system() {
-            Some(self.clock.now())
-        } else {
-            None
-        };
+        let pre_now =
+            if (ambient.is_some_and(TraceContext::is_sampled) || self.auto_stamp == 2) && self.clock.is_system() {
+                Some(self.clock.now())
+            } else {
+                None
+            };
         let mut hot = self.hot.lock();
         if self.phase.load(Ordering::Relaxed) > Phase::Running as u8 {
             drop(hot);

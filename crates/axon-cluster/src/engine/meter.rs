@@ -53,10 +53,11 @@ pub(crate) struct LinkMeters {
     id: u64,
     region: OnceLock<Arc<str>>,
     sender: Sender,
-    /// Inline fast slot for the first protocol seen on this link: zero locks and zero extra heap allocation on the
-    /// common single-protocol link.
+    /// Inline fast slots for the first two protocols seen on this link: zero locks and zero extra heap allocation on
+    /// single-protocol links and `Control` links carrying `CONTROL_PROTOCOL` plus one application protocol.
     first: OnceLock<(u64, Meter)>,
-    /// Additional protocols beyond the first, allocated lazily.
+    second: OnceLock<(u64, Meter)>,
+    /// Additional protocols beyond the first two, allocated lazily.
     extra: OnceLock<Box<ExtraMeters>>,
     book: Arc<Meters>,
     membership: Arc<Membership>,
@@ -73,7 +74,12 @@ impl LinkMeters {
             if *first_proto == protocol {
                 return f(meter);
             }
-            return self.with_extra_meter(protocol, f);
+            if let Some((second_proto, meter)) = self.second.get() {
+                if *second_proto == protocol {
+                    return f(meter);
+                }
+                return self.with_extra_meter(protocol, f);
+            }
         }
         self.with_meter_cold(protocol, f)
     }
@@ -83,6 +89,10 @@ impl LinkMeters {
         self.region();
         let (first_proto, meter) = self.first.get_or_init(|| (protocol, Meter::default()));
         if *first_proto == protocol {
+            return f(meter);
+        }
+        let (second_proto, meter) = self.second.get_or_init(|| (protocol, Meter::default()));
+        if *second_proto == protocol {
             return f(meter);
         }
         self.with_extra_meter(protocol, f)
@@ -117,13 +127,26 @@ impl LinkMeters {
         self.received_bytes(protocol, Meter::bytes(frame));
     }
 
+    #[inline]
+    fn fast_meter(&self, protocol: u64) -> Option<&Meter> {
+        if let Some((p, m)) = self.first.get()
+            && *p == protocol
+        {
+            return Some(m);
+        }
+        if let Some((p, m)) = self.second.get()
+            && *p == protocol
+        {
+            return Some(m);
+        }
+        None
+    }
+
     /// Puts `frame` in `sender`'s outbox now, and counts it under `protocol` if it went in.
     #[inline]
     pub fn try_submit(&self, protocol: u64, sender: &Sender, frame: Frame) -> Result<(), SubmitError> {
         let bytes = Meter::bytes(&frame);
-        if let Some((first_proto, meter)) = self.first.get()
-            && *first_proto == protocol
-        {
+        if let Some(meter) = self.fast_meter(protocol) {
             return sender.try_submit(frame).inspect(|()| meter.sent(bytes));
         }
         self.try_submit_slow(protocol, sender, frame, bytes)
@@ -145,9 +168,7 @@ impl LinkMeters {
         deadline: Option<Instant>,
     ) -> Result<(), SubmitError> {
         let bytes = Meter::bytes(&frame);
-        if let Some((first_proto, meter)) = self.first.get()
-            && *first_proto == protocol
-        {
+        if let Some(meter) = self.fast_meter(protocol) {
             return sender.submit(frame, deadline).await.inspect(|()| meter.sent(bytes));
         }
         self.submit_slow(protocol, sender, frame, bytes, deadline).await
@@ -201,6 +222,10 @@ impl Totals {
         self.wire[0] += stats.tx_wire_bytes;
         self.wire[1] += stats.rx_wire_bytes;
         if let Some((protocol, meter)) = link.first.get() {
+            let sum = self.protocols.entry(*protocol).or_default();
+            sum.iter_mut().zip(meter.read()).for_each(|(sum, n)| *sum += n);
+        }
+        if let Some((protocol, meter)) = link.second.get() {
             let sum = self.protocols.entry(*protocol).or_default();
             sum.iter_mut().zip(meter.read()).for_each(|(sum, n)| *sum += n);
         }
@@ -262,6 +287,7 @@ impl Meters {
             region: OnceLock::new(),
             sender: sender.clone(),
             first: OnceLock::new(),
+            second: OnceLock::new(),
             extra: OnceLock::new(),
             book: self.clone(),
             membership: membership.clone(),

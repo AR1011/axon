@@ -94,18 +94,25 @@ impl EventLog {
 
     /// An `actor_restarted` of `family`, at most one a minute: the first at once, and those after it in its window as
     /// one event, with their count and the last detail, once the window is over.
+    #[cfg(test)]
     pub(crate) fn record_restart(&self, family: String, detail: String) {
+        self.record_restart_str(&family, &detail);
+    }
+
+    pub(crate) fn record_restart_str(&self, family: &str, detail: &str) {
         let now = self.clock.now();
         let mut log = self.log.lock();
         log.close(now);
-        if let Some(window) = log.windows.get_mut(&family) {
-            (window.held, window.detail) = (window.held + 1, detail);
+        if let Some(window) = log.windows.get_mut(family) {
+            window.held += 1;
+            window.detail.clear();
+            window.detail.push_str(detail);
             return;
         }
         if log.windows.len() < FAMILIES {
-            log.windows.insert(family.clone(), Window { opened: now, detail: String::new(), held: 0 });
+            log.windows.insert(family.to_owned(), Window { opened: now, detail: String::new(), held: 0 });
         }
-        log.push("actor_restarted", family, detail, 1);
+        log.push("actor_restarted", family.to_owned(), detail.to_owned(), 1);
     }
 
     /// Up to `limit` events after position `after`, oldest first.

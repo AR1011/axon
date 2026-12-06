@@ -411,12 +411,28 @@ impl<A: Actor, F: FnMut() -> A> Supervised<A, F> {
         Some((events, subject, reason))
     }
 
+    fn record_restart_event(&self) {
+        let Some(events) = self.config.events.as_deref() else { return };
+        let reason_cow: std::borrow::Cow<'_, str> =
+            match self.last_exit.as_ref().map_or(&StopReason::Stopped, |e| &e.reason) {
+                StopReason::Failed(error) => std::borrow::Cow::Borrowed(error.as_str()),
+                reason => std::borrow::Cow::Owned(format!("{reason:?}")),
+            };
+        if let Some(name) = self.config.dead.as_ref().and_then(|(_, name)| name.as_deref()) {
+            events.record_restart_str(name, &reason_cow);
+        } else {
+            let subject = format!("{} {}", std::any::type_name::<A>(), self.family.base);
+            events.record_restart_str(&subject, &reason_cow);
+        }
+    }
+
     pub fn run_turn(&mut self, budget: TurnBudget) -> SupervisionReport {
         let mut report = SupervisionReport::default();
         if self.done {
             report.turn.stopped = true;
             return report;
         }
+        let mut now_cached: Option<Duration> = None;
         if let Some(driver) = &mut self.driver {
             report.turn = driver.run_turn(budget);
             if !self.announced && driver.address().phase() != Phase::Starting {
@@ -434,7 +450,9 @@ impl<A: Actor, F: FnMut() -> A> Supervised<A, F> {
                 let s = self.family.state.lock();
                 s.stop.clone().or(s.draining.then(|| past_fence(self.family.fence.as_ref(), StopReason::Stopped)))
             };
-            match (self.budget.on_exit(&reason, self.family.clock.now()), asked) {
+            let now = self.family.clock.now();
+            now_cached = Some(now);
+            match (self.budget.on_exit(&reason, now), asked) {
                 // Asked to stop after this generation failed but before its restart was set: as in the backoff below.
                 (RestartDecision::RestartAt(_), Some(asked))
                     if !matches!(reason, StopReason::Drained | StopReason::DrainDeadline) =>
@@ -446,8 +464,12 @@ impl<A: Actor, F: FnMut() -> A> Supervised<A, F> {
                 (RestartDecision::RestartAt(at), None) => {
                     self.bury_losses();
                     self.family.state.lock().retire();
-                    let waker = Waker::from(self.family.clone());
-                    let id = self.family.notify.is_some().then(|| self.family.clock.register(at, waker));
+                    let id = if at > now && self.family.notify.is_some() {
+                        let waker = Waker::from(self.family.clone());
+                        Some(self.family.clock.register(at, waker))
+                    } else {
+                        None
+                    };
                     self.restart = Some((at, id));
                 }
                 (RestartDecision::Stop, None) => self.finish(&mut report, false),
@@ -457,7 +479,7 @@ impl<A: Actor, F: FnMut() -> A> Supervised<A, F> {
         if let Some((at, id)) = self.restart {
             report.next_restart = Some(at);
             let stop = self.family.state.lock().stop.clone();
-            if stop.is_some() || self.family.clock.now() >= at {
+            if stop.is_some() || now_cached.unwrap_or_else(|| self.family.clock.now()) >= at {
                 self.restart = None;
                 if let Some(id) = id {
                     self.family.clock.cancel(id);
@@ -466,9 +488,7 @@ impl<A: Actor, F: FnMut() -> A> Supervised<A, F> {
                     // Stopped while waiting to restart.
                     self.end_as_asked(&mut report, reason);
                 } else if self.replace() {
-                    if let Some((events, subject, reason)) = self.note() {
-                        events.record_restart(subject, reason);
-                    }
+                    self.record_restart_event();
                     self.family.restarted_us.store(unix_micros().max(1), Ordering::Relaxed);
                     self.family.restarts.fetch_add(1, Ordering::Release);
                     report.replaced = true;

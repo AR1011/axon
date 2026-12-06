@@ -11,6 +11,7 @@ use axon_net::{Compression, Frame};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::SeedTimings;
+use crate::discovery::{MAX_KEY, MAX_METADATA, MAX_VALUE};
 use crate::wire::{get_map, get_str, put_map, put_str, take};
 use crate::{DiscoveryError, NodeRecord};
 
@@ -41,6 +42,15 @@ const WITHDRAW_AFTER: Duration = Duration::from_secs(4);
 const RETRY: Duration = Duration::from_secs(2);
 const AHEAD_MS: u64 = 60_000;
 const PACK_FROM: usize = 512;
+
+fn record_wire_len(r: &NodeRecord) -> usize {
+    let ip_len = match r.address.ip() {
+        IpAddr::V4(_) => 5,
+        IpAddr::V6(_) => 17,
+    };
+    let meta_len: usize = r.metadata.iter().map(|(k, v)| 4 + k.len() + v.len()).sum();
+    2 + r.id.len() + 16 + ip_len + 2 + 8 + 2 + meta_len
+}
 
 pub(crate) fn put_record(out: &mut BytesMut, r: &NodeRecord) {
     put_str(out, &r.id);
@@ -74,15 +84,140 @@ pub(crate) fn get_record(body: &mut Bytes) -> Option<NodeRecord> {
     Some(NodeRecord { id, incarnation, address, metadata, version })
 }
 
+struct RawRecord<'a> {
+    id: &'a str,
+    incarnation: u128,
+    address: SocketAddr,
+    version: u64,
+    meta_count: usize,
+    meta_slice: &'a [u8],
+    consumed: usize,
+    canonical: bool,
+    meta_valid: bool,
+}
+
+impl RawRecord<'_> {
+    #[inline]
+    fn valid(&self) -> bool {
+        axon::valid_text(self.id, axon::MAX_NAME)
+            && self.address.port() != 0
+            && self.meta_count <= MAX_METADATA
+            && self.meta_valid
+    }
+
+    fn to_node_record(&self) -> Option<NodeRecord> {
+        let mut metadata = BTreeMap::new();
+        let mut cur = self.meta_slice;
+        for _ in 0..self.meta_count {
+            let (k, r1) = read_raw_str(cur)?;
+            let (v, r2) = read_raw_str(r1)?;
+            cur = r2;
+            metadata.insert(k.to_owned(), v.to_owned());
+        }
+        Some(NodeRecord {
+            id: self.id.to_owned(),
+            incarnation: self.incarnation,
+            address: self.address,
+            metadata,
+            version: self.version,
+        })
+    }
+}
+
+#[inline]
+fn read_raw_str(buf: &[u8]) -> Option<(&str, &[u8])> {
+    let (len_bytes, rest) = buf.split_first_chunk::<2>()?;
+    let len = u16::from_be_bytes(*len_bytes) as usize;
+    let (raw, tail) = rest.split_at_checked(len)?;
+    let s = std::str::from_utf8(raw).ok()?;
+    Some((s, tail))
+}
+
+fn parse_record_raw(src: &[u8]) -> Option<RawRecord<'_>> {
+    let (id, rest) = read_raw_str(src)?;
+    let (inc_bytes, rest) = rest.split_first_chunk::<16>()?;
+    let incarnation = u128::from_be_bytes(*inc_bytes);
+    let (&ip_ver, rest) = rest.split_first()?;
+    let (ip, rest) = match ip_ver {
+        4 => {
+            let (octets, rest) = rest.split_first_chunk::<4>()?;
+            (IpAddr::V4(Ipv4Addr::from(*octets)), rest)
+        }
+        6 => {
+            let (octets, rest) = rest.split_first_chunk::<16>()?;
+            (IpAddr::V6(Ipv6Addr::from(*octets)), rest)
+        }
+        _ => return None,
+    };
+    let (port_bytes, rest) = rest.split_first_chunk::<2>()?;
+    let address = SocketAddr::new(ip, u16::from_be_bytes(*port_bytes));
+    let (ver_bytes, rest) = rest.split_first_chunk::<8>()?;
+    let version = u64::from_be_bytes(*ver_bytes);
+    let (cnt_bytes, meta_start) = rest.split_first_chunk::<2>()?;
+    let meta_count = u16::from_be_bytes(*cnt_bytes) as usize;
+    let mut cur = meta_start;
+    let mut canonical = true;
+    let mut meta_valid = true;
+    let mut prev_key: Option<&str> = None;
+    for _ in 0..meta_count {
+        let (k, r1) = read_raw_str(cur)?;
+        let (v, r2) = read_raw_str(r1)?;
+        cur = r2;
+        if prev_key.is_some_and(|p| p >= k) {
+            canonical = false;
+        }
+        prev_key = Some(k);
+        if meta_valid && (!axon::valid_text(k, MAX_KEY) || v.len() > MAX_VALUE) {
+            meta_valid = false;
+        }
+    }
+    let meta_len = meta_start.len() - cur.len();
+    let consumed = src.len() - cur.len();
+    Some(RawRecord {
+        id,
+        incarnation,
+        address,
+        version,
+        meta_count,
+        meta_slice: &meta_start[..meta_len],
+        consumed,
+        canonical,
+        meta_valid,
+    })
+}
+
+#[inline]
+fn raw_meta_eq(map: &BTreeMap<String, String>, count: usize, mut cur: &[u8]) -> bool {
+    if map.len() != count {
+        return false;
+    }
+    for (mk, mv) in map {
+        let Some((k_len_b, r1)) = cur.split_first_chunk::<2>() else { return false };
+        let k_len = u16::from_be_bytes(*k_len_b) as usize;
+        let Some((k_raw, r2)) = r1.split_at_checked(k_len) else { return false };
+        if k_raw != mk.as_bytes() {
+            return false;
+        }
+        let Some((v_len_b, r3)) = r2.split_first_chunk::<2>() else { return false };
+        let v_len = u16::from_be_bytes(*v_len_b) as usize;
+        let Some((v_raw, r4)) = r3.split_at_checked(v_len) else { return false };
+        if v_raw != mv.as_bytes() {
+            return false;
+        }
+        cur = r4;
+    }
+    cur.is_empty()
+}
+
 fn put_entry(r: &NodeRecord) -> Bytes {
-    let mut out = BytesMut::new();
+    let mut out = BytesMut::with_capacity(1 + record_wire_len(r));
     out.put_u8(PUT);
     put_record(&mut out, r);
     out.freeze()
 }
 
 fn remove_entry(id: &str, incarnation: u128) -> Bytes {
-    let mut out = BytesMut::new();
+    let mut out = BytesMut::with_capacity(1 + 2 + id.len() + 16);
     out.put_u8(REMOVE);
     put_str(&mut out, id);
     out.put_u128(incarnation);
@@ -90,7 +225,7 @@ fn remove_entry(id: &str, incarnation: u128) -> Bytes {
 }
 
 pub(crate) fn register_frame(r: &NodeRecord) -> Frame {
-    let mut body = BytesMut::new();
+    let mut body = BytesMut::with_capacity(record_wire_len(r));
     put_record(&mut body, r);
     frame(REGISTER, body.freeze())
 }
@@ -115,9 +250,9 @@ fn get_timings(mut body: Bytes) -> Option<SeedTimings> {
 }
 
 /// `CHANGES` frames of at most `MAX_FRAME`, each compressed once for every session it goes to.
-fn changes<'a>(entries: impl IntoIterator<Item = &'a Bytes>) -> Vec<Frame> {
-    let mut frames = Vec::new();
-    let mut chunk = BytesMut::new();
+fn changes<'a>(entries: impl IntoIterator<Item = &'a Bytes>, size_hint: usize) -> Vec<Frame> {
+    let mut frames = Vec::with_capacity(size_hint / MAX_FRAME + 1);
+    let mut chunk = BytesMut::with_capacity(size_hint.min(MAX_FRAME));
     let mut close = |chunk: &mut BytesMut| {
         let body = chunk.split().freeze();
         // Only when it pays: a block that grew would not fit the frame limit.
@@ -137,6 +272,60 @@ fn changes<'a>(entries: impl IntoIterator<Item = &'a Bytes>) -> Vec<Frame> {
         close(&mut chunk);
     }
     frames
+}
+
+enum PendingChanges {
+    One(Bytes),
+    Two(Bytes, Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl PendingChanges {
+    #[inline]
+    fn push_replacing_put(&mut self, entry: Bytes) {
+        match self {
+            Self::One(a) => {
+                if a.first() == Some(&PUT) {
+                    *a = entry;
+                } else {
+                    let prev = std::mem::replace(a, Bytes::new());
+                    *self = Self::Two(prev, entry);
+                }
+            }
+            Self::Two(_, b) => {
+                if b.first() == Some(&PUT) {
+                    *b = entry;
+                } else {
+                    let Self::Two(a, b) = std::mem::replace(self, Self::Many(Vec::new())) else { unreachable!() };
+                    *self = Self::Many(vec![a, b, entry]);
+                }
+            }
+            Self::Many(v) => {
+                if v.last().is_some_and(|last| last.first() == Some(&PUT)) {
+                    v.pop();
+                }
+                v.push(entry);
+            }
+        }
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        match self {
+            Self::One(a) => a.len(),
+            Self::Two(a, b) => a.len() + b.len(),
+            Self::Many(v) => v.iter().map(Bytes::len).sum(),
+        }
+    }
+
+    #[inline]
+    fn as_slices(&self) -> (&[Bytes], Option<&Bytes>) {
+        match self {
+            Self::One(a) => (std::slice::from_ref(a), None),
+            Self::Two(a, b) => (std::slice::from_ref(a), Some(b)),
+            Self::Many(v) => (v.as_slice(), None),
+        }
+    }
 }
 
 fn ahead(incarnation: u128, unix_ms: u64) -> bool {
@@ -187,7 +376,7 @@ pub(crate) struct Server {
     list_delta_bytes: usize,
     list_delta_frames: Option<Vec<Frame>>,
     /// What changed since the last send, per id, without the `Put`s a later change made redundant.
-    batch: BTreeMap<String, Vec<Bytes>>,
+    batch: BTreeMap<String, PendingChanges>,
     sent_at: Option<Duration>,
     /// By reason: stale, full, invalid.
     pub refusals: [u64; 3],
@@ -259,7 +448,7 @@ impl Server {
 
     pub fn open(&mut self, session: SessionId, id: String, incarnation: u128, now: Duration, out: &mut Vec<Out>) {
         if self.list_base.is_empty() && !self.members.is_empty() {
-            self.list_base = changes(self.members.values().map(|m| &m.entry));
+            self.list_base = changes(self.members.values().map(|m| &m.entry), self.bytes);
             self.list_base_bytes = self.bytes;
             self.list_delta.clear();
             self.list_delta_bytes = 0;
@@ -267,7 +456,8 @@ impl Server {
         }
         out.extend(self.list_base.iter().map(|f| Out::To(session, f.clone())));
         if !self.list_delta.is_empty() {
-            let delta = self.list_delta_frames.get_or_insert_with(|| changes(self.list_delta.iter()));
+            let delta_bytes = self.list_delta_bytes;
+            let delta = self.list_delta_frames.get_or_insert_with(|| changes(self.list_delta.iter(), delta_bytes));
             out.extend(delta.iter().map(|f| Out::To(session, f.clone())));
         }
         if self.warm {
@@ -286,7 +476,78 @@ impl Server {
         }
     }
 
-    fn register(&mut self, session: SessionId, mut body: Bytes, now: Duration, unix_ms: u64, out: &mut Vec<Out>) {
+    fn register(&mut self, session: SessionId, body: Bytes, now: Duration, unix_ms: u64, out: &mut Vec<Out>) {
+        let Some(sess) = self.sessions.get(&session) else { return };
+        let Some(raw) = parse_record_raw(&body).filter(|r| r.consumed == body.len()) else {
+            return out.push(Out::Close(session));
+        };
+        if !raw.canonical {
+            self.register_noncanonical(session, body, now, unix_ms, out);
+            return;
+        }
+        let own = raw.id == sess.id && raw.incarnation == sess.incarnation;
+        let old = self.members.get(raw.id);
+        let entry_len = 1 + body.len();
+        let bytes = self.bytes - old.map_or(0, |m| m.entry.len()) + entry_len;
+        let refusal = if !own || !raw.valid() || ahead(raw.incarnation, unix_ms) {
+            Some(INVALID)
+        } else if old.is_some_and(|m| m.incarnation > raw.incarnation) {
+            Some(STALE)
+        } else if bytes > MAX_LIST || old.is_none() && self.members.len() >= MAX_MEMBERS {
+            Some(FULL)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.refusals[reason as usize - 1] += 1;
+            return out.push(Out::To(session, frame(REFUSED, Bytes::copy_from_slice(&[reason]))));
+        }
+        let same_boot = old.filter(|m| m.incarnation == raw.incarnation);
+        if same_boot.is_some_and(|m| raw.version < m.version) {
+            return;
+        }
+        if let Some(m) = old.filter(|m| m.incarnation < raw.incarnation && m.session != session) {
+            out.push(Out::Close(m.session));
+        }
+        let known = same_boot.is_some_and(|m| raw.version == m.version);
+        let old_remove_at = old.and_then(|m| m.remove_at);
+        if !self.observer_seq.is_empty() {
+            self.remove_observer(session);
+        }
+        if known {
+            let m = self.members.get_mut(raw.id).expect("known says so");
+            if let Some(at) = m.remove_at.take() {
+                self.pending_removals.remove(&(at, raw.id.to_owned()));
+            }
+            m.session = session;
+            return;
+        }
+        if let Some(at) = old_remove_at {
+            self.pending_removals.remove(&(at, raw.id.to_owned()));
+        }
+        let mut entry_buf = BytesMut::with_capacity(entry_len);
+        entry_buf.put_u8(PUT);
+        entry_buf.put_slice(&body);
+        let entry = entry_buf.freeze();
+        self.bytes = bytes;
+        self.change(raw.id, entry.clone(), now, out);
+        let member = Member { incarnation: raw.incarnation, version: raw.version, entry, session, remove_at: None };
+        if let Some(slot) = self.members.get_mut(raw.id) {
+            *slot = member;
+        } else {
+            self.members.insert(raw.id.to_owned(), member);
+        }
+    }
+
+    #[cold]
+    fn register_noncanonical(
+        &mut self,
+        session: SessionId,
+        mut body: Bytes,
+        now: Duration,
+        unix_ms: u64,
+        out: &mut Vec<Out>,
+    ) {
         let Some(sess) = self.sessions.get(&session) else { return };
         let Some(record) = get_record(&mut body).filter(|_| body.is_empty()) else {
             return out.push(Out::Close(session));
@@ -411,11 +672,11 @@ impl Server {
             }
         }
         // A later change makes a `Put` redundant. A `Remove` stays: what follows may be an older boot.
-        let changes = self.batch.entry(id.to_owned()).or_default();
-        if changes.last().is_some_and(|last| last[0] == PUT) {
-            changes.pop();
+        if let Some(changes) = self.batch.get_mut(id) {
+            changes.push_replacing_put(entry);
+        } else {
+            self.batch.insert(id.to_owned(), PendingChanges::One(entry));
         }
-        changes.push(entry);
         self.flush(now, out);
     }
 
@@ -423,7 +684,12 @@ impl Server {
     fn flush(&mut self, now: Duration, out: &mut Vec<Out>) {
         if !self.batch.is_empty() && self.sent_at.is_none_or(|at| now >= at + BATCH) {
             let batch = std::mem::take(&mut self.batch);
-            out.extend(changes(batch.values().flatten()).into_iter().map(Out::All));
+            let total: usize = batch.values().map(PendingChanges::total_bytes).sum();
+            let entries = batch.values().flat_map(|p| {
+                let (head, tail) = p.as_slices();
+                head.iter().chain(tail)
+            });
+            out.extend(changes(entries, total).into_iter().map(Out::All));
             self.sent_at = Some(now);
         }
     }
@@ -755,6 +1021,43 @@ impl Node {
                     while body.has_remaining() {
                         match body.get_u8() {
                             PUT => {
+                                let raw = parse_record_raw(&body)?;
+                                if raw.canonical {
+                                    let consumed = raw.consumed;
+                                    let usable = raw.valid() && !ahead(raw.incarnation, unix_ms);
+                                    let skip = !usable
+                                        || slot.list.get(raw.id).is_some_and(|old| {
+                                            (old.incarnation, old.version) > (raw.incarnation, raw.version)
+                                        });
+                                    if !skip {
+                                        if raw.id == *id {
+                                            slot.own_boot = Some((raw.incarnation, raw.version));
+                                            if raw.incarnation == incarnation {
+                                                slot.refused = None;
+                                            }
+                                        }
+                                        *dirty |= slot.synced && !shown(raw.id, raw.incarnation, Some(raw.version));
+                                        let shared = left.iter().chain(right.iter()).find_map(|(_, s)| {
+                                            s.list.get(raw.id).filter(|o| {
+                                                o.incarnation == raw.incarnation
+                                                    && o.version == raw.version
+                                                    && o.address == raw.address
+                                                    && raw_meta_eq(&o.metadata, raw.meta_count, raw.meta_slice)
+                                            })
+                                        });
+                                        let rec = match shared {
+                                            Some(existing) => existing.clone(),
+                                            None => Arc::new(raw.to_node_record()?),
+                                        };
+                                        if let Some(entry) = slot.list.get_mut(raw.id) {
+                                            *entry = rec;
+                                        } else {
+                                            slot.list.insert(rec.id.clone(), rec);
+                                        }
+                                    }
+                                    body.advance(consumed);
+                                    continue;
+                                }
                                 let r = get_record(&mut body)?;
                                 let newer =
                                     |old: &Arc<NodeRecord>| (old.incarnation, old.version) > (r.incarnation, r.version);
@@ -775,21 +1078,29 @@ impl Node {
                                     })
                                 });
                                 let r = shared.cloned().unwrap_or_else(|| Arc::new(r));
-                                slot.list.insert(r.id.clone(), r);
+                                if let Some(entry) = slot.list.get_mut(&r.id) {
+                                    *entry = r;
+                                } else {
+                                    slot.list.insert(r.id.clone(), r);
+                                }
                             }
                             REMOVE => {
-                                let gone = (get_str(&mut body)?, take(&mut body, 16)?.get_u128());
-                                if slot.list.get(&gone.0).is_some_and(|r| r.incarnation == gone.1) {
-                                    slot.list.remove(&gone.0);
-                                    if gone.0 == *id {
+                                let (gone_id, rest) = read_raw_str(&body)?;
+                                let (inc_bytes, tail) = rest.split_first_chunk::<16>()?;
+                                let gone_inc = u128::from_be_bytes(*inc_bytes);
+                                let consumed = body.len() - tail.len();
+                                if slot.list.get(gone_id).is_some_and(|r| r.incarnation == gone_inc) {
+                                    slot.list.remove(gone_id);
+                                    if gone_id == *id {
                                         slot.own_boot = None;
                                     }
-                                    *dirty |= slot.synced && shown(&gone.0, gone.1, None);
+                                    *dirty |= slot.synced && shown(gone_id, gone_inc, None);
                                 }
                                 // Dropped by a seed this session still reaches: tell it again.
-                                if gone.0 == *id && gone.1 == incarnation {
+                                if gone_id == *id && gone_inc == incarnation {
                                     slot.sent = None;
                                 }
+                                body.advance(consumed);
                             }
                             _ => return None,
                         }
@@ -894,35 +1205,110 @@ impl Node {
             return None;
         }
         if std::mem::take(&mut self.dirty) {
-            let mut iters: Vec<std::iter::Peekable<std::collections::btree_map::Values<'_, String, Arc<NodeRecord>>>> =
-                self.slots.iter().filter(|(_, s)| s.synced).map(|(_, s)| s.list.values().peekable()).collect();
+            type SlotIter<'a> = std::iter::Peekable<std::collections::btree_map::Values<'a, String, Arc<NodeRecord>>>;
+            let mut stack_iters: [Option<SlotIter<'_>>; MAX_SEEDS] = [const { None }; MAX_SEEDS];
+            let mut stack_len = 0usize;
+            let mut overflow_iters: Vec<SlotIter<'_>> = Vec::new();
+            for (_, s) in &self.slots {
+                if !s.synced {
+                    continue;
+                }
+                let it = s.list.values().peekable();
+                if stack_len < MAX_SEEDS && overflow_iters.is_empty() {
+                    stack_iters[stack_len] = Some(it);
+                    stack_len += 1;
+                } else {
+                    if overflow_iters.is_empty() {
+                        overflow_iters.reserve(self.slots.len());
+                        for slot_it in &mut stack_iters[..stack_len] {
+                            if let Some(prev) = slot_it.take() {
+                                overflow_iters.push(prev);
+                            }
+                        }
+                        stack_len = 0;
+                    }
+                    overflow_iters.push(it);
+                }
+            }
             let mut merged: Vec<Arc<NodeRecord>> = Vec::with_capacity(self.view.len());
-            loop {
-                let mut best: Option<&Arc<NodeRecord>> = None;
-                for it in &mut iters {
-                    if let Some(&r) = it.peek() {
-                        match best {
-                            None => best = Some(r),
-                            Some(b) if r.id < b.id => best = Some(r),
-                            _ => {}
-                        }
-                    }
-                }
-                let Some(min_rec) = best else { break };
-                let min_id = min_rec.id.as_str();
-                let mut winner = min_rec;
-                for it in &mut iters {
-                    if let Some(&r) = it.peek()
-                        && r.id.as_str() == min_id
+            if overflow_iters.is_empty() {
+                let active = &mut stack_iters[..stack_len];
+                loop {
+                    if let Some(first_it) = active.first_mut().and_then(Option::as_mut)
+                        && let Some(&first_rec) = first_it.peek()
                     {
-                        let r = it.next().expect("peeked");
-                        if !Arc::ptr_eq(r, winner) && (r.incarnation, r.version) > (winner.incarnation, winner.version)
-                        {
-                            winner = r;
+                        let all_same = active[1..].iter_mut().all(|slot| {
+                            slot.as_mut().and_then(|it| it.peek().copied()).is_some_and(|r| Arc::ptr_eq(r, first_rec))
+                        });
+                        if all_same {
+                            for slot in active.iter_mut() {
+                                if let Some(it) = slot.as_mut() {
+                                    it.next();
+                                }
+                            }
+                            merged.push(first_rec.clone());
+                            continue;
                         }
                     }
+                    let mut best: Option<&Arc<NodeRecord>> = None;
+                    for slot in active.iter_mut() {
+                        if let Some(it) = slot.as_mut()
+                            && let Some(&r) = it.peek()
+                        {
+                            match best {
+                                None => best = Some(r),
+                                Some(b) if r.id < b.id => best = Some(r),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let Some(min_rec) = best else { break };
+                    let min_id = min_rec.id.as_str();
+                    let mut winner = min_rec;
+                    for slot in active.iter_mut() {
+                        if let Some(it) = slot.as_mut()
+                            && let Some(&r) = it.peek()
+                            && r.id.as_str() == min_id
+                        {
+                            let r = it.next().expect("peeked");
+                            if !Arc::ptr_eq(r, winner)
+                                && (r.incarnation, r.version) > (winner.incarnation, winner.version)
+                            {
+                                winner = r;
+                            }
+                        }
+                    }
+                    merged.push(winner.clone());
                 }
-                merged.push(winner.clone());
+            } else {
+                loop {
+                    let mut best: Option<&Arc<NodeRecord>> = None;
+                    for it in &mut overflow_iters {
+                        if let Some(&r) = it.peek() {
+                            match best {
+                                None => best = Some(r),
+                                Some(b) if r.id < b.id => best = Some(r),
+                                _ => {}
+                            }
+                        }
+                    }
+                    let Some(min_rec) = best else { break };
+                    let min_id = min_rec.id.as_str();
+                    let mut winner = min_rec;
+                    for it in &mut overflow_iters {
+                        if let Some(&r) = it.peek()
+                            && r.id.as_str() == min_id
+                        {
+                            let r = it.next().expect("peeked");
+                            if !Arc::ptr_eq(r, winner)
+                                && (r.incarnation, r.version) > (winner.incarnation, winner.version)
+                            {
+                                winner = r;
+                            }
+                        }
+                    }
+                    merged.push(winner.clone());
+                }
             }
             let same = merged.len() == self.view.len()
                 && merged.iter().zip(&self.view).all(|(a, b)| {

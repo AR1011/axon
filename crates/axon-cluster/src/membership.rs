@@ -14,7 +14,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::WeakCluster;
 use crate::discovery::{LEAVE_REASON, LIFECYCLE, NodeRecord, Snapshot};
-use crate::placement::{Candidates, Placement};
+use crate::placement::{AdmittedSet, Candidates, EMPTY_SCOPE_PREFIX, Placement, key_prefix_from};
 
 /// The reason a cached view is stale, until a discovery error takes its place.
 pub(crate) const CACHED: &str = "cached";
@@ -42,7 +42,9 @@ pub struct View {
     pub members: Vec<Member>,
     /// Verified peer principals learned from authenticated TLS handshakes, keyed by node id.
     /// Never populated from self-asserted discovery metadata.
-    pub(crate) principals: BTreeMap<String, PeerPrincipal>,
+    pub(crate) principals: Arc<BTreeMap<String, PeerPrincipal>>,
+    /// Generation of `Membership::verified_gen` when `principals` was last synced.
+    pub(crate) principals_gen: u64,
     /// Set while discovery is failing; the members are the last good snapshot.
     pub stale: Option<String>,
     /// Loaded from `ClusterConfig::view_store` at start, until the first live snapshot.
@@ -72,13 +74,22 @@ impl View {
     }
 }
 
+struct NodesInner {
+    cluster: WeakCluster,
+    placement: Placement,
+    cached: Mutex<(u64, Option<Arc<AdmittedSet>>)>,
+}
+
 /// The live set of the available nodes that carry every label a placement requires, from
 /// [`Cluster::nodes`](crate::Cluster::nodes). Each call reads the view as it is then and sends nothing. It holds the
 /// cluster weakly: once the cluster is gone the set is empty.
-#[derive(Clone, Debug)]
-pub struct Nodes {
-    cluster: WeakCluster,
-    placement: Placement,
+#[derive(Clone)]
+pub struct Nodes(Arc<NodesInner>);
+
+impl std::fmt::Debug for Nodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Nodes").field("placement", &self.0.placement).finish()
+    }
 }
 
 /// A node that joined or left a [`Nodes`] set.
@@ -99,16 +110,38 @@ pub enum NodeLifecycle {
 
 impl Nodes {
     pub(crate) fn new(cluster: WeakCluster, placement: &Placement) -> Self {
-        Self { cluster, placement: placement.clone() }
+        Self(Arc::new(NodesInner { cluster, placement: placement.clone(), cached: Mutex::new((0, None)) }))
     }
 
     fn view(&self) -> Option<Arc<View>> {
-        self.cluster.upgrade().map(|c| c.view())
+        self.0.cluster.upgrade().map(|c| c.view())
+    }
+
+    #[inline]
+    fn admitted_set(&self) -> Option<Arc<AdmittedSet>> {
+        let view = self.view()?;
+        let seq = view.sequence;
+        if seq != 0 {
+            let guard = self.0.cached.lock();
+            if guard.0 == seq
+                && let Some(ref set) = guard.1
+            {
+                return Some(set.clone());
+            }
+        }
+        let set = view.admitted_set_cached(&self.0.placement);
+        if seq != 0 {
+            let mut guard = self.0.cached.lock();
+            if guard.0 < seq {
+                *guard = (seq, Some(set.clone()));
+            }
+        }
+        Some(set)
     }
 
     /// The members, in id order.
     pub fn ids(&self) -> Vec<Arc<str>> {
-        self.view().map(|view| view.admitted_cached(&self.placement).to_vec()).unwrap_or_default()
+        self.admitted_set().map(|set| set.nodes.to_vec()).unwrap_or_default()
     }
 
     /// Reachable members matching this placement whose lifecycle is currently draining, in id order.
@@ -116,7 +149,7 @@ impl Nodes {
         let Some(view) = self.view() else { return Vec::new() };
         view.members
             .iter()
-            .filter(|m| m.reachable && m.record.draining() && self.placement.admits_in(&view, &m.record))
+            .filter(|m| m.reachable && m.record.draining() && self.0.placement.admits_in(&view, &m.record))
             .map(|m| Arc::<str>::from(m.record.id.as_str()))
             .collect()
     }
@@ -124,9 +157,8 @@ impl Nodes {
     /// The members ranked for `key` by rendezvous hashing, first choice first: the same on every node with the same
     /// view, and a member leaving moves only the keys it led.
     pub fn order(&self, key: &str) -> Vec<Arc<str>> {
-        let Some(view) = self.view() else { return Vec::new() };
-        let admitted = view.admitted_cached(&self.placement);
-        crate::placement::order_arcs(key, &admitted)
+        let Some(admitted) = self.admitted_set() else { return Vec::new() };
+        admitted.order_with_prefix(key_prefix_from(EMPTY_SCOPE_PREFIX, key))
     }
 
     /// `Joined` for each member now, in id order, then each change as the view moves: `Left` for each node gone, then
@@ -134,8 +166,8 @@ impl Nodes {
     /// always ends at the view's set. `None` once the cluster shuts down, and at once for a set made after that.
     pub fn changes(&self) -> NodeChanges {
         NodeChanges {
-            events: self.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
-            placement: self.placement.clone(),
+            events: self.0.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
+            placement: self.0.placement.clone(),
             reported: Vec::new(),
             pending: VecDeque::new(),
         }
@@ -146,9 +178,10 @@ impl Nodes {
     /// then transitions as the view changes. `None` once the cluster shuts down.
     pub fn lifecycle_changes(&self) -> NodeLifecycleChanges {
         NodeLifecycleChanges {
-            events: self.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
-            placement: self.placement.clone(),
-            reported: BTreeMap::new(),
+            events: self.0.cluster.upgrade().and_then(|c| c.0.engine.membership.subscribe_open()),
+            placement: self.0.placement.clone(),
+            reported: Vec::new(),
+            scratch: Vec::new(),
             pending: VecDeque::new(),
         }
     }
@@ -158,8 +191,9 @@ impl Nodes {
 pub struct NodeLifecycleChanges {
     events: Option<MembershipSubscription>,
     placement: Placement,
-    /// Reachable matching members reported so far: `true` = draining, `false` = active.
-    reported: BTreeMap<Arc<str>, bool>,
+    /// Reachable matching members reported so far, sorted by id: `true` = draining, `false` = active.
+    reported: Vec<(Arc<str>, bool)>,
+    scratch: Vec<(Arc<str>, bool)>,
     pending: VecDeque<NodeLifecycle>,
 }
 
@@ -169,41 +203,49 @@ impl NodeLifecycleChanges {
     }
 
     fn diff(&mut self, view: &View) {
-        let mut now: BTreeMap<Arc<str>, bool> = BTreeMap::new();
-        for m in &view.members {
-            if m.reachable && self.placement.admits_in(view, &m.record) {
-                now.insert(Arc::<str>::from(m.record.id.as_str()), m.record.draining());
-            }
-        }
         let mut draining = Vec::new();
         let mut joined = Vec::new();
-        for id in self.reported.keys() {
-            if !now.contains_key(id) {
-                self.pending.push_back(NodeLifecycle::Left(id.clone()));
+        let mut next = std::mem::take(&mut self.scratch);
+        next.clear();
+        let mut i = 0usize;
+        for m in &view.members {
+            if !m.reachable || !self.placement.admits_in(view, &m.record) {
+                continue;
+            }
+            let id_str = m.record.id.as_str();
+            let is_draining = m.record.draining();
+            while i < self.reported.len() && self.reported[i].0.as_ref() < id_str {
+                self.pending.push_back(NodeLifecycle::Left(self.reported[i].0.clone()));
+                i += 1;
+            }
+            if i < self.reported.len() && self.reported[i].0.as_ref() == id_str {
+                let (arc_id, was_draining) = (self.reported[i].0.clone(), self.reported[i].1);
+                i += 1;
+                if was_draining != is_draining {
+                    if is_draining {
+                        draining.push(arc_id.clone());
+                    } else {
+                        joined.push(arc_id.clone());
+                    }
+                }
+                next.push((arc_id, is_draining));
+            } else {
+                let arc_id: Arc<str> = Arc::from(id_str);
+                if is_draining {
+                    draining.push(arc_id.clone());
+                } else {
+                    joined.push(arc_id.clone());
+                }
+                next.push((arc_id, is_draining));
             }
         }
-        for (id, &is_draining) in &now {
-            match self.reported.get(id) {
-                None => {
-                    if is_draining {
-                        draining.push(id.clone());
-                    } else {
-                        joined.push(id.clone());
-                    }
-                }
-                Some(&was_draining) if was_draining != is_draining => {
-                    if is_draining {
-                        draining.push(id.clone());
-                    } else {
-                        joined.push(id.clone());
-                    }
-                }
-                Some(_) => {}
-            }
+        while i < self.reported.len() {
+            self.pending.push_back(NodeLifecycle::Left(self.reported[i].0.clone()));
+            i += 1;
         }
         self.pending.extend(draining.into_iter().map(NodeLifecycle::Draining));
         self.pending.extend(joined.into_iter().map(NodeLifecycle::Joined));
-        self.reported = now;
+        self.scratch = std::mem::replace(&mut self.reported, next);
     }
 }
 
@@ -347,6 +389,8 @@ pub(crate) struct Membership {
     verified: Mutex<BTreeMap<String, (u128, PeerPrincipal)>>,
     /// This node's own verified TLS principal, applied automatically to its own member entry.
     local_principal: Mutex<Option<(String, PeerPrincipal)>>,
+    /// Monotonic generation bumped on every update to `verified` or `local_principal`.
+    verified_gen: AtomicU64,
     /// Taken when the cluster closes, which ends every subscription.
     events: Mutex<Option<broadcast::Sender<MembershipEvent>>>,
     pub churn: Churn,
@@ -407,6 +451,7 @@ impl Membership {
             view: Mutex::default(),
             verified: Mutex::default(),
             local_principal: Mutex::default(),
+            verified_gen: AtomicU64::new(0),
             events,
             churn: Churn::default(),
         })
@@ -436,16 +481,19 @@ impl Membership {
         self.events.lock().take();
     }
 
-    fn send(&self, event: MembershipEvent) {
-        if let Some(events) = &*self.events.lock() {
-            let _ = events.send(event);
-        }
+    #[inline]
+    fn has_subscribers(&self) -> bool {
+        self.events.lock().as_ref().is_some_and(|events| events.receiver_count() > 0)
     }
 
     fn publish(&self, current: &mut Arc<View>, mut next: View, event: impl FnOnce(Arc<View>) -> MembershipEvent) {
         next.sequence = current.sequence + 1;
         *current = Arc::new(next);
-        self.send(event(current.clone()));
+        if let Some(events) = &*self.events.lock()
+            && events.receiver_count() > 0
+        {
+            let _ = events.send(event(current.clone()));
+        }
     }
 
     /// `nodes` must be validated, sorted and free of duplicate ids.
@@ -456,9 +504,11 @@ impl Membership {
         let mut members = Vec::with_capacity(snapshot.nodes.len());
         let old = &current.members;
         let mut oi = 0usize;
+        let mut structural = false;
         for record in snapshot.nodes {
             while oi < old.len() && old[oi].record.id < record.id {
                 left.push(MemberChange::Left(old[oi].record.clone()));
+                structural = true;
                 oi += 1;
             }
             let previous = if oi < old.len() && old[oi].record.id == record.id {
@@ -470,11 +520,15 @@ impl Membership {
             };
             let same_boot = previous.is_some_and(|p| p.record.incarnation == record.incarnation);
             match previous {
-                None => changes.push(MemberChange::Joined(record.clone())),
-                Some(p) if !same_boot => {
-                    changes.push(MemberChange::Replaced { previous: p.record.clone(), current: record.clone() })
+                None => {
+                    changes.push(MemberChange::Joined(record.clone()));
+                    structural = true;
                 }
-                Some(p) if p.record != record => {
+                Some(p) if !same_boot => {
+                    changes.push(MemberChange::Replaced { previous: p.record.clone(), current: record.clone() });
+                    structural = true;
+                }
+                Some(p) if p.record.address != record.address || p.record.metadata != record.metadata => {
                     changes.push(MemberChange::Updated { previous: p.record.clone(), current: record.clone() })
                 }
                 Some(_) => {}
@@ -483,6 +537,7 @@ impl Membership {
         }
         while oi < old.len() {
             left.push(MemberChange::Left(old[oi].record.clone()));
+            structural = true;
             oi += 1;
         }
         changes.extend(left);
@@ -495,28 +550,82 @@ impl Membership {
             };
         }
         let changes: Arc<[MemberChange]> = changes.into();
-        let mut principals = BTreeMap::new();
+        let vgen = self.verified_gen.load(std::sync::atomic::Ordering::Acquire);
+        let (principals, principals_changed) = if (vgen == 0 && current.principals.is_empty())
+            || (vgen == current.principals_gen && !structural)
         {
+            (current.principals.clone(), false)
+        } else {
             let verified = self.verified.lock();
             let local = self.local_principal.lock();
-            for m in &members {
-                if let Some((local_id, local_p)) = local.as_ref()
-                    && *local_id == m.record.id
-                {
-                    principals.insert(m.record.id.clone(), local_p.clone());
-                } else if let Some((inc, p)) = verified.get(&m.record.id)
-                    && (*inc == 0 || m.record.incarnation == 0 || *inc == m.record.incarnation)
-                {
-                    principals.insert(m.record.id.clone(), p.clone());
+            if verified.is_empty() && local.is_none() {
+                let changed = !current.principals.is_empty();
+                (if changed { Arc::default() } else { current.principals.clone() }, changed)
+            } else if vgen == current.principals_gen {
+                // Only `Joined`, `Left`, and `Replaced` members can affect the principal map.
+                let mut updated: Option<BTreeMap<String, PeerPrincipal>> = None;
+                let desired_for = |id: &str, inc: u128| -> Option<&PeerPrincipal> {
+                    if let Some((local_id, local_p)) = local.as_ref()
+                        && *local_id == id
+                    {
+                        return Some(local_p);
+                    }
+                    verified.get(id).filter(|(v_inc, _)| *v_inc == 0 || inc == 0 || *v_inc == inc).map(|(_, p)| p)
+                };
+                for change in changes.iter() {
+                    match change {
+                        MemberChange::Left(rec) => {
+                            let has = updated
+                                .as_ref()
+                                .map_or_else(|| current.principals.contains_key(&rec.id), |m| m.contains_key(&rec.id));
+                            if has {
+                                updated.get_or_insert_with(|| (*current.principals).clone()).remove(&rec.id);
+                            }
+                        }
+                        MemberChange::Joined(rec) | MemberChange::Replaced { current: rec, .. } => {
+                            let want = desired_for(&rec.id, rec.incarnation);
+                            let cur =
+                                updated.as_ref().map_or_else(|| current.principals.get(&rec.id), |m| m.get(&rec.id));
+                            if cur != want {
+                                let map = updated.get_or_insert_with(|| (*current.principals).clone());
+                                match want {
+                                    Some(p) => {
+                                        map.insert(rec.id.clone(), p.clone());
+                                    }
+                                    None => {
+                                        map.remove(&rec.id);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                match updated {
+                    Some(map) => (Arc::new(map), true),
+                    None => (current.principals.clone(), false),
+                }
+            } else {
+                let mut principals = BTreeMap::new();
+                for m in &members {
+                    if let Some((local_id, local_p)) = local.as_ref()
+                        && *local_id == m.record.id
+                    {
+                        principals.insert(m.record.id.clone(), local_p.clone());
+                    } else if let Some((inc, p)) = verified.get(&m.record.id)
+                        && (*inc == 0 || m.record.incarnation == 0 || *inc == m.record.incarnation)
+                    {
+                        principals.insert(m.record.id.clone(), p.clone());
+                    }
+                }
+                let changed = *current.principals != principals;
+                (if changed { Arc::new(principals) } else { current.principals.clone() }, changed)
             }
-        }
-        if !changes.is_empty()
-            || current.stale.is_some()
-            || current.revision != snapshot.revision
-            || current.principals != principals
+        };
+        if !changes.is_empty() || current.stale.is_some() || current.revision != snapshot.revision || principals_changed
         {
-            let next = View { revision: snapshot.revision, members, principals, ..View::default() };
+            let next =
+                View { revision: snapshot.revision, members, principals, principals_gen: vgen, ..View::default() };
             let event_changes = changes.clone();
             self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: event_changes });
         }
@@ -527,7 +636,7 @@ impl Membership {
     /// No-op when `principal` is `None` and nothing is recorded, keeping plaintext views untouched.
     pub fn set_principal(&self, id: &str, incarnation: u128, principal: Option<&PeerPrincipal>) {
         let Some(principal) = principal else { return };
-        {
+        let vgen = {
             let mut verified = self.verified.lock();
             if verified.get(id).is_some_and(|(inc, p)| *inc == incarnation && p == principal)
                 && self.view.lock().principals.get(id) == Some(principal)
@@ -538,7 +647,8 @@ impl Membership {
                 verified.pop_first();
             }
             verified.insert(id.to_owned(), (incarnation, principal.clone()));
-        }
+            self.verified_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+        };
         let mut current = self.view.lock();
         let Ok(i) = current.index(id) else { return };
         let rec_inc = current.members[i].record.incarnation;
@@ -548,30 +658,66 @@ impl Membership {
         if current.principals.get(id) == Some(principal) {
             return;
         }
+        if !self.has_subscribers()
+            && let Some(view) = Arc::get_mut(&mut *current)
+        {
+            Arc::make_mut(&mut view.principals).insert(id.to_owned(), principal.clone());
+            if view.principals_gen + 1 == vgen {
+                view.principals_gen = vgen;
+            }
+            view.sequence += 1;
+            view.candidates = Candidates::default();
+            return;
+        }
         let mut next = View::clone(&current);
-        next.principals.insert(id.to_owned(), principal.clone());
+        Arc::make_mut(&mut next.principals).insert(id.to_owned(), principal.clone());
+        if next.principals_gen + 1 == vgen {
+            next.principals_gen = vgen;
+        }
         self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: Arc::from([]) });
     }
 
     /// Records this node's own verified TLS principal (at start or after `set_tls`).
     pub fn set_local_principal(&self, id: &str, principal: Option<PeerPrincipal>) {
-        {
+        let vgen = {
             let mut local = self.local_principal.lock();
             *local = principal.as_ref().map(|p| (id.to_owned(), p.clone()));
-        }
+            self.verified_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+        };
         let mut current = self.view.lock();
         let Ok(_) = current.index(id) else { return };
         if current.principals.get(id) == principal.as_ref() {
             return;
         }
+        if !self.has_subscribers()
+            && let Some(view) = Arc::get_mut(&mut *current)
+        {
+            match principal {
+                Some(p) => {
+                    Arc::make_mut(&mut view.principals).insert(id.to_owned(), p);
+                }
+                None => {
+                    Arc::make_mut(&mut view.principals).remove(id);
+                }
+            }
+            if view.principals_gen + 1 == vgen {
+                view.principals_gen = vgen;
+            }
+            view.sequence += 1;
+            view.candidates = Candidates::default();
+            return;
+        }
         let mut next = View::clone(&current);
         match principal {
             Some(p) => {
-                next.principals.insert(id.to_owned(), p);
+                Arc::make_mut(&mut next.principals).insert(id.to_owned(), p);
             }
             None => {
-                next.principals.remove(id);
+                Arc::make_mut(&mut next.principals).remove(id);
             }
+        }
+        if next.principals_gen + 1 == vgen {
+            next.principals_gen = vgen;
         }
         self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: Arc::from([]) });
     }
@@ -583,15 +729,29 @@ impl Membership {
         if member.reachable == reachable || member.record.incarnation != incarnation {
             return;
         }
+        if !reachable {
+            self.churn.unreachable.fetch_add(1, Relaxed);
+        }
+        let has_subs = self.has_subscribers();
+        if !has_subs && let Some(view) = Arc::get_mut(&mut *current) {
+            view.members[i].reachable = reachable;
+            view.sequence += 1;
+            view.candidates = Candidates::default();
+            return;
+        }
         let mut next = View::clone(&current);
         next.members[i].reachable = reachable;
-        let change = if reachable {
-            MemberChange::Reachable(id.to_owned())
+        if has_subs {
+            let change = if reachable {
+                MemberChange::Reachable(id.to_owned())
+            } else {
+                MemberChange::Unreachable(id.to_owned())
+            };
+            self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: vec![change].into() });
         } else {
-            self.churn.unreachable.fetch_add(1, Relaxed);
-            MemberChange::Unreachable(id.to_owned())
-        };
-        self.publish(&mut current, next, |view| MembershipEvent::Changes { view, changes: vec![change].into() });
+            next.sequence = current.sequence + 1;
+            *current = Arc::new(next);
+        }
     }
 
     /// Keeps the last good members, marked stale. Repeats of the same error are not re-announced.

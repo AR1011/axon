@@ -1,7 +1,5 @@
 //! The frames stream nodes exchange. Decoding is bounds-checked: bodies come from peers.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -83,8 +81,10 @@ fn put_str(out: &mut Vec<u8>, text: &str) {
 
 #[inline]
 fn put_cursor(out: &mut Vec<u8>, cursor: Cursor) {
-    put_u64(out, cursor.generation);
-    put_u64(out, cursor.sequence);
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&cursor.generation.to_be_bytes());
+    buf[8..16].copy_from_slice(&cursor.sequence.to_be_bytes());
+    out.extend_from_slice(&buf);
 }
 
 struct Reader<'a> {
@@ -161,54 +161,85 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Per-frame zero-allocation direct-mapped namespace hash cache: reuses the pre-hashed namespace state
-/// so repeated namespaces in a frame avoid redundant SipHash work and drop glue.
+#[inline]
+fn key_slot(ns: &[u8], name: &[u8], mask: usize) -> usize {
+    let mut h = ((ns.len() as u32) << 8) ^ (name.len() as u32);
+    if let Some(&b) = name.last() {
+        h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+    }
+    if name.len() >= 2 {
+        h = h.wrapping_mul(31).wrapping_add(u32::from(name[name.len() - 2]));
+    }
+    if name.len() >= 3 {
+        h = h.wrapping_mul(31).wrapping_add(u32::from(name[name.len() - 3]));
+    }
+    if let Some(&b) = ns.last() {
+        h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+    }
+    ((h.wrapping_mul(0x9e37_79b1)) >> 25) as usize & mask
+}
+
+/// Per-frame compact namespace hash + key dedup cache for `decode_interest`.
 struct NsCache {
-    state: &'static RandomState,
-    entries: [Option<([u8; 32], u8, DefaultHasher)>; 16],
+    ns_entries: [([u8; 24], u8, u64); 8],
+    ns_len: usize,
+    /// Direct-mapped index into `wants` (offset +2; 0 = whole.0, 1 = whole.1, u16::MAX = empty).
+    key_slots: [u16; 64],
 }
 
 impl NsCache {
     #[inline]
     fn new() -> Self {
-        Self { state: StreamKey::hash_state(), entries: [const { None }; 16] }
+        Self { ns_entries: [([0u8; 24], 0, 0); 8], ns_len: 0, key_slots: [u16::MAX; 64] }
     }
 
     #[inline]
-    fn slot(ns: &[u8]) -> usize {
-        let mut h = ns.len();
-        if let Some(&b) = ns.first() {
-            h ^= usize::from(b).wrapping_mul(13);
+    fn get_ns_acc(&mut self, ns_raw: &[u8]) -> Option<u64> {
+        for &(ref buf, len, acc) in &self.ns_entries[..self.ns_len] {
+            if &buf[..usize::from(len)] == ns_raw {
+                return Some(acc);
+            }
         }
-        if let Some(&b) = ns.last() {
-            h ^= usize::from(b).wrapping_mul(31);
+        let _ = std::str::from_utf8(ns_raw).ok()?;
+        let acc = StreamKey::hash_ns(ns_raw);
+        if ns_raw.len() <= 24 && self.ns_len < self.ns_entries.len() {
+            let mut buf = [0u8; 24];
+            buf[..ns_raw.len()].copy_from_slice(ns_raw);
+            self.ns_entries[self.ns_len] = (buf, ns_raw.len() as u8, acc);
+            self.ns_len += 1;
         }
-        h & 15
+        Some(acc)
     }
 
     #[inline]
-    fn get_key(&mut self, r: &mut Reader<'_>) -> Option<StreamKey> {
+    fn get_key_with_dedup(
+        &mut self,
+        r: &mut Reader<'_>,
+        whole: &Option<(Option<StreamKey>, Option<StreamKey>)>,
+        wants: &[Want],
+        register_id: Option<u16>,
+    ) -> Option<StreamKey> {
         let ns_raw = r.get_str_bytes()?;
         let name_raw = r.get_str_bytes()?;
-        self.make_key(ns_raw, name_raw)
-    }
-
-    #[inline]
-    fn make_key(&mut self, ns_raw: &[u8], name_raw: &[u8]) -> Option<StreamKey> {
-        let idx = Self::slot(ns_raw);
-        if let Some((buf, len, hasher)) = &self.entries[idx]
-            && &buf[..usize::from(*len)] == ns_raw
-        {
-            return StreamKey::from_raw_hashed(ns_raw, name_raw, hasher);
+        let slot = key_slot(ns_raw, name_raw, 63);
+        let prev = self.key_slots[slot];
+        if prev != u16::MAX {
+            let existing: Option<&StreamKey> = match prev {
+                0 => whole.as_ref().and_then(|(from, _)| from.as_ref()),
+                1 => whole.as_ref().and_then(|(_, to)| to.as_ref()),
+                idx => wants.get((idx - 2) as usize).map(|w| &w.key),
+            };
+            if let Some(cached) = existing
+                && cached.namespace().as_bytes() == ns_raw
+                && cached.name().as_bytes() == name_raw
+            {
+                return Some(cached.clone());
+            }
         }
-        let ns_str = std::str::from_utf8(ns_raw).ok()?;
-        let mut new_hasher = self.state.build_hasher();
-        ns_str.hash(&mut new_hasher);
-        let key = StreamKey::from_raw_hashed(ns_raw, name_raw, &new_hasher)?;
-        if ns_raw.len() <= 32 {
-            let mut buf = [0u8; 32];
-            buf[..ns_raw.len()].copy_from_slice(ns_raw);
-            self.entries[idx] = Some((buf, ns_raw.len() as u8, new_hasher));
+        let acc = self.get_ns_acc(ns_raw)?;
+        let key = StreamKey::from_raw_hashed(ns_raw, name_raw, acc)?;
+        if let Some(id) = register_id {
+            self.key_slots[slot] = id;
         }
         Some(key)
     }
@@ -216,41 +247,22 @@ impl NsCache {
 
 /// Zero-drop per-frame key/namespace index table referencing already-decoded push items.
 struct PushKeyIndex {
-    state: &'static RandomState,
-    key_slots: [u16; 128],
-    ns_slots: [Option<(u16, DefaultHasher)>; 8],
+    key_slots: [u16; 64],
+    ns_slots: [(u16, u64); 8],
     ns_len: usize,
 }
 
 impl PushKeyIndex {
     #[inline]
     fn new() -> Self {
-        Self { state: StreamKey::hash_state(), key_slots: [u16::MAX; 128], ns_slots: [const { None }; 8], ns_len: 0 }
-    }
-
-    #[inline]
-    fn slot(ns: &[u8], name: &[u8]) -> usize {
-        let mut h = ((ns.len() as u32) << 8) ^ (name.len() as u32);
-        if let Some(&b) = name.last() {
-            h = h.wrapping_mul(31).wrapping_add(u32::from(b));
-        }
-        if name.len() >= 2 {
-            h = h.wrapping_mul(31).wrapping_add(u32::from(name[name.len() - 2]));
-        }
-        if name.len() >= 3 {
-            h = h.wrapping_mul(31).wrapping_add(u32::from(name[name.len() - 3]));
-        }
-        if let Some(&b) = ns.last() {
-            h = h.wrapping_mul(31).wrapping_add(u32::from(b));
-        }
-        ((h.wrapping_mul(0x9e37_79b1)) >> 25) as usize
+        Self { key_slots: [u16::MAX; 64], ns_slots: [(0, 0); 8], ns_len: 0 }
     }
 
     #[inline]
     fn get_key(&mut self, r: &mut Reader<'_>, items: &[(StreamKey, u32, Item)]) -> Option<StreamKey> {
         let ns_raw = r.get_str_bytes()?;
         let name_raw = r.get_str_bytes()?;
-        let idx = Self::slot(ns_raw, name_raw);
+        let idx = key_slot(ns_raw, name_raw, 63);
         let prev = self.key_slots[idx] as usize;
         if let Some((cached, _, _)) = items.get(prev)
             && cached.namespace().as_bytes() == ns_raw
@@ -259,24 +271,22 @@ impl PushKeyIndex {
             return Some(cached.clone());
         }
         let next_idx = items.len();
-        for slot in &self.ns_slots[..self.ns_len] {
-            let Some((item_idx, hasher)) = slot else { continue };
-            if items[*item_idx as usize].0.namespace().as_bytes() == ns_raw {
-                let key = StreamKey::from_raw_hashed(ns_raw, name_raw, hasher)?;
+        for &(item_idx, acc) in &self.ns_slots[..self.ns_len] {
+            if items[item_idx as usize].0.namespace().as_bytes() == ns_raw {
+                let key = StreamKey::from_raw_hashed(ns_raw, name_raw, acc)?;
                 if next_idx < usize::from(u16::MAX) {
                     self.key_slots[idx] = next_idx as u16;
                 }
                 return Some(key);
             }
         }
-        let ns_str = std::str::from_utf8(ns_raw).ok()?;
-        let mut hasher = self.state.build_hasher();
-        ns_str.hash(&mut hasher);
-        let key = StreamKey::from_raw_hashed(ns_raw, name_raw, &hasher)?;
+        let _ = std::str::from_utf8(ns_raw).ok()?;
+        let acc = StreamKey::hash_ns(ns_raw);
+        let key = StreamKey::from_raw_hashed(ns_raw, name_raw, acc)?;
         if next_idx < usize::from(u16::MAX) {
             self.key_slots[idx] = next_idx as u16;
             if self.ns_len < self.ns_slots.len() {
-                self.ns_slots[self.ns_len] = Some((next_idx as u16, hasher));
+                self.ns_slots[self.ns_len] = (next_idx as u16, acc);
                 self.ns_len += 1;
             }
         }
@@ -284,33 +294,49 @@ impl PushKeyIndex {
     }
 }
 
-/// Small per-frame string cache for repeated node names in path tables.
+/// Small open-addressed per-frame string cache for repeated node names in path tables.
 struct StrCache {
-    entries: [Option<Arc<str>>; 8],
+    entries: [Option<Arc<str>>; 16],
     len: usize,
 }
 
 impl StrCache {
     fn new() -> Self {
-        Self { entries: [const { None }; 8], len: 0 }
+        Self { entries: [const { None }; 16], len: 0 }
+    }
+
+    #[inline]
+    fn slot(raw: &[u8]) -> usize {
+        let mut h = raw.len();
+        if let Some(&b) = raw.first() {
+            h ^= usize::from(b).wrapping_mul(13);
+        }
+        if let Some(&b) = raw.last() {
+            h ^= usize::from(b).wrapping_mul(31);
+        }
+        h & 15
     }
 
     #[inline]
     fn get_str(&mut self, r: &mut Reader<'_>) -> Option<Arc<str>> {
         let raw = r.get_str_bytes()?;
-        for slot in &self.entries[..self.len] {
-            if let Some(s) = slot
-                && s.as_bytes() == raw
-            {
-                return Some(s.clone());
+        let start = Self::slot(raw);
+        for step in 0..16 {
+            let idx = (start + step) & 15;
+            match &self.entries[idx] {
+                Some(s) if s.as_bytes() == raw => return Some(s.clone()),
+                Some(_) => continue,
+                None => {
+                    let s: Arc<str> = std::str::from_utf8(raw).ok()?.into();
+                    if self.len < 14 {
+                        self.entries[idx] = Some(s.clone());
+                        self.len += 1;
+                    }
+                    return Some(s);
+                }
             }
         }
-        let s: Arc<str> = std::str::from_utf8(raw).ok()?.into();
-        if self.len < self.entries.len() {
-            self.entries[self.len] = Some(s.clone());
-            self.len += 1;
-        }
-        Some(s)
+        std::str::from_utf8(raw).ok().map(Arc::from)
     }
 }
 
@@ -378,17 +404,22 @@ pub fn decode_interest(body: &mut Bytes) -> Option<Interest> {
         return None;
     }
     let mut ns_cache = NsCache::new();
-    let whole = if flags & 1 != 0 {
-        let from = if flags & 2 != 0 { Some(ns_cache.get_key(&mut r)?) } else { None };
-        let to = if flags & 4 != 0 { Some(ns_cache.get_key(&mut r)?) } else { None };
-        Some((from, to))
-    } else {
-        None
-    };
+    let mut whole: Option<(Option<StreamKey>, Option<StreamKey>)> = None;
+    if flags & 1 != 0 {
+        let from = if flags & 2 != 0 { Some(ns_cache.get_key_with_dedup(&mut r, &whole, &[], Some(0))?) } else { None };
+        whole = Some((from, None));
+        if flags & 4 != 0 {
+            let to = ns_cache.get_key_with_dedup(&mut r, &whole, &[], Some(1))?;
+            if let Some((_, slot_to)) = &mut whole {
+                *slot_to = Some(to);
+            }
+        }
+    }
     let count = r.get_u32()? as usize;
     let mut wants = Vec::with_capacity(count.min(4096).min(r.remaining() / 9));
-    for _ in 0..count {
-        let key = ns_cache.get_key(&mut r)?;
+    for i in 0..count {
+        let reg = (i + 2 < usize::from(u16::MAX)).then_some((i + 2) as u16);
+        let key = ns_cache.get_key_with_dedup(&mut r, &whole, &wants, reg)?;
         let (epoch, start) = (r.get_u32()?, r.get_u8()?);
         let snapshot = start & 0x80 != 0;
         let start = match start & 0x7f {
@@ -402,7 +433,7 @@ pub fn decode_interest(body: &mut Bytes) -> Option<Interest> {
     let count = r.get_u32()? as usize;
     let mut drops = Vec::with_capacity(count.min(4096).min(r.remaining() / 4));
     for _ in 0..count {
-        drops.push(ns_cache.get_key(&mut r)?);
+        drops.push(ns_cache.get_key_with_dedup(&mut r, &whole, &wants, None)?);
     }
     let consumed = orig_len - r.remaining();
     body.advance(consumed);
@@ -420,7 +451,7 @@ pub fn encode_answers(answers: &[Answer]) -> Bytes {
     let mut inline_len = 0usize;
     let mut extra_paths: Vec<(&[Arc<str>], bool)> = Vec::new();
     let mut paths_bytes = 0usize;
-    let mut inline_idx = [0u16; 512];
+    let mut inline_idx = [0u16; 64];
     let mut extra_idx: Vec<u16> =
         if answers.len() > inline_idx.len() { Vec::with_capacity(answers.len()) } else { Vec::new() };
     for (i, answer) in answers.iter().enumerate() {
@@ -459,8 +490,8 @@ pub fn encode_answers(answers: &[Answer]) -> Bytes {
     }
     let indices: &[u16] = if answers.len() <= inline_idx.len() { &inline_idx[..answers.len()] } else { &extra_idx };
     for (answer, &index) in answers.iter().zip(indices) {
-        out.push(answer.status as u8);
-        put_u16(&mut out, index);
+        let [hi, lo] = index.to_be_bytes();
+        out.extend_from_slice(&[answer.status as u8, hi, lo]);
     }
     Bytes::from(out)
 }
@@ -503,8 +534,45 @@ pub fn decode_answers(body: &mut Bytes) -> Option<Vec<Answer>> {
     let orig_len = body.len();
     let mut r = Reader::new(body);
     let path_count = r.get_u16()? as usize;
-    let mut paths = Vec::with_capacity(path_count.min(r.remaining()));
     let mut str_cache = StrCache::new();
+    if path_count <= 16 {
+        let mut paths: [Option<(Vec<Arc<str>>, bool)>; 16] = [const { None }; 16];
+        for slot in &mut paths[..path_count] {
+            *slot = Some(get_path(&mut r, Some(&mut str_cache))?);
+        }
+        let (chunks, rem) = r.buf.as_chunks::<3>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let mut uses = [0u32; 16];
+        for &[status, hi, lo] in chunks {
+            if (status as usize) >= STATUS.len() {
+                return None;
+            }
+            let index = u16::from_be_bytes([hi, lo]) as usize;
+            if index >= path_count {
+                return None;
+            }
+            uses[index] += 1;
+        }
+        let mut answers = Vec::with_capacity(chunks.len());
+        for &[status, hi, lo] in chunks {
+            let status = STATUS[status as usize];
+            let index = u16::from_be_bytes([hi, lo]) as usize;
+            uses[index] -= 1;
+            let (path, origin) = if uses[index] == 0 {
+                paths[index].take().expect("last use takes path")
+            } else {
+                let (path_ref, origin) = paths[index].as_ref().expect("path present");
+                let path = if path_ref.is_empty() { Vec::new() } else { path_ref.clone() };
+                (path, *origin)
+            };
+            answers.push(Answer { status, path, origin });
+        }
+        body.advance(orig_len);
+        return Some(answers);
+    }
+    let mut paths = Vec::with_capacity(path_count.min(r.remaining()));
     for _ in 0..path_count {
         paths.push(get_path(&mut r, Some(&mut str_cache))?);
     }
@@ -617,10 +685,21 @@ fn get_records(r: &mut Reader<'_>) -> Option<(Arc<[Payload]>, usize, usize)> {
     }
     let slice = r.buf;
     let mut end = 0usize;
-    for _ in 0..n {
-        let len_bytes: [u8; 4] = slice.get(end..end + 4)?.try_into().ok()?;
-        let len = u32::from_be_bytes(len_bytes) as usize;
-        end = end.checked_add(4 + len).filter(|&next| next <= slice.len())?;
+    let mut inline_lens = [0u32; 16];
+    let use_inline = n <= inline_lens.len();
+    if use_inline {
+        for slot in &mut inline_lens[..n] {
+            let len_bytes: [u8; 4] = slice.get(end..end + 4)?.try_into().ok()?;
+            let len = u32::from_be_bytes(len_bytes);
+            *slot = len;
+            end = end.checked_add(4 + len as usize).filter(|&next| next <= slice.len())?;
+        }
+    } else {
+        for _ in 0..n {
+            let len_bytes: [u8; 4] = slice.get(end..end + 4)?.try_into().ok()?;
+            let len = u32::from_be_bytes(len_bytes);
+            end = end.checked_add(4 + len as usize).filter(|&next| next <= slice.len())?;
+        }
     }
     r.buf = &slice[end..];
     let payload_bytes = end - 4 * n;
@@ -634,8 +713,13 @@ fn get_records(r: &mut Reader<'_>) -> Option<(Arc<[Payload]>, usize, usize)> {
     let mut block = Some(block);
     let records: Arc<[Payload]> = (0..n)
         .map(|i| {
-            let len = u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]) as usize;
-            off += 4 + len;
+            let len = if use_inline {
+                inline_lens[i] as usize
+            } else {
+                let l = u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]) as usize;
+                off += 4 + l;
+                l
+            };
             if i + 1 == n {
                 let mut last = block.take().expect("last record consumes block");
                 last.advance(4);

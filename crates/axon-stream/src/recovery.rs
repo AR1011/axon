@@ -2,7 +2,6 @@
 //! one adapter, [`MemoryStore`], is a bounded ring.
 
 use std::borrow::Borrow;
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -89,14 +88,34 @@ impl StreamKey {
 
     pub fn new(namespace: impl Into<Arc<str>>, name: impl Into<Arc<str>>) -> Self {
         let (ns, name) = (namespace.into(), name.into());
-        let hash = Self::hash_state().hash_one((&*ns, &*name));
+        let ns_acc = Self::hash_ns(ns.as_bytes());
+        let hash = Self::finish_key_hash(ns_acc, name.as_bytes());
         let text = Self::join_strs(&ns, &name);
         Self { text, ns_len: ns.len(), hash }
     }
 
-    /// Builds a key from raw wire bytes whose namespace prefix was already fed into `ns_hasher`.
+    /// Pre-hashes a namespace byte slice with the process-local keyed fast hasher.
     #[inline]
-    pub(crate) fn from_raw_hashed(ns_raw: &[u8], name_raw: &[u8], ns_hasher: &DefaultHasher) -> Option<Self> {
+    pub(crate) fn hash_ns(ns_raw: &[u8]) -> u64 {
+        let mut h = FastKeyBuildHasher::get().build_hasher();
+        h.write(ns_raw);
+        h.write_usize(ns_raw.len());
+        h.acc
+    }
+
+    /// Finishes hashing a `(namespace, name)` pair from a pre-hashed namespace accumulator.
+    #[inline]
+    pub(crate) fn finish_key_hash(ns_acc: u64, name_raw: &[u8]) -> u64 {
+        let bh = FastKeyBuildHasher::get();
+        let mut h = FastKeyHasher { acc: ns_acc, k0: bh.k0, k1: bh.k1 };
+        h.write(name_raw);
+        h.write_usize(name_raw.len());
+        h.finish()
+    }
+
+    /// Builds a key from raw wire bytes whose namespace prefix was already fed into `hash_ns`.
+    #[inline]
+    pub(crate) fn from_raw_hashed(ns_raw: &[u8], name_raw: &[u8], ns_acc: u64) -> Option<Self> {
         let ns_len = ns_raw.len();
         let total = ns_len + name_raw.len();
         if total <= 64 {
@@ -107,9 +126,8 @@ impl StreamKey {
             if !text_str.is_char_boundary(ns_len) {
                 return None;
             }
-            let mut hasher = ns_hasher.clone();
-            text_str[ns_len..].hash(&mut hasher);
-            return Some(Self { text: Arc::from(text_str), ns_len, hash: hasher.finish() });
+            let hash = Self::finish_key_hash(ns_acc, name_raw);
+            return Some(Self { text: Arc::from(text_str), ns_len, hash });
         }
         if total <= 256 {
             let mut buf = [0u8; 256];
@@ -119,18 +137,16 @@ impl StreamKey {
             if !text_str.is_char_boundary(ns_len) {
                 return None;
             }
-            let mut hasher = ns_hasher.clone();
-            text_str[ns_len..].hash(&mut hasher);
-            return Some(Self { text: Arc::from(text_str), ns_len, hash: hasher.finish() });
+            let hash = Self::finish_key_hash(ns_acc, name_raw);
+            return Some(Self { text: Arc::from(text_str), ns_len, hash });
         }
         let ns_str = std::str::from_utf8(ns_raw).ok()?;
         let name_str = std::str::from_utf8(name_raw).ok()?;
-        let mut hasher = ns_hasher.clone();
-        name_str.hash(&mut hasher);
+        let hash = Self::finish_key_hash(ns_acc, name_raw);
         let mut s = String::with_capacity(total);
         s.push_str(ns_str);
         s.push_str(name_str);
-        Some(Self { text: Arc::from(s), ns_len, hash: hasher.finish() })
+        Some(Self { text: Arc::from(s), ns_len, hash })
     }
 
     #[inline]

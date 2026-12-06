@@ -89,9 +89,64 @@ impl Frame {
 
 /// Compresses `payload` once, for frames that set [`Frame::packed`] to zstd.
 pub fn pack(payload: &[u8], zstd_level: i32) -> std::io::Result<Bytes> {
-    let mut out = (payload.len() as u32).to_be_bytes().to_vec();
-    out.extend_from_slice(&zstd::bulk::compress(payload, zstd_level)?);
-    Ok(out.into())
+    use std::cell::RefCell;
+
+    struct PackScratch {
+        level: i32,
+        zstd: zstd::bulk::Compressor<'static>,
+        buf: Vec<u8>,
+    }
+
+    thread_local! {
+        static PACK: RefCell<Option<PackScratch>> = const { RefCell::new(None) };
+    }
+
+    let bound = payload.len().saturating_add(payload.len() >> 7).saturating_add(128);
+    let write_direct = |zstd: &mut zstd::bulk::Compressor<'static>, scratch: &mut Vec<u8>| -> std::io::Result<Bytes> {
+        if scratch.len() < bound {
+            scratch.resize(bound, 0);
+        }
+        match zstd.compress_to_buffer(payload, &mut scratch[..bound]) {
+            Ok(n) => {
+                let mut out = Vec::with_capacity(4 + n);
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(&scratch[..n]);
+                Ok(out.into())
+            }
+            Err(_) => {
+                let compressed = zstd.compress(payload)?;
+                let mut out = Vec::with_capacity(4 + compressed.len());
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(&compressed);
+                Ok(out.into())
+            }
+        }
+    };
+
+    PACK.try_with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let reuse = guard.as_ref().is_some_and(|s| s.level == zstd_level);
+        if !reuse {
+            *guard = Some(PackScratch {
+                level: zstd_level,
+                zstd: zstd::bulk::Compressor::new(zstd_level)?,
+                buf: Vec::new(),
+            });
+        }
+        let s = guard.as_mut().expect("initialized above");
+        let res = write_direct(&mut s.zstd, &mut s.buf);
+        if s.buf.capacity() > (256 << 10) {
+            s.buf = Vec::new();
+        }
+        res
+    })
+    .unwrap_or_else(|_| {
+        let compressed = zstd::bulk::compress(payload, zstd_level)?;
+        let mut out = Vec::with_capacity(4 + compressed.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&compressed);
+        Ok(out.into())
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

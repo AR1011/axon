@@ -2248,9 +2248,14 @@ impl Engine {
         let (trace, malformed, bad_window, expired, deadline, window) = if flags == 0 {
             (None, protocol.is_none(), false, false, None, 0)
         } else {
-            let trace = (flags & TRACED != 0 && payload.len() >= TraceContext::WIRE_LEN)
-                .then(|| TraceContext::from_bytes(payload.split_to(TraceContext::WIRE_LEN)[..].try_into().ok()?))
-                .flatten();
+            let trace = if flags & TRACED != 0
+                && let Some(&raw) = payload.first_chunk::<{ TraceContext::WIRE_LEN }>()
+            {
+                payload.advance(TraceContext::WIRE_LEN);
+                TraceContext::from_bytes(raw)
+            } else {
+                None
+            };
             let mut malformed = protocol.is_none() || flags & TRACED != 0 && trace.is_none();
             let left = match (flags & DEADLINE != 0 && !malformed).then(|| payload.try_get_u64()) {
                 Some(Ok(us)) => Some(Duration::from_micros(us)),
@@ -3489,7 +3494,7 @@ impl Engine {
     }
 
     /// Flat fast path for `RemoteRef::request`, `RemoteRef::request_within`, and `RemoteRef::send`:
-    /// avoids nested async state machines, `Counted` span storage, and local/traced variants on warm remote calls.
+    /// avoids nested async state machines and `Box::pin` overhead on warm remote calls, including traced calls.
     pub(crate) async fn call_fast(
         self: &Arc<Self>,
         target: &Target,
@@ -3499,7 +3504,7 @@ impl Engine {
         body: Bytes,
         within: Option<Duration>,
     ) -> Result<Option<Bytes>, CallError> {
-        if local || TraceContext::current().is_some() {
+        if local {
             return self.call_cached_boxed(target, cached, kind, body, within).await;
         }
         if self.is_closed() {
@@ -3507,22 +3512,40 @@ impl Engine {
         }
         let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
         self.counters.calls.fetch_add(1, Relaxed);
+        let now = Instant::now();
+        let parent = TraceContext::current();
+        let (span, here) = match parent {
+            Some(parent) if parent.is_sampled() => {
+                let name = ["tell", "send", "request"][(kind - TELL) as usize];
+                let mut span = Span::begin(parent, parent.child().span, SpanKind::Call, name);
+                span.peer = Some(target.node.clone());
+                let here = TraceContext { span: span.span, ..parent };
+                (Some((span, now)), Some(here))
+            }
+            Some(parent) => (None, Some(parent)),
+            None => (None, None),
+        };
         struct CallGuard<'a> {
             engine: &'a Engine,
+            span: Option<(Span, Instant)>,
             ended: bool,
         }
         impl Drop for CallGuard<'_> {
             #[inline]
             fn drop(&mut self) {
                 if !self.ended {
+                    if let Some((mut span, started)) = self.span.take() {
+                        span.busy = started.elapsed();
+                        span.error = Some("abandoned");
+                        self.engine.cfg.tracer.record(span);
+                    }
                     self.engine.counters.abandoned.fetch_add(1, Relaxed);
                 }
             }
         }
-        let mut call_guard = CallGuard { engine: self, ended: false };
+        let mut call_guard = CallGuard { engine: self, span, ended: false };
         let res = async {
             let _permit = self.pending.acquire_guard().ok_or(CallError::Busy)?;
-            let now = Instant::now();
             let left = within.map(|d| d.min(LONGEST));
             let deadline = now + left.unwrap_or(self.cfg.request_timeout);
             let (link, fast_hit) = if let Some(link) = cached.get()
@@ -3539,13 +3562,19 @@ impl Engine {
                 link.pending_table().arm_with_waker(seq, target.protocol, deadline_ns, waker).ok_or(CallError::Busy)?;
             let mut prefix = axon_net::Prefix::default();
             prefix.put(&target.protocol.to_be_bytes());
-            let wire_kind = if let Some(w) = left {
+            let mut wire_kind = kind;
+            if let Some(trace) = here {
+                let room = body.len() + TraceContext::WIRE_LEN + left.map_or(0, |_| 8);
+                if CONTRACT_LEN + room <= link.sender.peer().max_frame {
+                    wire_kind |= TRACED;
+                    prefix.put(&trace.to_bytes());
+                }
+            }
+            if let Some(w) = left {
                 let rem = if fast_hit { w } else { deadline.saturating_duration_since(Instant::now()) };
                 prefix.put(&(rem.as_micros() as u64).to_be_bytes());
-                kind | DEADLINE
-            } else {
-                kind
-            };
+                wire_kind |= DEADLINE;
+            }
             let frame = Frame {
                 kind: wire_kind,
                 schema: target.schema,
@@ -3584,6 +3613,11 @@ impl Engine {
             outcome.body()
         }
         .await;
+        if let Some((mut span, started)) = call_guard.span.take() {
+            span.busy = started.elapsed();
+            span.error = res.as_ref().err().map(CallError::kind);
+            self.cfg.tracer.record(span);
+        }
         call_guard.ended = true;
         self.record_call_result(&res);
         res

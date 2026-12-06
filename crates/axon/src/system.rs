@@ -190,7 +190,7 @@ struct State {
     leave: Option<LeaveReason>,
     actors: SlotTable<Registered>,
     /// Reverse lookup for named actors only, so unnamed actors pay nothing.
-    actor_names: HashMap<u64, Arc<str>>,
+    actor_names: HashMap<u64, Arc<str>, crate::IdHash>,
     /// Interned actor type names indexed by `Registered::type_id`.
     actor_types: Vec<&'static str>,
     /// `None` while a start holds the name before its actor exists, so a refused start runs nothing.
@@ -909,6 +909,9 @@ impl<M: Send + 'static> std::fmt::Debug for ActorHandle<M> {
 impl<M: Send + 'static> ActorHandle<M> {
     /// Waits for `on_start`, up to the system start timeout. Timing out does not stop the actor.
     pub async fn ready(&self) -> Result<(), SystemError> {
+        if self.address.0.opened() {
+            return Ok(());
+        }
         let ready = SpawnHandle::new(self.address.clone()).ready();
         tokio::time::timeout(self.start_timeout, ready)
             .await
