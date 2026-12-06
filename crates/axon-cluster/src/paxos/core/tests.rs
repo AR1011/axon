@@ -841,16 +841,6 @@ fn a_burst_of_keys_shares_requests() {
     assert!(done.iter().all(Result::is_ok), "{done:?}");
 }
 
-#[test]
-fn fast_crc32_matches_reference() {
-    let data: Vec<u8> = (0..300usize).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
-    for start in 0..9 {
-        for end in start..=data.len() {
-            assert_eq!(crc32_fast(&data[start..end]), axon::files::crc32(&data[start..end]), "{start}..{end}");
-        }
-    }
-}
-
 /// A sweep with nothing due skips its scan, and still drops each slot the moment it is due, after a release too.
 #[test]
 fn a_sweep_drops_what_is_due_and_nothing_sooner() {

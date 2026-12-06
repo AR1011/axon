@@ -8,7 +8,7 @@
 //! [`Files::apply`] and the result back to the core, and reads the segments a start behind the ring asks the
 //! [`Shelf`] for.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -128,9 +128,43 @@ pub struct StreamDiskInfo {
 /// One write: its file ops, and the batches that are durable once they succeed.
 #[derive(Default)]
 struct Flush {
-    ops: Vec<FileOp>,
+    steps: Vec<WriteStep>,
     batches: Vec<(StreamKey, u64, SequencedBatch)>,
     bytes: usize,
+}
+
+#[derive(Clone)]
+enum WriteStep {
+    Append { name: String, total_len: usize, frames: Vec<PendingFrame> },
+    Op(FileOp),
+}
+
+/// A batch of coalesced segment writes and file operations to encode outside `core.lock()` before `Files::apply`.
+#[derive(Clone, Default)]
+pub(crate) struct DiskWritePlan {
+    steps: Vec<WriteStep>,
+}
+
+impl DiskWritePlan {
+    pub(crate) fn encode(&self) -> Vec<FileOp> {
+        let mut ops = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            match step {
+                WriteStep::Append { name, total_len, frames } => {
+                    let mut bytes = BytesMut::with_capacity(*total_len);
+                    for frame in frames {
+                        match frame {
+                            PendingFrame::Batch(batch) => put_frame(&mut bytes, BATCH, batch.first(), batch.records()),
+                            PendingFrame::State(through, latest) => put_frame(&mut bytes, STATE, *through, latest),
+                        }
+                    }
+                    ops.push(FileOp::Append(name.clone(), bytes.freeze()));
+                }
+                WriteStep::Op(op) => ops.push(op.clone()),
+            }
+        }
+        ops
+    }
 }
 
 const BATCH: u8 = 0;
@@ -383,6 +417,88 @@ fn scan_owned(data: &[u8], generation: u64, first: u64, last: u64, pack_batch: b
     out
 }
 
+/// Validates every frame of one segment and packs all kept batch records into a single contiguous `SequencedBatch`
+/// backed by one tightly-sized buffer (eliminating per-frame allocations for shelf reads).
+fn scan_segment_packed(data: &[u8], generation: u64, first: u64, mut last: u64) -> (u64, Arc<[SequencedBatch]>) {
+    let mut metas: Vec<(usize, usize, usize)> = Vec::new();
+    let mut first_seq = 0u64;
+    let mut total_recs = 0usize;
+    let mut total_bytes = 0usize;
+    let mut good = 0;
+    while let Some((kind, sequence, count, end)) = parse_meta(data, good) {
+        if kind == STATE {
+            if sequence != first.wrapping_sub(1) || good == 0 && sequence != last {
+                break;
+            }
+        } else {
+            if sequence == 0 || count == 0 || sequence.checked_add(count as u64).is_none() {
+                break;
+            }
+            if sequence > last + 1 || (good == 0 && sequence != first) {
+                break;
+            }
+            let batch_last = sequence + count as u64 - 1;
+            if last < batch_last {
+                let skip = if last < sequence { 0 } else { (last + 1 - sequence) as usize };
+                if first_seq == 0 {
+                    first_seq = sequence + skip as u64;
+                }
+                let kept = count - skip;
+                let payload_bytes = if skip == 0 {
+                    (end - good - HEADER) - 4 * count
+                } else {
+                    let u32_at = |p: usize| u32::from_le_bytes(data[p..p + 4].try_into().expect("validated")) as usize;
+                    let mut p = good + HEADER;
+                    for _ in 0..skip {
+                        p += 4 + u32_at(p);
+                    }
+                    let mut sum = 0usize;
+                    for _ in 0..kept {
+                        let len = u32_at(p);
+                        sum += len;
+                        p += 4 + len;
+                    }
+                    sum
+                };
+                metas.push((good + HEADER, count, skip));
+                total_recs += kept;
+                total_bytes += payload_bytes;
+                last = batch_last;
+            }
+        }
+        good = end;
+    }
+    if total_recs == 0 {
+        return (last, Arc::from([]));
+    }
+    let u32_at = |p: usize| u32::from_le_bytes(data[p..p + 4].try_into().expect("validated frame")) as usize;
+    let mut buf = BytesMut::with_capacity(total_bytes);
+    let mut lens = Vec::with_capacity(total_recs);
+    for &(records_start, count, skip) in &metas {
+        let mut p = records_start;
+        for _ in 0..skip {
+            let len = u32_at(p);
+            p += 4 + len;
+        }
+        for _ in 0..(count - skip) {
+            let len = u32_at(p);
+            buf.extend_from_slice(&data[p + 4..p + 4 + len]);
+            lens.push(len);
+            p += 4 + len;
+        }
+    }
+    let packed = buf.freeze();
+    let mut records = Vec::with_capacity(total_recs);
+    let mut off = 0usize;
+    for len in lens {
+        records.push(packed.slice(off..off + len));
+        off += len;
+    }
+    let batch =
+        SequencedBatch::from_arc_parts(generation, first_seq, records.into(), total_bytes, None).expect("checked");
+    (last, Arc::from([batch]))
+}
+
 /// Validates every frame of one segment and extracts only the trailing batches needed to satisfy the remaining
 /// `(need_records, need_bytes)` ring budget. Returns `(has_state, batches, extracted_records, extracted_bytes)`.
 fn scan_tail_for_ring(
@@ -506,13 +622,17 @@ impl Future for ReadBatch {
 }
 
 /// Maximum number of concurrent segment reads during [`DiskStore::open`].
-const OPEN_READ_CONCURRENCY: usize = 16;
+const OPEN_READ_CONCURRENCY: usize = 64;
 
 /// Queues the file's removal, and drops the appends to it before: a write that fails after the removal and is tried
 /// again would create the file anew, holding only them.
-fn remove(ops: &mut Vec<FileOp>, name: String) {
-    ops.retain(|op| !matches!(op, FileOp::Append(appended, _) if *appended == name));
-    ops.push(FileOp::Remove(name));
+fn remove_step(steps: &mut Vec<WriteStep>, name: String) {
+    steps.retain(|step| match step {
+        WriteStep::Append { name: appended, .. } => *appended != name,
+        WriteStep::Op(FileOp::Append(appended, _)) => *appended != name,
+        WriteStep::Op(_) => true,
+    });
+    steps.push(WriteStep::Op(FileOp::Remove(name)));
 }
 
 /// A stream kept on disk. A new one, with another id, replaces it at each open and restart, so what is still queued
@@ -528,10 +648,11 @@ struct Durable {
     retention: Retention,
 }
 
+#[derive(Clone)]
 enum PendingFrame {
     Batch(SequencedBatch),
     /// A compacted stream's state through a position, which a segment starts with.
-    State(u64, Vec<Payload>),
+    State(u64, Arc<[Payload]>),
 }
 
 enum Op {
@@ -605,18 +726,18 @@ impl DiskRead {
                 bytes += seg_bytes;
                 tail.push(batches);
             } else {
-                let scan = scan_owned(&data, generation, *first, first - 1, false);
+                let scan = scan_owned(&data, generation, *first, first - 1, true);
                 // The newest segment: a compacted stream's state is at its start, the batches after it.
                 if limits.is_some() != scan.state.is_some() {
                     return Err(StreamError::InvalidOptions.into());
                 }
                 if let (Some(limits), Some(state)) = (limits, &scan.state) {
                     let mut rebuilt = MemoryState::new(limits);
-                    rebuilt.apply(state, &mut |_| Ok(()))?;
+                    rebuilt.apply_unadmitted(state)?;
                     for batch in &scan.batches {
-                        rebuilt.apply(batch.records(), &mut |_| Ok(()))?;
+                        rebuilt.apply_unadmitted(batch.records())?;
                     }
-                    latest = rebuilt.latest();
+                    latest = rebuilt.into_latest_vec();
                 }
                 let mut keep_from = scan.batches.len();
                 while keep_from > 0 && records < max_records && bytes < max_bytes {
@@ -804,6 +925,40 @@ impl RecoverySource for Shelf {
             s.read.remove(at);
             return Err(RecoveryError::HistoryUnavailable);
         };
+        if let [batch] = &batches[..] {
+            let start_seq = after.sequence + 1;
+            if start_seq > batch.last() || start_seq < batch.first() {
+                return Err(RecoveryError::HistoryUnavailable);
+            }
+            s.pages += 1;
+            (s.read[at].0.served, s.read[at].0.unread_since) = (s.pages, None);
+            let batch = batch.clone();
+            drop(guard);
+            if start_seq == batch.first()
+                && batch.last() <= through
+                && batch.len() <= bounds.max_records
+                && batch.bytes() <= bounds.max_bytes
+            {
+                return Ok(vec![batch]);
+            }
+            let start_off = (start_seq - batch.first()) as usize;
+            let max_take = (through.saturating_sub(after.sequence) as usize).min(bounds.max_records);
+            let slice = &batch.records()[start_off..];
+            let mut count = 0usize;
+            let mut bytes = 0usize;
+            for record in slice.iter().take(max_take) {
+                if bytes + record.len() > bounds.max_bytes {
+                    break;
+                }
+                bytes += record.len();
+                count += 1;
+            }
+            if count == 0 {
+                return Err(RecoveryError::LimitExceeded);
+            }
+            let out: Arc<[Payload]> = Arc::from(&slice[..count]);
+            return Ok(vec![SequencedBatch::from_arc_parts(after.generation, start_seq, out, bytes, None)?]);
+        }
         let start = batches.partition_point(|b| b.last() <= after.sequence);
         let mut held = batches[start..]
             .iter()
@@ -815,23 +970,48 @@ impl RecoverySource for Shelf {
             // The file lost it.
             return Err(RecoveryError::HistoryUnavailable);
         }
-        let page = page(after, through, bounds, held);
         s.pages += 1;
         (s.read[at].0.served, s.read[at].0.unread_since) = (s.pages, None);
+        let page = page(after, through, bounds, held);
+        drop(guard);
         page
     }
 }
 
 /// Reads the segments the shelf asked for, in bounded parallel batches, without the store.
 pub(crate) async fn read_asked(files: Arc<dyn Files>, asked: Vec<Asked>) -> Vec<SegmentRead> {
+    #[cfg(feature = "cluster")]
+    if asked.len() > 1
+        && let Ok(handle) = tokio::runtime::Handle::try_current()
+    {
+        let mut tasks = Vec::with_capacity(asked.len());
+        for mut a in asked {
+            let fut = files.read(&a.name);
+            tasks.push(handle.spawn(async move {
+                let batches = fut.await.ok().map(|data| {
+                    let (last, batches) = scan_segment_packed(&data, a.generation, a.first, a.first - 1);
+                    a.upto = a.upto.max(last);
+                    batches
+                });
+                (a, batches)
+            }));
+        }
+        let mut read = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if let Ok(item) = task.await {
+                read.push(item);
+            }
+        }
+        return read;
+    }
     let futs = asked.iter().map(|a| files.read(&a.name)).collect();
     let results = ReadBatch::new(futs).await;
     let mut read = Vec::with_capacity(asked.len());
     for (mut asked, data) in asked.into_iter().zip(results) {
         let batches = data.ok().map(|data| {
-            let scan = scan_owned(&data, asked.generation, asked.first, asked.first - 1, true);
-            asked.upto = asked.upto.max(scan.last);
-            scan.batches.into()
+            let (last, batches) = scan_segment_packed(&data, asked.generation, asked.first, asked.first - 1);
+            asked.upto = asked.upto.max(last);
+            batches
         });
         read.push((asked, batches));
     }
@@ -919,37 +1099,146 @@ impl DiskStore {
                 truncated_bytes: 0,
             });
         }
-        for chunk in streams.chunks_mut(OPEN_READ_CONCURRENCY) {
-            loop {
-                let mut active = Vec::new();
-                let mut futs = Vec::new();
-                for (idx, st) in chunk.iter_mut().enumerate() {
+        #[cfg(feature = "cluster")]
+        let parallel_done = {
+            let runtime = tokio::runtime::Handle::try_current().ok();
+            let total_segments: usize = streams.iter().map(|st| st.segments.len()).sum();
+            if let Some(handle) = runtime
+                && total_segments > 1
+            {
+                type ScannedSegment = io::Result<(usize, usize, u64)>;
+                let mut work = Vec::with_capacity(total_segments);
+                let mut scanned: Vec<Vec<Option<ScannedSegment>>> = Vec::with_capacity(streams.len());
+                for (idx, st) in streams.iter().enumerate() {
+                    let mut row = Vec::with_capacity(st.segments.len());
+                    row.resize_with(st.segments.len(), || None);
+                    scanned.push(row);
+                    for (seg_idx, (first, _, name, _)) in st.segments.iter().enumerate() {
+                        work.push((idx, seg_idx, *first, name.clone()));
+                    }
+                }
+                let mut join_set = tokio::task::JoinSet::new();
+                let mut work_iter = work.into_iter();
+                for _ in 0..OPEN_READ_CONCURRENCY {
+                    let Some((idx, seg_idx, first, name)) = work_iter.next() else { break };
+                    let fut = store.cfg.files.read(&name);
+                    join_set.spawn_on(
+                        async move {
+                            let res = fut.await.map(|data| {
+                                let (good, last) = scan_meta(&data, first, first.saturating_sub(1));
+                                (data.len(), good, last)
+                            });
+                            (idx, seg_idx, res)
+                        },
+                        &handle,
+                    );
+                }
+                while let Some(res) = join_set.join_next().await {
+                    let (idx, seg_idx, outcome) = res.map_err(io::Error::other)?;
+                    scanned[idx][seg_idx] = Some(outcome);
+                    if let Some((n_idx, n_seg_idx, n_first, n_name)) = work_iter.next() {
+                        let fut = store.cfg.files.read(&n_name);
+                        join_set.spawn_on(
+                            async move {
+                                let res = fut.await.map(|data| {
+                                    let (good, last) = scan_meta(&data, n_first, n_first.saturating_sub(1));
+                                    (data.len(), good, last)
+                                });
+                                (n_idx, n_seg_idx, res)
+                            },
+                            &handle,
+                        );
+                    }
+                }
+                for (idx, st) in streams.iter_mut().enumerate() {
+                    let mut seg_idx = 0usize;
+                    while let Some((first, created, name, len)) = st.segments.pop_front() {
+                        let cur_seg = seg_idx;
+                        seg_idx += 1;
+                        if st.cut {
+                            st.truncated_bytes += len;
+                            st.ops.push(Op::File(FileOp::Remove(name)));
+                            continue;
+                        }
+                        let (data_len, good, last) = if st.found.last == first.saturating_sub(1) {
+                            scanned[idx][cur_seg].take().expect("all segments scanned")?
+                        } else {
+                            let data = store.cfg.files.read(&name).await?;
+                            let (good, last) = scan_meta(&data, first, st.found.last);
+                            (data.len(), good, last)
+                        };
+                        st.found.last = last;
+                        if good < data_len {
+                            st.cut = true;
+                            st.truncated += 1;
+                            st.truncated_bytes += (data_len - good) as u64;
+                        }
+                        if good == 0 && !st.found.segments.is_empty() {
+                            st.ops.push(Op::File(FileOp::Remove(name)));
+                        } else {
+                            if good < data_len {
+                                st.ops.push(Op::File(FileOp::Truncate(name.clone(), good as u64)));
+                            }
+                            st.found.segments.push(Segment {
+                                first,
+                                created_ms: Some(created),
+                                name: Some(name),
+                                bytes: good as u64,
+                            });
+                        }
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(feature = "cluster"))]
+        let parallel_done = false;
+        if !parallel_done {
+            let mut pending_streams: Vec<usize> = (0..streams.len()).collect();
+            while !pending_streams.is_empty() {
+                let mut active = Vec::with_capacity(OPEN_READ_CONCURRENCY);
+                let mut next_pending = Vec::with_capacity(pending_streams.len());
+                for idx in pending_streams {
+                    if active.len() == OPEN_READ_CONCURRENCY {
+                        next_pending.push(idx);
+                        continue;
+                    }
+                    let st = &mut streams[idx];
+                    let mut picked = None;
                     while let Some((first, created, name, len)) = st.segments.pop_front() {
                         if st.cut {
                             st.truncated_bytes += len;
                             st.ops.push(Op::File(FileOp::Remove(name)));
                             continue;
                         }
-                        futs.push(store.cfg.files.read(&name));
-                        active.push((idx, first, created, name));
+                        picked = Some((first, created, name, st.found.last));
                         break;
                     }
+                    if let Some((first, created, name, prev_last)) = picked {
+                        if !st.segments.is_empty() {
+                            next_pending.push(idx);
+                        }
+                        active.push((idx, first, created, name, prev_last));
+                    }
                 }
+                pending_streams = next_pending;
                 if active.is_empty() {
                     break;
                 }
+                let futs = active.iter().map(|(_, _, _, name, _)| store.cfg.files.read(name)).collect();
                 let results = ReadBatch::new(futs).await;
-                for ((idx, first, created, name), data) in active.into_iter().zip(results) {
+                for ((idx, first, created, name, prev_last), data) in active.into_iter().zip(results) {
                     let data = data?;
-                    let st = &mut chunk[idx];
-                    let (good, last) = scan_meta(&data, first, st.found.last);
+                    let st = &mut streams[idx];
+                    let (good, last) = scan_meta(&data, first, prev_last);
                     st.found.last = last;
                     if good < data.len() {
                         st.cut = true;
                         st.truncated += 1;
                         st.truncated_bytes += (data.len() - good) as u64;
                     }
-                    // The first stays, emptied, while nothing follows it: its name is the only proof of `last`.
                     if good == 0 && !st.found.segments.is_empty() {
                         st.ops.push(Op::File(FileOp::Remove(name)));
                     } else {
@@ -1145,7 +1434,8 @@ impl DiskStore {
         let rolls = back.is_none_or(|bytes| bytes >= self.cfg.segment_bytes);
         // A compacted stream's every segment starts with its state before the segment's first batch, so the oldest
         // can go; an emptied one kept at open too.
-        let before = durable.state.as_ref().filter(|_| rolls || back == Some(0)).map(|state| state.latest());
+        let before =
+            if rolls || back == Some(0) { durable.state.as_mut().map(MemoryState::latest_cached) } else { None };
         let applied = match &mut durable.state {
             Some(state) => {
                 let mut admit = Some(admit);
@@ -1188,26 +1478,84 @@ impl DiskStore {
         Ok(batch.cursor())
     }
 
-    /// The ops of the next write, `None` when there is nothing to write: one at a time, each followed by `written`. At
-    /// most every [`RETAIN_EVERY`] it also removes the segments retention lets go.
-    pub(crate) fn take(&mut self, now_ms: u64) -> Option<Vec<FileOp>> {
+    /// Fast path for [`admit`](Self::admit) when no external admission check (ring budget or rate quota) can reject.
+    pub(crate) fn admit_unadmitted(
+        &mut self,
+        key: &StreamKey,
+        records: Vec<Payload>,
+        trace: Option<axon::TraceContext>,
+    ) -> Result<(Cursor, Option<usize>), PublishError<Vec<Payload>>> {
+        let bytes = frame_len(&records);
+        let refused = self.stats.failing.or_else(|| {
+            (self.stats.unwritten_bytes + bytes > self.cfg.max_unwritten_bytes).then_some(DiskError::Behind)
+        });
+        if let Some(error) = refused {
+            self.stats.refused += 1;
+            return Err(PublishError { error: StreamError::Disk(error), returned: records });
+        }
+        let Some(durable) = self.streams.get_mut(key) else {
+            return Err(PublishError { error: StreamError::UnknownStream, returned: records });
+        };
+        if durable.next.checked_add(records.len() as u64).is_none() {
+            return Err(PublishError { error: RecoveryError::PositionOverflow.into(), returned: records });
+        }
+        let back = durable.segments.back().map(|s| s.bytes);
+        let rolls = back.is_none_or(|bytes| bytes >= self.cfg.segment_bytes);
+        let before =
+            if rolls || back == Some(0) { durable.state.as_mut().map(MemoryState::latest_cached) } else { None };
+        let state_bytes = match &mut durable.state {
+            Some(state) => {
+                if let Err(error) = state.apply_unadmitted(&records) {
+                    return Err(PublishError { error, returned: records });
+                }
+                Some(state.bytes())
+            }
+            None => None,
+        };
+        if rolls {
+            durable.segments.push_back(Segment { first: durable.next, created_ms: None, name: None, bytes: 0 });
+        }
+        if let Some(latest) = before {
+            let state_len = frame_len(&latest);
+            self.stats.unwritten_bytes += state_len;
+            durable.segments.back_mut().expect("rolled above").bytes += state_len as u64;
+            self.unwritten.push(Op::Append {
+                key: key.clone(),
+                id: durable.id,
+                first: durable.next,
+                len: state_len,
+                frame: PendingFrame::State(durable.next - 1, latest),
+            });
+        }
+        let batch =
+            SequencedBatch::new(durable.generation, durable.next, records).expect("checked above").traced(trace);
+        let segment = durable.segments.back_mut().expect("rolled above");
+        segment.bytes += bytes as u64;
+        self.stats.unwritten_bytes += bytes;
+        durable.next = batch.last() + 1;
+        self.unwritten.push(Op::Append {
+            key: key.clone(),
+            id: durable.id,
+            first: segment.first,
+            len: bytes,
+            frame: PendingFrame::Batch(batch.clone()),
+        });
+        self.pending.push((key.clone(), durable.id, batch.clone()));
+        Ok((batch.cursor(), state_bytes))
+    }
+
+    /// Collects the coalesced write plan for the next flush without encoding frames or computing CRCs under `core.lock()`.
+    pub(crate) fn take_plan(&mut self, now_ms: u64) -> Option<DiskWritePlan> {
         let mut flush = self.flush.take().unwrap_or_default();
         // Coalesce non-adjacent appends to the same segment within one barrier epoch, preserving per-file FIFO order
-        // and deterministic first-seen file order. Each segment encodes all queued frames directly into one buffer.
+        // and deterministic first-seen file order. Encoding happens outside `core.lock()` via `DiskWritePlan::encode`.
         let mut epoch_ops: Vec<(String, usize, Vec<PendingFrame>)> = Vec::new();
         let mut epoch_idx: HashMap<(u64, u64), usize> = HashMap::new();
-        let flush_epoch = |ops: &mut Vec<FileOp>,
+        let flush_epoch = |steps: &mut Vec<WriteStep>,
                            epoch_ops: &mut Vec<(String, usize, Vec<PendingFrame>)>,
                            epoch_idx: &mut HashMap<(u64, u64), usize>| {
             for (name, total_len, frames) in epoch_ops.drain(..) {
-                let mut bytes = BytesMut::with_capacity(total_len);
-                for frame in &frames {
-                    match frame {
-                        PendingFrame::Batch(batch) => put_frame(&mut bytes, BATCH, batch.first(), batch.records()),
-                        PendingFrame::State(through, latest) => put_frame(&mut bytes, STATE, *through, latest),
-                    }
-                }
-                ops.push(FileOp::Append(name, bytes.freeze()));
+                steps.push(WriteStep::Append { name, total_len, frames });
             }
             epoch_idx.clear();
         };
@@ -1244,13 +1592,13 @@ impl DiskStore {
                     continue;
                 }
             };
-            flush_epoch(&mut flush.ops, &mut epoch_ops, &mut epoch_idx);
+            flush_epoch(&mut flush.steps, &mut epoch_ops, &mut epoch_idx);
             match op {
-                FileOp::Remove(name) => remove(&mut flush.ops, name),
-                op => flush.ops.push(op),
+                FileOp::Remove(name) => remove_step(&mut flush.steps, name),
+                op => flush.steps.push(WriteStep::Op(op)),
             }
         }
-        flush_epoch(&mut flush.ops, &mut epoch_ops, &mut epoch_idx);
+        flush_epoch(&mut flush.steps, &mut epoch_ops, &mut epoch_idx);
         flush.batches.append(&mut self.pending);
         // A wall clock stepped back would otherwise hold retention off for as long as the step.
         let forced = std::mem::take(&mut self.force_retain);
@@ -1259,16 +1607,28 @@ impl DiskStore {
             || now_ms < self.retained_ms
         {
             self.retained_ms = now_ms;
-            self.retain(now_ms, &mut flush.ops, &mut shelve);
+            self.retain(now_ms, &mut flush.steps, &mut shelve);
         }
         for key in shelve {
             self.shelve(&key);
         }
-        if flush.ops.is_empty() && flush.batches.is_empty() {
+        if flush.steps.is_empty() && flush.batches.is_empty() {
             return None;
         }
-        let ops = flush.ops.clone();
+        let steps = std::mem::take(&mut flush.steps);
         self.flush = Some(flush);
+        Some(DiskWritePlan { steps })
+    }
+
+    /// The ops of the next write, `None` when there is nothing to write: one at a time, each followed by `written`. At
+    /// most every [`RETAIN_EVERY`] it also removes the segments retention lets go.
+    #[cfg(test)]
+    pub(crate) fn take(&mut self, now_ms: u64) -> Option<Vec<FileOp>> {
+        let plan = self.take_plan(now_ms)?;
+        let ops = plan.encode();
+        if let Some(flush) = self.flush.as_mut() {
+            flush.steps = plan.steps;
+        }
         Some(ops)
     }
 
@@ -1314,13 +1674,13 @@ impl DiskStore {
     /// checkpoint segment, `Err(UnknownStream)` if not open on disk, or `Err(InvalidOptions)` if not compacted.
     pub(crate) fn compact_stream(&mut self, key: &StreamKey) -> Result<bool, StreamError> {
         let durable = self.streams.get_mut(key).ok_or(StreamError::UnknownStream)?;
-        let Some(state) = &durable.state else {
+        if durable.state.is_none() {
             return Err(StreamError::InvalidOptions);
-        };
+        }
         if durable.segments.is_empty() || durable.segments.back().is_some_and(|s| s.first == durable.next) {
             return Ok(false);
         }
-        let latest = state.latest();
+        let latest = durable.state.as_mut().expect("checked above").latest_cached();
         let state_len = frame_len(&latest);
         let refused = self.stats.failing.or_else(|| {
             (self.stats.unwritten_bytes + state_len > self.cfg.max_unwritten_bytes).then_some(DiskError::Behind)
@@ -1361,7 +1721,18 @@ impl DiskStore {
         self.streams.values().any(|d| d.segments.len() > 1)
     }
 
-    fn retain(&mut self, now_ms: u64, ops: &mut Vec<FileOp>, shelve: &mut BTreeSet<StreamKey>) {
+    fn retain(&mut self, now_ms: u64, steps: &mut Vec<WriteStep>, shelve: &mut BTreeSet<StreamKey>) {
+        if !self.may_retain() {
+            return;
+        }
+        let appended: HashSet<String> = steps
+            .iter()
+            .filter_map(|step| match step {
+                WriteStep::Append { name, .. } => Some(name.clone()),
+                WriteStep::Op(FileOp::Append(name, _)) => Some(name.clone()),
+                WriteStep::Op(_) => None,
+            })
+            .collect();
         for (key, durable) in &mut self.streams {
             let (max_bytes, max_age) = (durable.retention.max_bytes, durable.retention.max_age.as_millis() as u64);
             let mut bytes: u64 = durable.segments.iter().map(|s| s.bytes).sum();
@@ -1371,15 +1742,15 @@ impl DiskStore {
                 // A segment this write appends to stays: removing it drops the append, and a failed write's Remove of
                 // the segment before would then run ahead of every append left, leaving no file to prove a position
                 // the hub hands out if the process stops there.
-                let busy =
-                    name.as_ref().is_some_and(|n| ops.iter().any(|op| matches!(op, FileOp::Append(a, _) if a == n)));
+                let busy = name.as_ref().is_some_and(|n| appended.contains(n.as_str()));
                 if bytes <= max_bytes && !old || busy {
                     break;
                 }
                 bytes -= durable.segments.pop_front().expect("more than one").bytes;
                 shelve.insert(key.clone());
                 if let Some(name) = name {
-                    remove(ops, name);
+                    // `busy` is false, so `steps` has no append targeting `name`.
+                    steps.push(WriteStep::Op(FileOp::Remove(name)));
                 }
             }
         }
@@ -1387,13 +1758,25 @@ impl DiskStore {
 
     /// The batches the write taken last made durable, in order, of streams still open; none when it failed, and then
     /// it is taken again first.
+    #[cfg(test)]
     pub(crate) fn written(&mut self, result: io::Result<()>) -> Vec<(StreamKey, SequencedBatch)> {
-        let Some(flush) = self.flush.take() else { return Vec::new() };
+        self.written_with_plan(result, None)
+    }
+
+    pub(crate) fn written_with_plan(
+        &mut self,
+        result: io::Result<()>,
+        retry: Option<DiskWritePlan>,
+    ) -> Vec<(StreamKey, SequencedBatch)> {
+        let Some(mut flush) = self.flush.take() else { return Vec::new() };
         if let Err(error) = result {
             self.stats.write_failures += 1;
             let full = error.kind() == io::ErrorKind::StorageFull;
             self.stats.failing = Some(if full { DiskError::Full } else { DiskError::Failed });
             self.stats.error = Some(error.to_string());
+            if let Some(plan) = retry {
+                flush.steps = plan.steps;
+            }
             self.flush = Some(flush);
             return Vec::new();
         }

@@ -220,7 +220,7 @@ impl Files for MemoryFiles {
 /// The file system, in one directory, created when it is first listed or written. Its reads and writes block, so each
 /// runs on tokio's blocking pool when polled inside a tokio runtime, and in place, inside the poll, where none is
 /// entered: on a `JobExecutor::thread_pool` job's thread, which is there to block. A custom executor that polls jobs on
-/// a reactor of another kind would block that reactor. The files a write appended to are synced together, up to 32 at
+/// a reactor of another kind would block that reactor. The files a write appended to are synced together, up to 64 at
 /// once on threads of the write's own: a sync waits for the device, which takes those of several files together.
 ///
 /// The first list or write locks the directory (its file `.lock`) until this is dropped and every write it started has
@@ -263,6 +263,8 @@ struct CachedFds {
     rw: Option<Arc<std::fs::File>>,
     /// Opened read-only for `read` / `read_range` when no write handle is cached.
     ro: Option<Arc<std::fs::File>>,
+    /// Last known file length after a completed open/append by this `OsFiles` instance.
+    known_len: Option<u64>,
     last_used: u64,
 }
 
@@ -323,8 +325,20 @@ impl FdCache {
     }
 
     #[cfg(unix)]
-    fn get_append(&self, name: &str) -> Option<Arc<std::fs::File>> {
-        self.entries.get(name)?.append.as_ref().map(Arc::clone)
+    fn get_append_with_len(&self, name: &str) -> Option<(Arc<std::fs::File>, Option<u64>)> {
+        let entry = self.entries.get(name)?;
+        let file = entry.append.as_ref().map(Arc::clone)?;
+        let solo = self.active_writers.get(name).copied().unwrap_or(0) <= 1;
+        Some((file, solo.then_some(entry.known_len).flatten()))
+    }
+
+    #[cfg(unix)]
+    fn set_known_len(&mut self, name: &str, len: u64) {
+        if self.active_writers.get(name).copied().unwrap_or(0) <= 1
+            && let Some(entry) = self.entries.get_mut(name)
+        {
+            entry.known_len = Some(len);
+        }
     }
 
     #[cfg(unix)]
@@ -352,11 +366,12 @@ impl FdCache {
     }
 
     #[cfg(unix)]
-    fn insert_append(&mut self, name: &str, file: Arc<std::fs::File>) {
+    fn insert_append(&mut self, name: &str, file: Arc<std::fs::File>, known_len: Option<u64>) {
         if let Some(entry) = self.entries.get_mut(name) {
             let before = entry.fd_count();
             entry.append = Some(file);
             entry.ro = None;
+            entry.known_len = known_len;
             let after = entry.fd_count();
             self.open_fds = self.open_fds + after - before;
             return;
@@ -365,7 +380,10 @@ impl FdCache {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let owned = name.to_owned();
-        self.entries.insert(owned.clone(), CachedFds { append: Some(file), last_used: tick, ..CachedFds::default() });
+        self.entries.insert(
+            owned.clone(),
+            CachedFds { append: Some(file), known_len, last_used: tick, ..CachedFds::default() },
+        );
         self.lru.push_back((owned, tick));
         self.open_fds += 1;
         self.compact_lru_if_needed();
@@ -394,7 +412,11 @@ impl FdCache {
     fn begin_write(&mut self, name: &str) {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
         self.synced.remove(name);
-        *self.active_writers.entry(name.to_owned()).or_insert(0) += 1;
+        if let Some(count) = self.active_writers.get_mut(name) {
+            *count += 1;
+        } else {
+            self.active_writers.insert(name.to_owned(), 1);
+        }
     }
 
     fn end_write(&mut self, name: &str, synced: bool) {
@@ -431,7 +453,10 @@ impl FdCache {
     }
 
     fn mark_synced_inner(&mut self, name: &str) {
-        if self.synced.len() >= MAX_SYNCED_NAMES && !self.synced.contains(name) {
+        if self.synced.contains(name) {
+            return;
+        }
+        if self.synced.len() >= MAX_SYNCED_NAMES {
             self.synced.clear();
         }
         self.synced.insert(name.to_owned());
@@ -558,6 +583,54 @@ impl Dir {
         Ok(dir)
     }
 
+    /// Acquires the directory lock and lists files in a single `read_dir` pass when cold.
+    fn lock_and_list(&self) -> io::Result<Vec<(String, u64)>> {
+        let mut lock = self.lock.lock();
+        if let Some(held) = lock.as_ref() {
+            let dir_fd = Arc::clone(&held.dir);
+            drop(lock);
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(&self.path)? {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().into_string()
+                    && name != LOCK
+                    && !name.starts_with(REPLACING)
+                {
+                    files.push((name, entry.metadata()?.len()));
+                }
+            }
+            dir_fd.sync_all()?;
+            return Ok(files);
+        }
+        std::fs::create_dir_all(&self.path)?;
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.join(LOCK))?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is in use by another store", self.path.display()),
+            ),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let raw = entry.file_name();
+            if raw.to_str().is_some_and(|n| n.starts_with(REPLACING)) {
+                std::fs::remove_file(self.path.join(raw))?;
+            } else if let Ok(name) = raw.into_string()
+                && name != LOCK
+            {
+                files.push((name, entry.metadata()?.len()));
+            }
+        }
+        let dir = Arc::new(std::fs::File::open(&self.path)?);
+        *lock = Some(DirLock { _lock: file, dir: Arc::clone(&dir) });
+        drop(lock);
+        // The names are read as durable too.
+        dir.sync_all()?;
+        Ok(files)
+    }
+
     fn apply_ops(&self, ops: &[FileOp], dir_fd: Option<&std::fs::File>) -> io::Result<()> {
         let mut write = Batch {
             dir: self,
@@ -577,6 +650,11 @@ impl Dir {
             }
             for &name in write.touched.keys() {
                 cache.invalidate(name);
+            }
+        } else {
+            #[cfg(unix)]
+            for appended in &write.appended {
+                cache.set_known_len(appended.name, appended.after);
             }
         }
         for (name, kept) in write.touched {
@@ -668,6 +746,7 @@ struct AppendedFile<'a> {
     file: Arc<std::fs::File>,
     name: &'a str,
     before: u64,
+    after: u64,
     unsynced: bool,
 }
 
@@ -680,6 +759,13 @@ impl<'a> Batch<'a> {
     }
 
     fn clear_appended(&mut self) {
+        #[cfg(unix)]
+        if !self.appended.is_empty() {
+            let mut cache = self.dir.cache.lock();
+            for a in &self.appended {
+                cache.set_known_len(a.name, a.after);
+            }
+        }
         self.appended.clear();
         self.appended_idx.clear();
     }
@@ -710,47 +796,73 @@ impl<'a> Batch<'a> {
                             if first_touch {
                                 cache.begin_write(name);
                             }
-                            cache.get_append(name)
+                            cache.get_append_with_len(name)
                         };
                         #[cfg(not(unix))]
-                        let cached: Option<Arc<std::fs::File>> = {
+                        let cached: Option<(Arc<std::fs::File>, Option<u64>)> = {
                             if first_touch {
                                 self.dir.cache.lock().begin_write(name);
                             }
                             None
                         };
-                        let file = match cached {
-                            Some(file) => file,
+                        let (file, before) = match cached {
+                            Some((file, Some(known))) => (file, known),
+                            Some((file, None)) => {
+                                let before = file.metadata()?.len();
+                                (file, before)
+                            }
                             None => {
                                 let path = self.dir.path.join(name);
-                                let opened = open_with_retry(&self.dir.cache, || {
-                                    OpenOptions::new().read(true).append(true).open(&path)
-                                });
-                                let raw = match opened {
-                                    Ok(file) => file,
-                                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                                        self.created = true;
-                                        open_with_retry(&self.dir.cache, || {
-                                            OpenOptions::new().create(true).read(true).append(true).open(&path)
-                                        })?
+                                let (raw, before) = if self.created {
+                                    // Directory sync is already pending for this batch, so open+create in one syscall.
+                                    let f = open_with_retry(&self.dir.cache, || {
+                                        OpenOptions::new().create(true).read(true).append(true).open(&path)
+                                    })?;
+                                    let len = f.metadata()?.len();
+                                    (f, len)
+                                } else {
+                                    let opened = open_with_retry(&self.dir.cache, || {
+                                        OpenOptions::new().read(true).append(true).open(&path)
+                                    });
+                                    match opened {
+                                        Ok(file) => {
+                                            let len = file.metadata()?.len();
+                                            (file, len)
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                            self.created = true;
+                                            match open_with_retry(&self.dir.cache, || {
+                                                OpenOptions::new().create_new(true).read(true).append(true).open(&path)
+                                            }) {
+                                                Ok(f) => (f, 0),
+                                                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                                    let f = open_with_retry(&self.dir.cache, || {
+                                                        OpenOptions::new().read(true).append(true).open(&path)
+                                                    })?;
+                                                    let len = f.metadata()?.len();
+                                                    (f, len)
+                                                }
+                                                Err(e) => return Err(e),
+                                            }
+                                        }
+                                        Err(e) => return Err(e),
                                     }
-                                    Err(e) => return Err(e),
                                 };
                                 let file = Arc::new(raw);
                                 #[cfg(unix)]
-                                self.dir.cache.lock().insert_append(name, Arc::clone(&file));
-                                file
+                                self.dir.cache.lock().insert_append(name, Arc::clone(&file), Some(before));
+                                (file, before)
                             }
                         };
-                        let before = file.metadata()?.len();
                         let at = self.appended.len();
-                        self.appended.push(AppendedFile { file, name, before, unsynced: false });
+                        self.appended.push(AppendedFile { file, name, before, after: before, unsynced: false });
                         self.appended_idx.insert(name, at);
                         at
                     }
                 };
                 let appended = &mut self.appended[at];
                 (&*appended.file).write_all(bytes)?;
+                appended.after = appended.after.saturating_add(bytes.len() as u64);
                 appended.unsynced = true;
             }
             FileOp::Truncate(name, len) => {
@@ -897,7 +1009,7 @@ impl<'a> Batch<'a> {
 
 /// At most this many files of one apply are synced at once.
 #[cfg(feature = "system")]
-const SYNCS_AT_ONCE: usize = 32;
+const SYNCS_AT_ONCE: usize = 64;
 
 /// Reusable bounded worker pool that overlaps `fdatasync` calls across files within an `apply`.
 #[cfg(feature = "system")]
@@ -1125,22 +1237,7 @@ impl OsFiles {
 #[cfg(feature = "system")]
 impl Files for OsFiles {
     fn list(&self) -> FileFuture<Vec<(String, u64)>> {
-        self.run(|dir| {
-            let dir_fd = dir.lock()?;
-            let mut files = Vec::new();
-            for entry in std::fs::read_dir(&dir.path)? {
-                let entry = entry?;
-                if let Ok(name) = entry.file_name().into_string()
-                    && name != LOCK
-                    && !name.starts_with(REPLACING)
-                {
-                    files.push((name, entry.metadata()?.len()));
-                }
-            }
-            // The names are read as durable too.
-            dir_fd.sync_all()?;
-            Ok(files)
-        })
+        self.run(Dir::lock_and_list)
     }
 
     fn read(&self, name: &str) -> FileFuture<Vec<u8>> {

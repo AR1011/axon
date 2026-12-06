@@ -395,6 +395,11 @@ impl Snapshot {
     }
 
     #[inline]
+    pub(crate) fn records_arc(&self) -> &Arc<[Payload]> {
+        &self.records
+    }
+
+    #[inline]
     pub(crate) fn records_arc_mut(&mut self) -> &mut Arc<[Payload]> {
         &mut self.records
     }
@@ -615,34 +620,10 @@ impl MemoryState {
         self.limits
     }
 
-    /// Updates `self.cached` in place when uniquely owned and only existing keys changed values;
-    /// otherwise invalidates the cached snapshot array.
+    /// Invalidates the cached snapshot array on state mutation so hot ingest loops avoid eager binary searches.
     #[inline]
-    fn refresh_or_invalidate_cache(&mut self, records: &[Payload], structure_changed: bool) {
-        if structure_changed {
-            self.cached = None;
-            return;
-        }
-        let Some(cached_arc) = self.cached.as_mut() else { return };
-        let Some(slice) = Arc::get_mut(cached_arc) else {
-            self.cached = None;
-            return;
-        };
-        for record in records {
-            let key_len = u16::from_be_bytes([record[0], record[1]]) as usize;
-            if record.len() > 2 + key_len {
-                let key = &record[2..2 + key_len];
-                if let Ok(pos) = slice.binary_search_by(|r| {
-                    let l = u16::from_be_bytes([r[0], r[1]]) as usize;
-                    r[2..2 + l].cmp(key)
-                }) {
-                    slice[pos] = record.clone();
-                } else {
-                    self.cached = None;
-                    return;
-                }
-            }
-        }
+    fn refresh_or_invalidate_cache(&mut self, _records: &[Payload], _structure_changed: bool) {
+        self.cached = None;
     }
 
     /// Fast path for callers that discard the state on error (such as relay caches) or have an infallible
@@ -866,6 +847,7 @@ impl MemoryState {
     }
 
     /// The latest record of each key, in key order.
+    #[cfg(test)]
     pub(crate) fn latest(&self) -> Vec<Payload> {
         if let Some(cached) = &self.cached {
             return cached.to_vec();
@@ -873,49 +855,77 @@ impl MemoryState {
         self.sorted_refs().into_iter().map(|(_, r)| r.record.clone()).collect()
     }
 
+    /// The latest record of each key, in key order, populating and reusing `self.cached`.
+    pub(crate) fn latest_cached(&mut self) -> Arc<[Payload]> {
+        if let Some(cached) = &self.cached {
+            return cached.clone();
+        }
+        let n = self.latest.len();
+        let arc: Arc<[Payload]> = if n == 0 {
+            Arc::from([])
+        } else if n <= 128 {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "sorted by unique key bytes immediately below, so output order is deterministic"
+            )]
+            let mut iter = self.latest.iter();
+            let first = iter.next().expect("n > 0");
+            let mut buf = [(first.prefix, first); 128];
+            let mut count = 1usize;
+            #[expect(
+                clippy::iter_over_hash_type,
+                reason = "sorted by unique key bytes immediately below, so output order is deterministic"
+            )]
+            for r in iter {
+                buf[count] = (r.prefix, r);
+                count += 1;
+            }
+            buf[..count].sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0).then_with(|| {
+                    if a.1.key_len <= 8 && b.1.key_len <= 8 {
+                        a.1.key_len.cmp(&b.1.key_len)
+                    } else {
+                        a.1.key_bytes().cmp(b.1.key_bytes())
+                    }
+                })
+            });
+            Arc::from_iter(buf[..count].iter().map(|(_, r)| r.record.clone()))
+        } else {
+            let sorted = self.sorted_refs();
+            sorted.into_iter().map(|(_, r)| r.record.clone()).collect()
+        };
+        self.cached = Some(arc.clone());
+        arc
+    }
+
+    /// Consumes the state and returns the latest records in key order without creating an intermediate `Arc`.
+    pub(crate) fn into_latest_vec(self) -> Vec<Payload> {
+        if let Some(cached) = self.cached {
+            return cached.to_vec();
+        }
+        let n = self.latest.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n <= 128 {
+            let mut entries: Vec<KeyedRecord> = self.latest.into_iter().collect();
+            entries.sort_unstable_by(|a, b| {
+                a.prefix.cmp(&b.prefix).then_with(|| {
+                    if a.key_len <= 8 && b.key_len <= 8 {
+                        a.key_len.cmp(&b.key_len)
+                    } else {
+                        a.key_bytes().cmp(b.key_bytes())
+                    }
+                })
+            });
+            return entries.into_iter().map(|r| r.record).collect();
+        }
+        self.sorted_refs().into_iter().map(|(_, r)| r.record.clone()).collect()
+    }
+
     /// Builds a snapshot of the latest records in key order, reusing a cached array when unchanged.
     pub(crate) fn snapshot(&mut self, cursor: Cursor) -> Snapshot {
-        let records = match &self.cached {
-            Some(cached) => cached.clone(),
-            None => {
-                let n = self.latest.len();
-                let arc: Arc<[Payload]> = if n == 0 {
-                    Arc::from([])
-                } else if n <= 128 {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "sorted by unique key bytes immediately below, so output order is deterministic"
-                    )]
-                    let mut iter = self.latest.iter();
-                    let first = iter.next().expect("n > 0");
-                    let mut buf = [(first.prefix, first); 128];
-                    let mut count = 1usize;
-                    #[expect(
-                        clippy::iter_over_hash_type,
-                        reason = "sorted by unique key bytes immediately below, so output order is deterministic"
-                    )]
-                    for r in iter {
-                        buf[count] = (r.prefix, r);
-                        count += 1;
-                    }
-                    buf[..count].sort_unstable_by(|a, b| {
-                        a.0.cmp(&b.0).then_with(|| {
-                            if a.1.key_len <= 8 && b.1.key_len <= 8 {
-                                a.1.key_len.cmp(&b.1.key_len)
-                            } else {
-                                a.1.key_bytes().cmp(b.1.key_bytes())
-                            }
-                        })
-                    });
-                    Arc::from_iter(buf[..count].iter().map(|(_, r)| r.record.clone()))
-                } else {
-                    let sorted = self.sorted_refs();
-                    sorted.into_iter().map(|(_, r)| r.record.clone()).collect()
-                };
-                self.cached = Some(arc.clone());
-                arc
-            }
-        };
+        let records = self.latest_cached();
         Snapshot::from_arc_parts_sorted(cursor, records, self.bytes + 4 * self.latest.len())
     }
 
@@ -1329,7 +1339,8 @@ impl RecoverySource for MemoryStore {
             out.extend_from_slice(&slice[..take]);
             rem -= take;
         }
-        Ok(vec![SequencedBatch::from_arc_parts(after.generation, after.sequence + 1, out.into(), bytes, None)?])
+        let records: Arc<[Payload]> = Arc::from_iter(out);
+        Ok(vec![SequencedBatch::from_arc_parts(after.generation, after.sequence + 1, records, bytes, None)?])
     }
 }
 

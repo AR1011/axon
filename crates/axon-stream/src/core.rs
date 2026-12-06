@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 use axon::{IdHash, Lane};
 use bytes::Bytes;
 
+#[cfg(test)]
+use crate::disk::FileOp;
 use crate::disk::{
-    Asked, DiskRead, DiskStats, DiskStore, FileOp, Files, ReadError, Resume, Retention, SegmentRead, StreamDiskInfo,
+    Asked, DiskRead, DiskStats, DiskStore, DiskWritePlan, Files, ReadError, Resume, Retention, SegmentRead,
+    StreamDiskInfo,
 };
 use crate::hub::*;
 use crate::recovery::*;
@@ -803,6 +806,36 @@ impl Wakes {
         Some(n)
     }
 
+    /// Splits pending wakes into a stack buffer of local subscription ids (overflowing into `local_extra`
+    /// only if more than `local_buf.len()` are pending) and non-local wakes appended to `others`.
+    fn take_split(&mut self, local_buf: &mut [u64], local_extra: &mut Vec<u64>, others: &mut Vec<Wake>) -> usize {
+        let mut inline = 0usize;
+        for id in self.local_order.drain(..) {
+            if inline < local_buf.len() {
+                local_buf[inline] = id;
+                inline += 1;
+            } else {
+                local_extra.push(id);
+            }
+        }
+        if !self.local_bits.is_empty() {
+            self.local_bits.fill(0);
+        }
+        if !self.local_overflow.is_empty() {
+            self.local_overflow.clear();
+        }
+        for (node, lane) in self.peers.drain(..) {
+            others.push(Wake::Peer(node, lane));
+        }
+        if std::mem::take(&mut self.reconcile) {
+            others.push(Wake::Reconcile);
+        }
+        for ns in std::mem::take(&mut self.demand) {
+            others.push(Wake::Demand(ns));
+        }
+        inline
+    }
+
     fn take(&mut self) -> Vec<Wake> {
         let cap = usize::from(self.reconcile) + self.local_order.len() + self.peers.len() + self.demand.len();
         if cap == 0 {
@@ -1525,6 +1558,22 @@ impl<A: Authorizer> RelayCore<A> {
         self.wakes.take_local_only_small(out)
     }
 
+    /// Splits pending wakes into stack-backed local ids (`local_buf` + overflow `local_extra`) and non-local wakes.
+    #[inline]
+    pub(crate) fn take_wakes_split(
+        &mut self,
+        local_buf: &mut [u64],
+        local_extra: &mut Vec<u64>,
+        others: &mut Vec<Wake>,
+    ) -> usize {
+        if self.hub.has_crossed() {
+            let crossed = self.hub.take_crossed();
+            self.crossed.extend(crossed);
+            self.wakes.reconcile();
+        }
+        self.wakes.take_split(local_buf, local_extra, others)
+    }
+
     pub fn take_wakes(&mut self) -> Vec<Wake> {
         if self.hub.has_crossed() {
             let crossed = self.hub.take_crossed();
@@ -1852,7 +1901,21 @@ impl<A: Authorizer> RelayCore<A> {
         }
         let mut store = lock(&self.store);
         let room = store.ring_room(key);
-        if room.is_none() && self.disk.as_ref().is_none_or(|d| !d.holds(key)) {
+        if room.is_none() {
+            if let Some(disk) = self.disk.as_mut().filter(|d| d.holds(key)) {
+                match self.hub.check_publish(&self.local, key, &records) {
+                    Ok(()) => {
+                        let (cursor, state_bytes) = disk
+                            .admit_unadmitted(key, records, trace)
+                            .inspect_err(|e| self.hub.count_rejected(&e.error))?;
+                        if let Some(state) = state_bytes {
+                            store.hold_state(key, state);
+                        }
+                        return Ok(cursor);
+                    }
+                    Err(error) => return Err(PublishError { error, returned: records }),
+                }
+            }
             let (batch, state_bytes) = self.hub.publish_unadmitted(&self.local, key, records, trace)?;
             if let Some(state) = state_bytes {
                 store.hold_state(key, state);
@@ -2010,7 +2073,7 @@ impl<A: Authorizer> RelayCore<A> {
         let mut preview = MemoryState::new(limits);
         preview.apply(seed, &mut |_| Ok(()))?;
         let state_bytes = preview.bytes();
-        let latest = preview.latest();
+        let latest = preview.latest_cached();
         let pulled = self.feeds.contains_key(key);
         let last = self.cursor(key);
         if pulled {
@@ -2157,9 +2220,16 @@ impl<A: Authorizer> RelayCore<A> {
     /// The ops of the next write of what was published to streams kept on disk, with the store's `Files`: hand them
     /// to it and the result to [`disk_written`](Self::disk_written), one write at a time. `now_ms` is the wall clock,
     /// which names new segments and ages old ones.
+    #[cfg(test)]
     pub(crate) fn take_disk_writes(&mut self, now_ms: u64) -> Option<(Arc<dyn Files>, Vec<FileOp>)> {
         let disk = self.disk.as_mut()?;
         Some((disk.files(), disk.take(now_ms)?))
+    }
+
+    /// Collects the next disk write plan without encoding frames or computing CRCs while `core` is locked.
+    pub(crate) fn take_disk_write_plan(&mut self, now_ms: u64) -> Option<(Arc<dyn Files>, DiskWritePlan)> {
+        let disk = self.disk.as_mut()?;
+        Some((disk.files(), disk.take_plan(now_ms)?))
     }
 
     /// The segments starts behind a ring wait on: read them with `disk::read_asked`, without the core, and hand them
@@ -2194,14 +2264,27 @@ impl<A: Authorizer> RelayCore<A> {
     /// succeeds.
     ///
     /// Returns the event for the timeline when the write started or ended a run of failures.
+    #[cfg(test)]
     pub(crate) fn disk_written(&mut self, result: std::io::Result<()>) -> Option<(&'static str, String)> {
+        self.disk_written_plan(result, None)
+    }
+
+    pub(crate) fn disk_written_plan(
+        &mut self,
+        result: std::io::Result<()>,
+        retry: Option<DiskWritePlan>,
+    ) -> Option<(&'static str, String)> {
         let disk = self.disk.as_mut()?;
         let failing = disk.failing();
         let mut woken = BTreeSet::new();
-        for (key, batch) in disk.written(result) {
-            if self.hub.commit_admitted(&key, &batch) {
-                let _ = lock(&self.store).append(&key, &batch);
-                woken.insert(key);
+        let written = disk.written_with_plan(result, retry);
+        if !written.is_empty() {
+            let mut store = lock(&self.store);
+            for (key, batch) in written {
+                if self.hub.commit_admitted(&key, &batch) {
+                    let _ = store.append(&key, &batch);
+                    woken.insert(key);
+                }
             }
         }
         let told = match (failing, disk.failing()) {
@@ -2336,6 +2419,18 @@ impl<A: Authorizer> RelayCore<A> {
 
     pub fn is_subscribed(&self, id: u64) -> bool {
         self.hub.contains(id)
+    }
+
+    /// Drains all queued events for `id` into `dst` and returns whether `id` remains subscribed.
+    #[inline]
+    pub(crate) fn fill_inbox(&mut self, id: u64, dst: &mut VecDeque<StreamEvent>) -> bool {
+        if let Ok(open) = self.hub.drain_live_into(id, dst) {
+            return open;
+        }
+        while let Some(event) = self.poll(id) {
+            dst.push_back(event);
+        }
+        self.is_subscribed(id)
     }
 
     pub fn unsubscribe(&mut self, id: u64) {

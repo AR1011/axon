@@ -495,6 +495,8 @@ impl Inner {
             // A woken subscription is filled here, under the lock this call already holds, so its poll takes
             // only its own inbox: the subscribers one publish wakes do not queue on the core.
             let mut small = [0u64; 8];
+            let mut local_buf = [0u64; 256];
+            let mut local_extra = Vec::new();
             while core.has_wakes() {
                 if let Some(n) = core.take_local_wakes_small(&mut small) {
                     let mut touched_core = false;
@@ -518,27 +520,33 @@ impl Inner {
                     }
                     continue;
                 }
-                let fresh = core.take_wakes();
-                if fresh.is_empty() {
+                local_extra.clear();
+                let before_others = wakes.len();
+                let n_local = core.take_wakes_split(&mut local_buf, &mut local_extra, &mut wakes);
+                if n_local == 0 && wakes.len() == before_others {
                     break;
                 }
-                let locals = self.locals.lock();
-                for wake in fresh {
-                    match wake {
-                        Wake::Local(id) => {
-                            // Woken at once, not after the loop: measured, a subscriber that runs while the
-                            // rest are filled beats a burst of wakes once the lock is free (726 vs 982 ns/record).
-                            if let Some(target) = locals.get(&id) {
-                                let waker = match target {
-                                    LocalTarget::Single(inbox) => inbox.lock().fill(&mut core, id),
-                                    LocalTarget::Mux(mux) => mux.lock().on_wake(id),
-                                };
-                                if let Some(waker) = waker {
-                                    waker.wake();
+                if n_local > 0 {
+                    let mut touched_core = false;
+                    let locals = self.locals.lock();
+                    for &id in local_buf[..n_local.min(local_buf.len())].iter().chain(local_extra.iter()) {
+                        // Woken at once, not after the loop: measured, a subscriber that runs while the
+                        // rest are filled beats a burst of wakes once the lock is free (726 vs 982 ns/record).
+                        if let Some(target) = locals.get(&id) {
+                            let waker = match target {
+                                LocalTarget::Single(inbox) => {
+                                    touched_core = true;
+                                    inbox.lock().fill(&mut core, id)
                                 }
+                                LocalTarget::Mux(mux) => mux.lock().on_wake(id),
+                            };
+                            if let Some(waker) = waker {
+                                waker.wake();
                             }
                         }
-                        wake => wakes.push(wake),
+                    }
+                    if !touched_core {
+                        break;
                     }
                 }
             }
@@ -774,7 +782,7 @@ async fn write_disk(node: Weak<Inner>, writes: Arc<Notify>) {
         let Some(inner) = node.upgrade() else { return };
         let (taken, reads, aging, expires) = {
             let mut core = inner.core.lock();
-            let taken = core.take_disk_writes(axon::trace::unix_micros() / 1000);
+            let taken = core.take_disk_write_plan(axon::trace::unix_micros() / 1000);
             (taken, core.take_disk_reads(Instant::now().into_std()), core.disk_may_retain(), core.disk_unread_ages())
         };
         drop(inner);
@@ -789,14 +797,20 @@ async fn write_disk(node: Weak<Inner>, writes: Arc<Notify>) {
             continue;
         }
         let mut failed = false;
-        if let Some((files, ops)) = taken {
+        if let Some((files, plan)) = taken {
             // Its own task: a store that panics fails this write, which is taken again, and not the writer. It holds
             // the files, and so their directory, until the write lands, after the node is dropped.
-            let write = tokio::spawn(async move { files.apply(ops).await });
+            let plan = Arc::new(plan);
+            let plan_for_task = plan.clone();
+            let write = tokio::spawn(async move {
+                let ops = plan_for_task.encode();
+                files.apply(ops).await
+            });
             let written = write.await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
             failed = written.is_err();
+            let retry_plan = if failed { Some(Arc::unwrap_or_clone(plan)) } else { None };
             let Some(inner) = node.upgrade() else { return };
-            let told = inner.with(|core| core.disk_written(written));
+            let told = inner.with(|core| core.disk_written_plan(written, retry_plan));
             inner.cursors.notify_waiters();
             if let Some((kind, detail)) = told {
                 inner.cluster.events().record(kind, "", detail);
@@ -1385,8 +1399,7 @@ impl Inbox {
             self.behind = true;
             return None;
         }
-        self.events.extend(std::iter::from_fn(|| core.poll(id)));
-        (self.behind, self.open) = (false, core.is_subscribed(id));
+        (self.behind, self.open) = (false, core.fill_inbox(id, &mut self.events));
         self.waker.take()
     }
 }

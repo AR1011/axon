@@ -951,6 +951,58 @@ fn sub_pollable(hot: &SubHot, cold: &SubCold) -> bool {
     }
 }
 
+/// Single-entry per-`deliver` memo for `CoalesceByKey`, sharing the folded `Snapshot` across
+/// subscribers that hold the exact same sequence of queued data `Arc<[Payload]>` buffers.
+struct CoalesceMemo {
+    sig: [Option<Arc<[Payload]>>; 8],
+    sig_len: usize,
+    snapshot: Snapshot,
+}
+
+#[inline]
+fn event_records_arc(ev: &StreamEvent) -> Option<&Arc<[Payload]>> {
+    match ev {
+        StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => Some(b.records_arc()),
+        StreamEvent::Snapshot(s) => Some(s.records_arc()),
+        _ => None,
+    }
+}
+
+impl CoalesceMemo {
+    #[inline]
+    fn matches(&self, old_front: Option<&StreamEvent>, rest: &VecDeque<StreamEvent>) -> bool {
+        let mut idx = 0usize;
+        for ev in old_front.into_iter().chain(rest.iter()) {
+            if let Some(arc) = event_records_arc(ev) {
+                if idx >= self.sig_len {
+                    return false;
+                }
+                let Some(expected) = &self.sig[idx] else { return false };
+                if !Arc::ptr_eq(arc, expected) {
+                    return false;
+                }
+                idx += 1;
+            }
+        }
+        idx == self.sig_len
+    }
+
+    fn capture(old_front: Option<&StreamEvent>, rest: &VecDeque<StreamEvent>, snapshot: Snapshot) -> Option<Self> {
+        let mut sig: [Option<Arc<[Payload]>>; 8] = [const { None }; 8];
+        let mut sig_len = 0usize;
+        for ev in old_front.into_iter().chain(rest.iter()) {
+            if let Some(arc) = event_records_arc(ev) {
+                if sig_len >= sig.len() {
+                    return None;
+                }
+                sig[sig_len] = Some(arc.clone());
+                sig_len += 1;
+            }
+        }
+        Some(Self { sig, sig_len, snapshot })
+    }
+}
+
 impl SubMut<'_> {
     #[inline]
     fn set_phase(&mut self, phase: Phase) {
@@ -1205,6 +1257,7 @@ impl SubMut<'_> {
         total: &mut QueueUsage,
         hub: &HubLimits,
         coalesced: &mut u64,
+        memo: &mut Option<CoalesceMemo>,
     ) -> Result<(), StreamEvent> {
         if matches!(self.cold.phase, Phase::Snapshot(_)) {
             return Ok(());
@@ -1212,7 +1265,7 @@ impl SubMut<'_> {
         if let Phase::WaitingAt(after) = self.cold.phase {
             self.reach(batch.last());
             return match batch.clone().after(after.sequence) {
-                Some(rest) => self.offer(&rest, total, hub, coalesced),
+                Some(rest) => self.offer(&rest, total, hub, coalesced, memo),
                 None => Ok(()),
             };
         }
@@ -1306,28 +1359,46 @@ impl SubMut<'_> {
                         }
                     }
                 }
-                // Fastest path: update the uniquely-owned front Snapshot in place when all incoming keys exist in it.
-                let mut reused_snap: Option<Snapshot> = None;
-                if fast_ok
-                    && let Some(StreamEvent::Snapshot(snap)) = old_front.as_mut()
-                    && let Some(new_bytes) = coalesce_update_in_place(snap, &self.cold.rest, batch.records())
+                let snapshot = if let Some(m) = memo.as_ref()
+                    && m.matches(old_front.as_ref(), &self.cold.rest)
                 {
-                    snap.set_meta(batch.cursor(), new_bytes);
-                    if let Some(StreamEvent::Snapshot(snap)) = old_front.take() {
-                        reused_snap = Some(snap);
+                    m.snapshot.clone()
+                } else {
+                    // Fastest path: update a uniquely-owned front Snapshot in place when all incoming keys exist in it.
+                    let mut reused_snap: Option<Snapshot> = None;
+                    if fast_ok
+                        && let Some(StreamEvent::Snapshot(snap)) = old_front.as_mut()
+                        && let Some(new_bytes) = coalesce_update_in_place(snap, &self.cold.rest, batch.records())
+                    {
+                        snap.set_meta(batch.cursor(), new_bytes);
+                        if let Some(StreamEvent::Snapshot(snap)) = old_front.take() {
+                            reused_snap = Some(snap);
+                        }
                     }
-                }
-                let snapshot = match reused_snap {
-                    Some(snap) => snap,
-                    None => {
-                        let built = if fast_ok && let Some(StreamEvent::Snapshot(s)) = old_front.as_ref() {
-                            coalesce_merge_sorted(s.records(), &self.cold.rest, batch.records())
-                        } else {
-                            None
-                        };
-                        let (records_arc, snap_bytes) = built
-                            .unwrap_or_else(|| coalesce_fold_all(old_front.as_ref(), &self.cold.rest, batch.records()));
-                        Snapshot::from_arc_parts_sorted(batch.cursor(), records_arc, snap_bytes)
+                    match reused_snap {
+                        Some(snap) => snap,
+                        None => {
+                            let built = if fast_ok && let Some(StreamEvent::Snapshot(s)) = old_front.as_ref() {
+                                coalesce_merge_sorted(
+                                    s.records(),
+                                    s.is_sorted_unique(),
+                                    &self.cold.rest,
+                                    batch.records(),
+                                )
+                            } else {
+                                None
+                            };
+                            let (records_arc, snap_bytes) = built.unwrap_or_else(|| {
+                                coalesce_fold_all(old_front.as_ref(), &self.cold.rest, batch.records())
+                            });
+                            let snap = Snapshot::from_arc_parts_sorted(batch.cursor(), records_arc, snap_bytes);
+                            if let Some(captured) =
+                                CoalesceMemo::capture(old_front.as_ref(), &self.cold.rest, snap.clone())
+                            {
+                                *memo = Some(captured);
+                            }
+                            snap
+                        }
                     }
                 };
                 // Preserve any control events while reusing `self.cold.rest`'s allocation.
@@ -1485,6 +1556,7 @@ fn dedup_sorted_entries<'a>(entries: &mut [(u64, &'a [u8], u32, &'a Payload)]) -
 /// sorts only the new batch records and performs a linear merge without `BTreeMap` or `Bytes::slice`.
 fn coalesce_merge_sorted<'a>(
     base_recs: &'a [Payload],
+    base_sorted: bool,
     rest: &'a VecDeque<StreamEvent>,
     incoming: &'a [Payload],
 ) -> Option<(Arc<[Payload]>, usize)> {
@@ -1538,7 +1610,7 @@ fn coalesce_merge_sorted<'a>(
     };
 
     let max_out = base_recs.len() + new_slice.len();
-    let mut out_stack = [dummy; 128];
+    let mut out_stack = [dummy; 256];
     let mut out_heap: Vec<&Payload> = Vec::new();
     let use_out_stack = max_out <= out_stack.len();
     if !use_out_stack {
@@ -1551,21 +1623,31 @@ fn coalesce_merge_sorted<'a>(
 
     while bi < base_recs.len() && ni < new_slice.len() {
         let b_rec = &base_recs[bi];
-        let b_key = keyed_key_slice(b_rec)?;
-        if let Some(prev) = prev_base_key
-            && b_key <= prev
-        {
-            return None;
-        }
+        let b_key = if base_sorted {
+            let l = u16::from_be_bytes([b_rec[0], b_rec[1]]) as usize;
+            &b_rec[2..2 + l]
+        } else {
+            let k = keyed_key_slice(b_rec)?;
+            if let Some(prev) = prev_base_key
+                && k <= prev
+            {
+                return None;
+            }
+            k
+        };
         let n_key = new_slice[ni].1;
         let chosen = match b_key.cmp(n_key) {
             std::cmp::Ordering::Less => {
-                prev_base_key = Some(b_key);
+                if !base_sorted {
+                    prev_base_key = Some(b_key);
+                }
                 bi += 1;
                 b_rec
             }
             std::cmp::Ordering::Equal => {
-                prev_base_key = Some(b_key);
+                if !base_sorted {
+                    prev_base_key = Some(b_key);
+                }
                 bi += 1;
                 let r = new_slice[ni].3;
                 ni += 1;
@@ -1587,13 +1669,15 @@ fn coalesce_merge_sorted<'a>(
     }
     while bi < base_recs.len() {
         let b_rec = &base_recs[bi];
-        let b_key = keyed_key_slice(b_rec)?;
-        if let Some(prev) = prev_base_key
-            && b_key <= prev
-        {
-            return None;
+        if !base_sorted {
+            let b_key = keyed_key_slice(b_rec)?;
+            if let Some(prev) = prev_base_key
+                && b_key <= prev
+            {
+                return None;
+            }
+            prev_base_key = Some(b_key);
         }
-        prev_base_key = Some(b_key);
         bi += 1;
         snap_bytes += 4 + b_rec.len();
         if use_out_stack {
@@ -1625,7 +1709,15 @@ fn coalesce_fold_all<'a>(
     rest: &'a VecDeque<StreamEvent>,
     incoming: &'a [Payload],
 ) -> (Arc<[Payload]>, usize) {
-    let mut entries: Vec<(u64, &'a [u8], u32, &'a Payload)> = Vec::with_capacity(64);
+    let mut cap = incoming.len();
+    for ev in old_front.into_iter().chain(rest.iter()) {
+        match ev {
+            StreamEvent::Batch(b) | StreamEvent::Replacement { batch: b } => cap += b.records().len(),
+            StreamEvent::Snapshot(s) => cap += s.records().len(),
+            _ => {}
+        }
+    }
+    let mut entries: Vec<(u64, &'a [u8], u32, &'a Payload)> = Vec::with_capacity(cap);
     let mut order = 0u32;
     let mut push_slice = |recs: &'a [Payload]| {
         for rec in recs {
@@ -1751,6 +1843,7 @@ fn deliver(
     let mut rem_records = limits.max_queued_records.saturating_sub(total.records);
     let mut fast_delivered = 0usize;
     let mut any_ended = false;
+    let mut coalesce_memo: Option<CoalesceMemo> = None;
     const FAST_QUEUED_MASK: u8 = FLAG_LIVE | FLAG_UNPLACED | FLAG_HAS_INFLIGHT | FLAG_HAS_AT;
     for &slot in &stream.subscribers {
         let hot = subs.hot_mut(slot).expect("subscribers are live subscriptions");
@@ -1807,7 +1900,7 @@ fn deliver(
         }
         let mut sub = subs.slot_mut(slot).expect("subscribers are live subscriptions");
         let before = stats.coalesced;
-        let res = sub.offer(batch, total, limits, &mut stats.coalesced);
+        let res = sub.offer(batch, total, limits, &mut stats.coalesced, &mut coalesce_memo);
         coalesced += stats.coalesced - before;
         if let Err(terminal) = res {
             stats.count(&terminal);
@@ -2634,7 +2727,7 @@ impl<A: Authorizer> StreamHub<A> {
         }
         if let Some(state) = &mut stream.state {
             // Admitted by the same state under the same limits, so it fits.
-            let _ = state.apply(batch.records(), &mut |_| Ok(()));
+            let _ = state.apply_no_rollback(batch.records());
         }
         deliver(stream, subs, total, limits, stats, ns_stats, demand, key, batch);
         self.check();
@@ -3211,6 +3304,42 @@ impl<A: Authorizer> StreamHub<A> {
             Some((event, _, more)) => (Some(event), more, open),
             None => (None, false, open),
         })
+    }
+
+    /// Single-lookup fast path draining all queued events for a live, non-recovering subscription directly
+    /// into `dst`. Returns `Ok(true)` if handled (subscription remains open), `Ok(false)` if unknown,
+    /// or `Err(())` when recovery, held snapshots, or terminal cleanup require the general poll loop.
+    #[inline]
+    pub(crate) fn drain_live_into(&mut self, id: u64, dst: &mut VecDeque<StreamEvent>) -> Result<bool, ()> {
+        let Some(slot) = self.subs.slot_of(id) else { return Ok(false) };
+        let Some(hot) = self.subs.hot_mut(slot) else { return Ok(false) };
+        if (hot.flags & (FLAG_RECOVERING | FLAG_DONE | FLAG_HAS_HELD)) != 0 || hot.tail != 0 || hot.terminal.is_some() {
+            return Err(());
+        }
+        let Some(front) = hot.front.take() else {
+            return Ok(true);
+        };
+        let has_rest = (hot.flags & FLAG_HAS_REST) != 0;
+        let usage = std::mem::take(&mut hot.usage);
+        let ns_idx = hot.ns_idx;
+        if usage.events != 0 {
+            self.total.bytes -= usage.bytes;
+            self.total.records -= usage.records;
+            self.stats.delivered_bytes += usage.bytes as u64;
+            self.stats.delivered_records += usage.records as u64;
+            if let Some(ns) = self.ns_stats.get_mut(ns_idx as usize) {
+                ns.delivered_bytes += usage.bytes as u64;
+                ns.delivered_records += usage.records as u64;
+            }
+        }
+        dst.push_back(front);
+        if has_rest {
+            hot.flags &= !FLAG_HAS_REST;
+            if let Some(sub) = self.subs.slot_mut(slot) {
+                dst.extend(sub.cold.rest.drain(..));
+            }
+        }
+        Ok(true)
     }
 
     /// Single-lookup fast path for local polling when the subscription is neither recovering nor ended.

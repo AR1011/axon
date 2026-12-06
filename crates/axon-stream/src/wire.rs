@@ -707,28 +707,41 @@ fn get_records(r: &mut Reader<'_>) -> Option<(Arc<[Payload]>, usize, usize)> {
         let rec = Bytes::copy_from_slice(&slice[4..end]);
         return Some((Arc::from([rec]), payload_bytes, end));
     }
-    let mut block = BytesMut::with_capacity(end);
-    block.extend_from_slice(&slice[..end]);
+    let mut block = BytesMut::with_capacity(payload_bytes);
     let mut off = 0usize;
-    let mut block = Some(block);
+    if use_inline {
+        for &len in &inline_lens[..n] {
+            let len = len as usize;
+            block.extend_from_slice(&slice[off + 4..off + 4 + len]);
+            off += 4 + len;
+        }
+    } else {
+        for _ in 0..n {
+            let len = u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]) as usize;
+            block.extend_from_slice(&slice[off + 4..off + 4 + len]);
+            off += 4 + len;
+        }
+    }
+    let packed = block.freeze();
+    let mut pos = 0usize;
+    let mut scan_off = 0usize;
     let records: Arc<[Payload]> = (0..n)
         .map(|i| {
             let len = if use_inline {
                 inline_lens[i] as usize
             } else {
-                let l = u32::from_be_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]) as usize;
-                off += 4 + l;
+                let l = u32::from_be_bytes([
+                    slice[scan_off],
+                    slice[scan_off + 1],
+                    slice[scan_off + 2],
+                    slice[scan_off + 3],
+                ]) as usize;
+                scan_off += 4 + l;
                 l
             };
-            if i + 1 == n {
-                let mut last = block.take().expect("last record consumes block");
-                last.advance(4);
-                last.freeze()
-            } else {
-                let b = block.as_mut().expect("block present before last record");
-                b.advance(4);
-                b.split_to(len).freeze()
-            }
+            let rec = packed.slice(pos..pos + len);
+            pos += len;
+            rec
         })
         .collect();
     Some((records, payload_bytes, end))

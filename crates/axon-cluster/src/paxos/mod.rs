@@ -22,10 +22,10 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use self::core::{
-    Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, META_SCHEMA, MetaRep, MetaReq, Out,
-    Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
-    decode_meta_rep, decode_meta_req, encode_answers, encode_held, encode_held_ask, encode_items, encode_meta_inspect,
-    encode_meta_put_value, encode_meta_rep, node_of,
+    Acceptor, Answer, HELD_SCHEMA, Item, LoadedLog, MAX_ACCEPTORS, MAX_LEASE, META_SCHEMA, MetaRep, MetaReqBorrowed,
+    Out, Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
+    decode_meta_rep, decode_meta_req_borrowed, encode_answers, encode_held, encode_held_ask, encode_items,
+    encode_meta_inspect, encode_meta_put_value, encode_meta_rep, node_of,
 };
 use crate::ownership::{LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, lease_hold, lease_wait};
 use crate::{
@@ -228,7 +228,7 @@ impl PaxosLeases {
             renewal: Mutex::new(None),
             gone: Mutex::default(),
             meta_seq: Mutex::default(),
-            meta_locks: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
+            meta_locks: (0..4096).map(|_| tokio::sync::Mutex::new(())).collect(),
             links,
             acquired: AtomicU64::new(0),
             held_by_other: AtomicU64::new(0),
@@ -646,8 +646,9 @@ impl Shared {
         Ok(Err(rx))
     }
 
-    /// Handles a `MetaReq` at this node's acceptor, holding `PutValue` replies until synced.
-    fn accept_meta(&self, req: MetaReq, to: MetaTo) -> Result<(), &'static str> {
+    /// Handles a borrowed `MetaReqBorrowed` at this node's acceptor, encoding inspect replies directly
+    /// and holding `PutValue` replies until synced.
+    fn accept_meta_borrowed(&self, req: MetaReqBorrowed<'_>, reply: Reply) -> Result<(), &'static str> {
         let now = self.now();
         let mut acceptor = self.acceptor.get().ok_or("not serving as an acceptor")?.lock();
         let Accepting { core, swept, meta_waiting, held_cache, .. } = &mut *acceptor;
@@ -659,18 +660,25 @@ impl Shared {
             }
             self.writes.notify_one();
         }
-        let (rep, frame) = match req {
-            MetaReq::Inspect { key } => (core.inspect_key(&key, now), None),
-            MetaReq::PutValue { key, epoch, node, seq, value } => core.put_value(&key, epoch, &node, seq, value, now),
-        };
-        let Some(frame) = frame else {
-            drop(acceptor);
-            to.send(rep);
-            return Ok(());
-        };
-        meta_waiting.push((frame, to, rep));
-        self.writes.notify_one();
-        Ok(())
+        match req {
+            MetaReqBorrowed::Inspect { key } => {
+                let encoded = core.encode_inspect_key(key, now);
+                drop(acceptor);
+                let _ = reply.send(encoded);
+                Ok(())
+            }
+            MetaReqBorrowed::PutValue { key, epoch, node, seq, value } => {
+                let (rep, frame) = core.put_value(key, epoch, node, seq, value, now);
+                let Some(frame) = frame else {
+                    drop(acceptor);
+                    let _ = reply.send(encode_meta_rep(&rep));
+                    return Ok(());
+                };
+                meta_waiting.push((frame, MetaTo::Peer(reply), rep));
+                self.writes.notify_one();
+                Ok(())
+            }
+        }
     }
 
     async fn ask_meta_remote(&self, acceptor: usize, body: Bytes) -> Option<MetaRep> {
@@ -694,12 +702,19 @@ impl Shared {
     }
 
     #[inline]
-    fn meta_lock(&self, key: &str) -> &tokio::sync::Mutex<()> {
+    fn key_hash(key: &str) -> u64 {
         let mut h = 0u64;
         for &b in key.as_bytes() {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
-        &self.meta_locks[(h as usize) & (self.meta_locks.len() - 1)]
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn meta_lock(&self, key: &str) -> &tokio::sync::Mutex<()> {
+        &self.meta_locks[(Self::key_hash(key) as usize) & (self.meta_locks.len() - 1)]
     }
 
     fn next_meta_seq(&self, key: &str, epoch: u64, floor_seq: u64) -> u64 {
@@ -755,7 +770,8 @@ impl Shared {
         }
 
         let local = self.local.get();
-        let mut remotes: Vec<usize> = Vec::with_capacity(acceptors);
+        let mut remotes = [0usize; MAX_ACCEPTORS];
+        let mut remotes_len = 0usize;
         for acceptor in 0..acceptors {
             if local == Some(&self.cfg.acceptors[acceptor]) {
                 record(
@@ -767,33 +783,84 @@ impl Shared {
                     &mut best_value,
                 );
             } else {
-                remotes.push(acceptor);
+                remotes[remotes_len] = acceptor;
+                remotes_len += 1;
             }
         }
-        if answered < majority && !remotes.is_empty() {
+        if answered < majority && remotes_len > 0 {
             type MetaFuture<'a> = Pin<Box<dyn Future<Output = Option<MetaRep>> + Send + 'a>>;
             let body = encode_meta_inspect(key);
-            let mut futs: Vec<Option<MetaFuture<'_>>> = Vec::with_capacity(remotes.len());
-            for acceptor in remotes {
-                let body = body.clone();
-                futs.push(Some(Box::pin(self.ask_meta_remote(acceptor, body))));
+            let need = majority - answered;
+            // Rotate remotes by key hash so healthy quorum reads spread across peers, preferring non-failing links.
+            if remotes_len > 1 {
+                let rot = (Self::key_hash(key) as usize) % remotes_len;
+                remotes[..remotes_len].rotate_left(rot);
+                if remotes_len > need {
+                    let mut ordered = [0usize; MAX_ACCEPTORS];
+                    let mut n = 0usize;
+                    for &acc in &remotes[..remotes_len] {
+                        if self.links[acc].lock().error.is_none() {
+                            ordered[n] = acc;
+                            n += 1;
+                        }
+                    }
+                    if n > 0 && n < remotes_len {
+                        for &acc in &remotes[..remotes_len] {
+                            if self.links[acc].lock().error.is_some() {
+                                ordered[n] = acc;
+                                n += 1;
+                            }
+                        }
+                        remotes[..remotes_len].copy_from_slice(&ordered[..remotes_len]);
+                    }
+                }
             }
-            let mut remaining = futs.len();
-            while remaining > 0 && answered < majority {
-                let rep = std::future::poll_fn(|cx| {
-                    for slot in &mut futs {
+            let mut futs: [Option<MetaFuture<'_>>; MAX_ACCEPTORS] = [const { None }; MAX_ACCEPTORS];
+            let initial = if remotes_len > need { need } else { remotes_len };
+            for i in 0..initial {
+                futs[i] = Some(Box::pin(self.ask_meta_remote(remotes[i], body.clone())));
+            }
+            let mut launched = initial;
+            let mut active = initial;
+            let hedge_delay = Duration::from_millis(5).min(self.cfg.patience() / 4);
+            let mut hedge = std::pin::pin!(tokio::time::sleep(hedge_delay));
+            while (active > 0 || launched < remotes_len) && answered < majority {
+                if launched < remotes_len && answered + active < majority {
+                    for i in launched..remotes_len {
+                        futs[i] = Some(Box::pin(self.ask_meta_remote(remotes[i], body.clone())));
+                        active += 1;
+                    }
+                    launched = remotes_len;
+                }
+                let hedged = launched < remotes_len;
+                let event = std::future::poll_fn(|cx| {
+                    for slot in &mut futs[..launched] {
                         if let Some(fut) = slot.as_mut()
                             && let Poll::Ready(res) = fut.as_mut().poll(cx)
                         {
                             *slot = None;
-                            return Poll::Ready(res);
+                            return Poll::Ready(Some(res));
                         }
+                    }
+                    if hedged && hedge.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
                     }
                     Poll::Pending
                 })
                 .await;
-                remaining -= 1;
-                record(rep, &mut answered, &mut warming, &mut max_promise, &mut best_live, &mut best_value);
+                match event {
+                    Some(rep) => {
+                        active -= 1;
+                        record(rep, &mut answered, &mut warming, &mut max_promise, &mut best_live, &mut best_value);
+                    }
+                    None => {
+                        for i in launched..remotes_len {
+                            futs[i] = Some(Box::pin(self.ask_meta_remote(remotes[i], body.clone())));
+                            active += 1;
+                        }
+                        launched = remotes_len;
+                    }
+                }
             }
         }
         if answered < majority {
@@ -827,7 +894,8 @@ impl Shared {
         let acceptors = self.cfg.acceptors.len();
         let majority = acceptors / 2 + 1;
         let local = self.local.get();
-        let mut futs: Vec<Option<MetaFuture<'_>>> = Vec::with_capacity(acceptors);
+        let mut futs: [Option<MetaFuture<'_>>; MAX_ACCEPTORS] = [const { None }; MAX_ACCEPTORS];
+        let mut futs_len = 0usize;
         let (mut accepted, mut refused, mut warming, mut full, mut done) = (0usize, 0usize, 0usize, 0usize, 0usize);
 
         let body = if acceptors > 1 || local != Some(&self.cfg.acceptors[0]) {
@@ -865,20 +933,22 @@ impl Shared {
                 }
             } else {
                 let body = body.as_ref().expect("encoded for remote acceptors").clone();
-                futs.push(Some(Box::pin(self.ask_meta_remote(acceptor, body))));
+                futs[futs_len] = Some(Box::pin(self.ask_meta_remote(acceptor, body)));
+                futs_len += 1;
             }
         }
         // Poll remote quorum writes before the local sync waiter so remote RPCs start immediately.
         if let Some(waiter) = local_waiter {
-            futs.push(Some(waiter));
+            futs[futs_len] = Some(waiter);
+            futs_len += 1;
         }
         if accepted >= majority {
             return if self.holds_local(key) == Some(epoch) { Ok(()) } else { Err(OwnershipError::Lost) };
         }
-        let mut remaining = futs.len();
+        let mut remaining = futs_len;
         while remaining > 0 && accepted + (acceptors - done) >= majority {
             let rep = std::future::poll_fn(|cx| {
-                for slot in &mut futs {
+                for slot in &mut futs[..futs_len] {
                     if let Some(fut) = slot.as_mut()
                         && let Poll::Ready(res) = fut.as_mut().poll(cx)
                     {
@@ -1146,8 +1216,8 @@ impl OwnershipAuthority for PaxosLeases {
             let shared = self.0.clone();
             cluster.endpoint(META, self.0.protocol, META_SCHEMA).lane(Lane::Control).serve(move |_, body, reply| {
                 let reply = reply.ok_or(Rejection::InvalidMessage)?;
-                let req = decode_meta_req(body).ok_or(Rejection::InvalidMessage)?;
-                shared.accept_meta(req, MetaTo::Peer(reply)).map_err(|_| Rejection::Stopped)
+                let req = decode_meta_req_borrowed(&body).ok_or(Rejection::InvalidMessage)?;
+                shared.accept_meta_borrowed(req, reply).map_err(|_| Rejection::Stopped)
             })?;
             Ok(())
         })

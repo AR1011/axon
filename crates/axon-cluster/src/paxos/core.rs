@@ -8,7 +8,7 @@ use std::ops::Index;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axon::files::{FileOp, Files};
+use axon::files::{FileOp, Files, crc32};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::ownership::MAX_LEASE_VALUE_BYTES;
@@ -55,55 +55,6 @@ impl Hasher for FxHasher {
 
 type FxBuildHasher = BuildHasherDefault<FxHasher>;
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-
-/// Slicing-by-8 IEEE CRC-32 lookup tables (bit-identical to `axon::files::crc32`).
-static CRC_TABLES: [[u32; 256]; 8] = {
-    let mut tables = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
-            k += 1;
-        }
-        tables[0][i] = c;
-        i += 1;
-    }
-    let mut t = 1;
-    while t < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = tables[t - 1][i];
-            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
-            i += 1;
-        }
-        t += 1;
-    }
-    tables
-};
-
-#[inline]
-fn crc32_fast(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    let (chunks, remainder) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        crc = CRC_TABLES[7][(lo & 0xff) as usize]
-            ^ CRC_TABLES[6][((lo >> 8) & 0xff) as usize]
-            ^ CRC_TABLES[5][((lo >> 16) & 0xff) as usize]
-            ^ CRC_TABLES[4][(lo >> 24) as usize]
-            ^ CRC_TABLES[3][(hi & 0xff) as usize]
-            ^ CRC_TABLES[2][((hi >> 8) & 0xff) as usize]
-            ^ CRC_TABLES[1][((hi >> 16) & 0xff) as usize]
-            ^ CRC_TABLES[0][(hi >> 24) as usize];
-    }
-    for &b in remainder {
-        crc = CRC_TABLES[0][((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
 
 #[inline]
 fn take_slice<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -448,11 +399,10 @@ pub(crate) struct StoredValue {
     pub data: Option<Bytes>,
 }
 
-/// Request on the `axon.lease.meta` endpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum MetaReq {
-    Inspect { key: Arc<str> },
-    PutValue { key: Arc<str>, epoch: u64, node: Arc<str>, seq: u64, value: Option<Bytes> },
+/// Zero-copy borrowed request on the `axon.lease.meta` endpoint.
+pub(crate) enum MetaReqBorrowed<'a> {
+    Inspect { key: &'a str },
+    PutValue { key: &'a str, epoch: u64, node: &'a str, seq: u64, value: Option<Bytes> },
 }
 
 /// Reply on the `axon.lease.meta` endpoint.
@@ -511,17 +461,17 @@ pub(crate) fn encode_meta_put_value(key: &str, epoch: u64, node: &str, seq: u64,
     out.freeze()
 }
 
-pub(crate) fn decode_meta_req(body: Bytes) -> Option<MetaReq> {
+pub(crate) fn decode_meta_req_borrowed(body: &Bytes) -> Option<MetaReqBorrowed<'_>> {
     let mut buf = &body[..];
     let req = match take_u8(&mut buf)? {
-        META_INSPECT => MetaReq::Inspect { key: Arc::from(take_str_slice(&mut buf)?) },
+        META_INSPECT => MetaReqBorrowed::Inspect { key: take_str_slice(&mut buf)? },
         META_PUT_VALUE => {
-            let key = Arc::from(take_str_slice(&mut buf)?);
+            let key = take_str_slice(&mut buf)?;
             let epoch = take_u64(&mut buf)?;
-            let node = Arc::from(take_str_slice(&mut buf)?);
+            let node = take_str_slice(&mut buf)?;
             let seq = take_u64(&mut buf)?;
-            let value = take_opt_bytes_ref(&body, &mut buf)?;
-            MetaReq::PutValue { key, epoch, node, seq, value }
+            let value = take_opt_bytes_ref(body, &mut buf)?;
+            MetaReqBorrowed::PutValue { key, epoch, node, seq, value }
         }
         _ => return None,
     };
@@ -762,7 +712,7 @@ fn put_frame(out: &mut BytesMut, body: impl FnOnce(&mut BytesMut)) {
     out.put_u64(0);
     body(out);
     let len = (out.len() - at - 8) as u32;
-    let crc = crc32_fast(&out[at + 8..]);
+    let crc = crc32(&out[at + 8..]);
     out[at..at + 4].copy_from_slice(&len.to_be_bytes());
     out[at + 4..at + 8].copy_from_slice(&crc.to_be_bytes());
 }
@@ -840,7 +790,7 @@ fn parse_log_header(mut data: &[u8]) -> Option<(u64, &[u8])> {
     let len = take_u32(&mut data)? as usize;
     let crc = take_u32(&mut data)?;
     let mut header = take_slice(&mut data, len)?;
-    if crc32_fast(header) != crc {
+    if crc32(header) != crc {
         return None;
     }
     if header.len() != 15
@@ -867,7 +817,7 @@ fn stream_log_records(mut data: &[u8], mut on_record: impl FnMut(RawRecord<'_>))
     while let Some(len) = take_u32(&mut data) {
         let Some(crc) = take_u32(&mut data) else { break };
         let Some(mut body) = take_slice(&mut data, len as usize) else { break };
-        if crc32_fast(body) != crc {
+        if crc32(body) != crc {
             break;
         }
         let Some(code) = take_u8(&mut body) else { break };
@@ -1165,6 +1115,11 @@ impl Log {
     }
 }
 
+#[inline]
+fn value_wire_bytes(key: &str, v: &StoredValue) -> u64 {
+    (28 + key.len() + v.data.as_ref().map_or(0, Bytes::len)) as u64
+}
+
 pub(crate) struct Acceptor {
     ready_at: Duration,
     /// The epoch every key without a slot has promised: the clock when the wait ends, then
@@ -1177,6 +1132,8 @@ pub(crate) struct Acceptor {
     nodes: Vec<Arc<str>>,
     /// Slots with a lease, live or not: what the log holds.
     stored: usize,
+    /// Estimated log rewrite bytes for all stored metadata values across `slots`, maintained incrementally.
+    value_bytes: u64,
     /// Earliest timestamp at which any slot can be evicted by `sweep`.
     min_evict_at: Duration,
     /// Incremented whenever any slot's lease holder is added, changed, released, or forgotten.
@@ -1204,6 +1161,7 @@ impl Acceptor {
             slots: SlotTable::new(),
             nodes: Vec::new(),
             stored: 0,
+            value_bytes: 0,
             min_evict_at: Duration::MAX,
             held_gen: 0,
             max,
@@ -1234,6 +1192,7 @@ impl Acceptor {
                 self.slots.insert_new(key, slot);
             }
             for (key, val) in stored.values {
+                self.value_bytes += value_wire_bytes(&key, &val);
                 if let Some(slot) = self.slots.get_mut(&key) {
                     slot.value = Some(val);
                 } else {
@@ -1263,17 +1222,23 @@ impl Acceptor {
         (self.top, self.floor) = (loaded.top, self.floor.max(loaded.top));
         let (until, floor) = (self.ready_at, Ballot { epoch: self.floor, node: Arc::from("") });
         let mut stored_leases = 0usize;
+        let mut value_bytes = 0u64;
         for entry in loaded.slots.entries.iter_mut().flatten() {
+            let key = &entry.0;
             let slot = &mut entry.1;
             slot.promise = floor.clone();
             if let Some((_, u)) = &mut slot.lease {
                 *u = until;
                 stored_leases += 1;
             }
+            if let Some(v) = &slot.value {
+                value_bytes += value_wire_bytes(key, v);
+            }
             slot.touched = now;
             self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
         }
         self.stored = stored_leases;
+        self.value_bytes = value_bytes;
         self.slots = loaded.slots;
         self.nodes = loaded.nodes;
         self.log = Some(Log {
@@ -1553,6 +1518,49 @@ impl Acceptor {
         }
     }
 
+    /// Directly encodes an inspect reply for `key` without cloning `Arc<str>` or `StoredValue`.
+    pub fn encode_inspect_key(&self, key: &str, now: Duration) -> Bytes {
+        if self.warming(now) {
+            return Bytes::from_static(&[META_WARMING]);
+        }
+        match self.slots.get(key) {
+            Some(slot) => {
+                let live = slot.live(now);
+                let holder_len = live.map_or(1, |b| 1 + 8 + 2 + b.node.len());
+                let val_len = slot.value.as_ref().map_or(1, |v| 1 + 8 + 8 + v.data.as_ref().map_or(1, |d| 3 + d.len()));
+                let mut out = BytesMut::with_capacity(1 + holder_len + 8 + val_len);
+                out.put_u8(META_INSPECTED);
+                match live {
+                    Some(b) => {
+                        out.put_u8(1);
+                        out.put_u64(b.epoch);
+                        put_str(&mut out, &b.node);
+                    }
+                    None => out.put_u8(0),
+                }
+                out.put_u64(slot.promise.epoch.max(self.floor));
+                match &slot.value {
+                    Some(v) => {
+                        out.put_u8(1);
+                        out.put_u64(v.epoch);
+                        out.put_u64(v.seq);
+                        put_opt_bytes(&mut out, v.data.as_ref());
+                    }
+                    None => out.put_u8(0),
+                }
+                out.freeze()
+            }
+            None => {
+                let mut out = BytesMut::with_capacity(11);
+                out.put_u8(META_INSPECTED);
+                out.put_u8(0);
+                out.put_u64(self.floor);
+                out.put_u8(0);
+                out.freeze()
+            }
+        }
+    }
+
     /// Fenced write of an opaque metadata value bound to `key`. Requires a live lease held by
     /// `(epoch, node)`, an admitted promise, and a non-decreasing `(epoch, seq)` version.
     /// Returns the reply and the log frame that must be synced before answering, if any.
@@ -1613,6 +1621,10 @@ impl Acceptor {
         if let Some(log) = self.log.as_mut() {
             slot.logged = log.record_value(key, &stored);
         }
+        if let Some(old) = &slot.value {
+            self.value_bytes -= value_wire_bytes(key, old);
+        }
+        self.value_bytes += value_wire_bytes(key, &stored);
         slot.value = Some(stored);
         let log = self.log.as_ref().filter(|l| !l.failing);
         let wait = log.and_then(|l| (slot.logged > l.synced).then_some(slot.logged));
@@ -1694,7 +1706,7 @@ impl Acceptor {
         if now < self.min_evict_at {
             return;
         }
-        let Self { floor, slots, stored, held_gen, log, .. } = self;
+        let Self { floor, slots, stored, value_bytes, held_gen, log, .. } = self;
         let wait = self.wait;
         let mut next_evict = Duration::MAX;
         slots.retain(|key, slot| {
@@ -1715,6 +1727,9 @@ impl Acceptor {
                 if slot.has_live_value() {
                     return true;
                 }
+                if let Some(old) = &slot.value {
+                    *value_bytes -= value_wire_bytes(key, old);
+                }
             }
             alive
         });
@@ -1725,16 +1740,13 @@ impl Acceptor {
     /// lease, one `VALUE` per stored metadata value, and `TOP`, replacing the file, or the frames logged since the last.
     pub fn take_write(&mut self) -> Option<Vec<FileOp>> {
         let leases = self.stored;
+        let value_bytes = self.value_bytes;
+        debug_assert_eq!(
+            value_bytes,
+            self.slots.iter().filter_map(|(k, s)| s.value.as_ref().map(|v| value_wire_bytes(k, v))).sum::<u64>()
+        );
         let log = self.log.as_mut().filter(|l| l.writing.is_none())?;
         let live = leases as u64 * log.per_lease;
-        let value_bytes: u64 = self
-            .slots
-            .iter()
-            .filter_map(|(k, s)| {
-                let v = s.value.as_ref()?;
-                Some((28 + k.len() + v.data.as_ref().map_or(0, Bytes::len)) as u64)
-            })
-            .sum();
         let (ops, writing) =
             if log.compact || log.bytes + log.unwritten.len() as u64 > COMPACT_AT.max(4 * (live + value_bytes)) {
                 let cap = if live > 0 { live as usize + 64 } else { leases * 64 + 64 } + value_bytes as usize;
