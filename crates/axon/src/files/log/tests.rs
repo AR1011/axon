@@ -1098,3 +1098,218 @@ fn random_seed(seed: u64) -> [u64; 3] {
     removed += writes.iter().flatten().filter(|op| matches!(op, FileOp::Remove(_))).count() as u64;
     [copied, cut, removed]
 }
+
+#[test]
+fn log_reader_clamps_to_durable_and_paginates_cleanly() {
+    let files = MemoryFiles::new();
+    let cfg = small(true);
+    let mut log = open(&files, &cfg).expect("open");
+    let reader = log.reader();
+
+    let a1 = log.append(b"k", 1, Bytes::from_static(b"one")).expect("a1");
+    let a2 = log.append(b"k", 1, Bytes::from_static(b"two")).expect("a2");
+    // Unwritten tail is invisible to concurrent LogReader.
+    let empty = now(reader.read_page(b"k", Address::default(), Lsn(u64::MAX), usize::MAX)).expect("page");
+    assert_eq!(empty, LogPage { entries: Vec::new(), durable: Lsn(0), next: None });
+
+    flush(&mut log);
+    assert_eq!(reader.durable(), a2.lsn);
+    // Clamped to a1.lsn returns only the first record.
+    let p1 = now(reader.read_page(b"k", Address::default(), a1.lsn, usize::MAX)).expect("p1");
+    assert_eq!(p1.entries, [record(1, 1, "one")]);
+    assert_eq!(p1.durable, a2.lsn);
+    assert_eq!(p1.next, None);
+
+    // Append more records and paginate one record at a time.
+    let a3 = log.append(b"k", 1, Bytes::from_static(b"three")).expect("a3");
+    let a4 = log.append(b"k", 2, Bytes::from_static(b"four")).expect("a4");
+    flush(&mut log);
+    assert_eq!(reader.durable(), a4.lsn);
+
+    // Uncommitted record after durable must remain invisible.
+    let _unwritten = log.append(b"k", 2, Bytes::from_static(b"five")).expect("a5");
+
+    let mut collected = Vec::new();
+    let mut cursor = Address::default();
+    loop {
+        let page = now(reader.read_page(b"k", cursor, Lsn(u64::MAX), 1)).expect("page");
+        assert_eq!(page.durable, a4.lsn);
+        assert_eq!(page.entries.len(), 1);
+        collected.extend(page.entries);
+        match page.next {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(collected, [record(1, 1, "one"), record(1, 2, "two"), record(1, 3, "three"), record(2, 1, "four")]);
+
+    // read_range returns inclusive [from, through].
+    let slice = now(reader.read_range(b"k", at(1, 2), at(1, 3), usize::MAX)).expect("range");
+    assert_eq!(slice, [record(1, 2, "two"), record(1, 3, "three")]);
+    let _ = a3;
+}
+
+#[test]
+fn truncate_after_rewinds_divergent_tail_across_reopen_and_compaction() {
+    for preallocate in [true, false] {
+        let files = MemoryFiles::new();
+        let mut cfg = small(preallocate);
+        cfg.max_bytes = cfg.segment_bytes * 2;
+        let mut log = open(&files, &cfg).expect("open");
+        let reader = log.reader();
+
+        let _ = log.append(b"k", 1, Bytes::from_static(b"r1")).unwrap();
+        let _ = log.append(b"k", 1, Bytes::from_static(b"r2-bad")).unwrap();
+        let _ = log.append(b"k", 2, Bytes::from_static(b"r3-bad")).unwrap();
+        flush(&mut log);
+
+        // Uncommitted truncate_after is not yet visible to LogReader until flushed.
+        let t_lsn = log.truncate_after(b"k", at(1, 1)).unwrap();
+        assert_eq!(
+            now(reader.read(b"k", Address::default(), usize::MAX)).unwrap(),
+            [record(1, 1, "r1"), record(1, 2, "r2-bad"), record(2, 1, "r3-bad")]
+        );
+        // Live Log already rewrote its key index and kept fence == 2.
+        let info = log.key(b"k").unwrap();
+        assert_eq!(info.fence, 2);
+        assert_eq!(info.epochs, [(1, 1)]);
+
+        flush(&mut log);
+        assert!(log.durable() >= t_lsn);
+        assert_eq!(now(reader.read(b"k", Address::default(), usize::MAX)).unwrap(), [record(1, 1, "r1")]);
+
+        // Reopen reproduces identical state and fence.
+        log = reopen(&files, &log);
+        assert_eq!(entries(&log, b"k"), [record(1, 1, "r1")]);
+        assert_eq!(log.key(b"k").unwrap().fence, 2);
+
+        // New leader in epoch 2 appends fresh record at (2, 1).
+        let fresh = log.append(b"k", 2, Bytes::from_static(b"r3-good")).unwrap();
+        assert_eq!(fresh.at, at(2, 1));
+        flush(&mut log);
+
+        // Force segment rollover and copy-forward compaction so segment 1 is compacted and removed.
+        let pad = Bytes::from(vec![b'x'; 1000]);
+        for _ in 0..3 {
+            let mut n = 0u64;
+            while log.segments.len() < 3 && n < 200 {
+                let a = log.append(b"churn", 1, pad.clone()).unwrap();
+                log.trim(b"churn", a.at).unwrap();
+                flush(&mut log);
+                n += 1;
+            }
+        }
+        // Reopen after compaction: old divergent records must NEVER reappear, and fresh (2, 1) stays.
+        let reopened = open(&files, &cfg).expect("reopen after compaction");
+        assert_eq!(entries(&reopened, b"k"), [record(1, 1, "r1"), record(2, 1, "r3-good")]);
+
+        // Truncating below checkpoint is refused with Gap.
+        let mut log = reopened;
+        log.checkpoint(b"k", at(2, 1), Bytes::from_static(b"snap")).unwrap();
+        flush(&mut log);
+        assert!(matches!(log.truncate_after(b"k", at(1, 1)), Err(LogError::Gap { .. })));
+        // Truncating at checkpoint is a clean no-op when no records sit above it.
+        assert!(log.truncate_after(b"k", at(2, 1)).is_ok());
+    }
+}
+
+#[test]
+fn meta_slots_group_commit_reopen_and_survive_compaction() {
+    for preallocate in [true, false] {
+        let files = MemoryFiles::new();
+        let mut cfg = small(preallocate);
+        cfg.max_bytes = cfg.segment_bytes * 2;
+        let mut log = open(&files, &cfg).expect("open");
+        let reader = log.reader();
+
+        // Group-commit metadata alongside regular records.
+        let m1 = log.put_meta(b"term", Bytes::from_static(b"1")).unwrap();
+        let r1 = log.append(b"k", 1, Bytes::from_static(b"v1")).unwrap();
+        let m2 = log.put_meta(b"vote", Bytes::from_static(b"node-a")).unwrap();
+        assert_eq!(log.meta(b"term"), Some(Bytes::from_static(b"1")));
+        assert_eq!(reader.meta(b"term"), None, "not durable yet");
+        assert!(m1 < r1.lsn && r1.lsn < m2);
+        // Metadata slots do not appear in regular key listings.
+        assert_eq!(log.keys(None, 10).len(), 1);
+
+        flush(&mut log);
+        assert_eq!(reader.meta(b"term"), Some(Bytes::from_static(b"1")));
+        assert_eq!(reader.meta(b"vote"), Some(Bytes::from_static(b"node-a")));
+
+        // Overwrite and empty-value semantics vs explicit delete_meta.
+        log.put_meta(b"term", Bytes::from_static(b"2")).unwrap();
+        log.put_meta(b"empty", Bytes::new()).unwrap();
+        assert_eq!(reader.meta(b"term"), Some(Bytes::from_static(b"1")), "old durable value until flush");
+        flush(&mut log);
+        assert_eq!(reader.meta(b"term"), Some(Bytes::from_static(b"2")));
+        assert_eq!(reader.meta(b"empty"), Some(Bytes::new()));
+
+        // Force segment rollover + copy-forward compaction so segment 1 is copied forward and deleted.
+        let pad = Bytes::from(vec![b'p'; 1000]);
+        let mut i = 0;
+        while log.segments.keys().next().copied() == Some(1) && i < 400 {
+            let a = log.append(b"fill", 1, pad.clone()).unwrap();
+            log.trim(b"fill", a.at).unwrap();
+            flush(&mut log);
+            i += 1;
+        }
+        assert!(log.segments.keys().next().copied().unwrap() > 1, "segment 1 compacted away");
+        assert!(log.stats().copied_bytes > 0);
+
+        // Reopen after segment 1 is gone: meta slots MUST be preserved!
+        let mut reopened = open(&files, &cfg).expect("reopen");
+        assert_eq!(reopened.meta(b"term"), Some(Bytes::from_static(b"2")));
+        assert_eq!(reopened.meta(b"vote"), Some(Bytes::from_static(b"node-a")));
+        assert_eq!(reopened.meta(b"empty"), Some(Bytes::new()));
+        assert_eq!(reopened.reader().meta(b"term"), Some(Bytes::from_static(b"2")));
+
+        // Delete a meta slot, flush, reopen.
+        reopened.delete_meta(b"vote").unwrap();
+        assert_eq!(reopened.meta(b"vote"), None);
+        flush(&mut reopened);
+        assert_eq!(reopened.reader().meta(b"vote"), None);
+        let reopened2 = open(&files, &cfg).expect("reopen after delete");
+        assert_eq!(reopened2.meta(b"vote"), None);
+        assert_eq!(reopened2.meta(b"term"), Some(Bytes::from_static(b"2")));
+    }
+}
+
+#[cfg(feature = "system")]
+#[tokio::test]
+async fn durable_watch_and_concurrent_reader_wake_on_written_and_close() {
+    let files = MemoryFiles::new();
+    let cfg = small(true);
+    let mut log = Log::open(Arc::new(files.clone()), cfg).await.expect("open");
+    let mut watch = log.durable_watch();
+    let reader = log.reader();
+
+    assert_eq!(watch.current(), Lsn(0));
+    assert_eq!(watch.wait(Lsn(0)).await, Lsn(0));
+
+    let a1 = log.append(b"k", 1, Bytes::from_static(b"alpha")).unwrap();
+    let a2 = log.append(b"k", 1, Bytes::from_static(b"beta")).unwrap();
+
+    let mut w_task = watch.clone();
+    let r_task = reader.clone();
+    let waiter = tokio::spawn(async move {
+        let reached = w_task.wait(a2.lsn).await;
+        assert!(reached >= a2.lsn);
+        let page = r_task.read_page(b"k", Address::default(), a2.lsn, usize::MAX).await.expect("read");
+        assert_eq!(page.entries, [record(1, 1, "alpha"), record(1, 2, "beta")]);
+        reached
+    });
+
+    let write = log.take_write(1_000).expect("write");
+    write.await.expect("ok");
+    log.written(Ok(()));
+
+    assert_eq!(waiter.await.unwrap(), a2.lsn);
+    assert_eq!(reader.wait_durable(a1.lsn).await, a2.lsn);
+
+    // Dropping the log wakes any waiter with the last durable LSN.
+    let mut close_watch = log.durable_watch();
+    let on_close = tokio::spawn(async move { close_watch.wait(Lsn(999)).await });
+    tokio::task::yield_now().await;
+    drop(log);
+    assert_eq!(on_close.await.unwrap(), a2.lsn);
+}

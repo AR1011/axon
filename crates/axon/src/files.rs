@@ -13,7 +13,9 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 mod log;
-pub use log::{Address, Appended, Entry, KeyInfo, Log, LogConfig, LogError, LogStats, Lsn};
+#[cfg(feature = "system")]
+pub use log::DurableWatch;
+pub use log::{Address, Appended, Entry, KeyInfo, Log, LogConfig, LogError, LogPage, LogReader, LogStats, Lsn};
 
 /// What a [`Files`] call returns: it starts nothing until it is polled.
 pub type FileFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send>>;

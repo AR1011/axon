@@ -2,39 +2,26 @@
 //! appended since the last write. The design and the measurements behind it: spec/durable-log.md.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
 use std::ops::Bound;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{fmt, io};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::RwLock;
 
-use super::{FileFuture, FileOp, Files, crc32};
+use super::{FileFuture, FileOp, Files};
 
+mod format;
+mod reader;
 #[cfg(test)]
 mod tests;
 
-const MAGIC: &[u8; 4] = b"AXLG";
-const VERSION: u16 = 1;
-const ZERO_FILLED: u16 = 1;
-/// A segment's header: magic, version, flags, log id, first LSN, created ms, zero-filled length, CRC, zeros.
-const HEADER: u64 = 64;
-/// A frame's bytes besides its key and body: length, CRC, LSN, kind, key length, epoch, seq.
-const FRAME: usize = 35;
-/// What a frame's length counts and its CRC covers, besides its key and body.
-const AFTER_CRC: usize = FRAME - 8;
-/// The longest key.
-const MAX_KEY: usize = u16::MAX as usize;
-/// Frames of one segment closer than this are read in one read.
-const READ_GAP: u64 = 64 << 10;
-
-const RECORD: u8 = 1;
-const CHECKPOINT: u8 = 2;
-const FENCE: u8 = 3;
-const TRIM: u8 = 4;
-const REMOVE: u8 = 5;
+use format::*;
+#[cfg(feature = "system")]
+pub use reader::DurableWatch;
+use reader::{DurableIndex, DurableKey, DurableLoc, DurableOp, ReaderShared};
+pub use reader::{LogPage, LogReader};
 
 /// How a [`Log`] lays out its files, and what it refuses.
 #[derive(Clone, Debug)]
@@ -202,10 +189,10 @@ pub struct LogStats {
 
 /// A frame's place: its LSN, and its offset and length in the segment that holds that LSN.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Loc {
-    lsn: u64,
-    offset: u64,
-    len: u32,
+pub(super) struct Loc {
+    pub(super) lsn: u64,
+    pub(super) offset: u64,
+    pub(super) len: u32,
 }
 
 /// A checkpoint, trim, remove or fence frame of a key, and whether it is counted live.
@@ -214,6 +201,13 @@ struct Meta {
     at: Address,
     loc: Loc,
     live: bool,
+}
+
+/// A live atomic metadata slot stored in the WAL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MetaSlot {
+    value: Bytes,
+    loc: Loc,
 }
 
 /// A key in the index. Every field follows from its frames on disk, read in LSN order, so a reopened log holds the
@@ -233,6 +227,8 @@ struct Key {
     /// The newest remove frame, until its segment goes. A later trim may take its place in `trim`, but it must stay
     /// while an older segment holds frames of the key that it ended, or open would read them again.
     tomb: Option<Loc>,
+    /// Truncate frames held until older segments containing frames of this key are gone.
+    truncates: Vec<Loc>,
     fence_frame: Option<Meta>,
     /// Segments holding any frame of it: at none, it is gone from the index.
     present: u32,
@@ -310,6 +306,8 @@ struct Segment {
     killed: u64,
     /// The live bytes of each key with a frame in it, live or not.
     keys: BTreeMap<Bytes, u64>,
+    /// The live bytes of each metadata slot with a frame in it, live or not.
+    meta_slots: BTreeMap<Bytes, u64>,
     /// On disk.
     made: bool,
     /// Its bytes on disk up to here are durable.
@@ -345,68 +343,22 @@ enum Queued {
     Copy { from: u64, offset: u64, len: u32 },
 }
 
-/// Polls a bounded batch of [`FileFuture`] reads concurrently and returns results in exact input order.
-/// Completes in one poll when all inner futures are immediately ready (e.g. `MemoryFiles`).
-struct ReadBatch {
-    slots: Vec<ReadSlot>,
-}
-
-enum ReadSlot {
-    Pending(FileFuture<Vec<u8>>),
-    Done(io::Result<Vec<u8>>),
-}
-
-impl ReadBatch {
-    fn new(futures: Vec<FileFuture<Vec<u8>>>) -> Self {
-        Self { slots: futures.into_iter().map(ReadSlot::Pending).collect() }
-    }
-}
-
-impl Future for ReadBatch {
-    type Output = Vec<io::Result<Vec<u8>>>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut ready = true;
-        for slot in &mut self.slots {
-            if let ReadSlot::Pending(fut) = slot {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(out) => *slot = ReadSlot::Done(out),
-                    Poll::Pending => ready = false,
-                }
-            }
-        }
-        if !ready {
-            return Poll::Pending;
-        }
-        let out = self
-            .slots
-            .drain(..)
-            .map(|slot| match slot {
-                ReadSlot::Done(out) => out,
-                ReadSlot::Pending(_) => unreachable!("checked all ready"),
-            })
-            .collect();
-        Poll::Ready(out)
-    }
-}
-
-const OPEN_READ_CONCURRENCY: usize = 8;
-
 #[derive(Clone, Copy, Debug)]
-enum Slot {
+pub(super) enum Slot {
     Record(Address),
     Checkpoint,
     Trim,
     Fence,
+    Meta,
 }
 
 /// A frame being copied forward: the index moves to `to` once it is durable, if `from` is still live.
 #[derive(Clone, Debug)]
-struct Copied {
-    key: Bytes,
-    slot: Slot,
-    from: Loc,
-    to: Loc,
+pub(super) struct Copied {
+    pub(super) key: Bytes,
+    pub(super) slot: Slot,
+    pub(super) from: Loc,
+    pub(super) to: Loc,
 }
 
 /// The write out.
@@ -420,11 +372,12 @@ struct Pending {
 }
 
 /// A frame as the index takes it.
-struct Applied {
+struct Applied<'a> {
     kind: u8,
     at: Address,
     /// A remove frame's: the key's fence.
     fence: u64,
+    body: &'a [u8],
     loc: Loc,
 }
 
@@ -435,17 +388,20 @@ struct Applied {
 /// in `on_turn_end`, runs it with `cx.submit_future` under `catch_panic`, and hands its result to
 /// [`written`](Self::written), which moves [`durable`](Self::durable). A caller is answered once `durable()` reaches
 /// the LSN of its change. One write is out at a time and takes everything queued since the last, so one sync covers
-/// every key; there is no timer. The log has no task, no lock and reads no clock.
+/// every key; there is no timer. The log has no task and reads no clock.
 ///
-/// `checkpoint`, `trim` and `remove` let a key's records go, and a write removes segments with nothing live left, or
-/// copies the live frames of a mostly dead old segment forward. On open the last segment's torn tail is cut; anything
-/// else that does not read back is `InvalidData`, naming the file and offset.
+/// `checkpoint`, `trim`, `truncate_after` and `remove` manage a key's records, `put_meta`/`meta`/`delete_meta` keep
+/// small atomic metadata slots in the same WAL stream, and a write removes segments with nothing live left, or copies
+/// the live frames of a mostly dead old segment forward. On open the last segment's torn tail is cut; anything else
+/// that does not read back is `InvalidData`, naming the file and offset.
 pub struct Log {
     files: Arc<dyn Files>,
     cfg: LogConfig,
     /// Drawn when its first segment is made, in every segment's header.
     id: u64,
     keys: BTreeMap<Bytes, Key>,
+    meta: BTreeMap<Bytes, MetaSlot>,
+    meta_tombs: BTreeMap<Bytes, Loc>,
     segments: BTreeMap<u64, Segment>,
     live: u64,
     next: u64,
@@ -458,6 +414,11 @@ pub struct Log {
     discard: Option<String>,
     failing: Option<io::ErrorKind>,
     stats: LogStats,
+    /// Durable-index mutations awaiting `written(Ok(()))`.
+    pending_durable: VecDeque<DurableOp>,
+    reader: Arc<ReaderShared>,
+    #[cfg(feature = "system")]
+    durable_tx: tokio::sync::watch::Sender<Lsn>,
 }
 
 impl Log {
@@ -473,11 +434,23 @@ impl Log {
                 .filter_map(|(name, _)| Some((segment_first(&cfg.name, &name)?, name)))
                 .collect();
             names.sort();
+            #[cfg(feature = "system")]
+            let (durable_tx, durable_rx) = tokio::sync::watch::channel(Lsn(0));
+            let reader = Arc::new(ReaderShared {
+                files: files.clone(),
+                log_name: cfg.name.clone(),
+                durable: AtomicU64::new(0),
+                index: RwLock::new(DurableIndex::default()),
+                #[cfg(feature = "system")]
+                durable_rx,
+            });
             let mut log = Log {
                 files: files.clone(),
                 cfg,
                 id: 0,
                 keys: BTreeMap::new(),
+                meta: BTreeMap::new(),
+                meta_tombs: BTreeMap::new(),
                 segments: BTreeMap::new(),
                 live: 0,
                 next: 1,
@@ -489,6 +462,10 @@ impl Log {
                 discard: None,
                 failing: None,
                 stats: LogStats::default(),
+                pending_durable: VecDeque::new(),
+                reader,
+                #[cfg(feature = "system")]
+                durable_tx,
             };
             // The last segment whose header reads is the one whose tail may be torn. After it, at most one file whose
             // header was torn as it was made: removed by the next write.
@@ -531,8 +508,38 @@ impl Log {
                 log.id = crate::trace::random_u64().max(1);
             }
             log.durable = log.next - 1;
+            log.sync_reader_full();
             Ok(log)
         })
+    }
+
+    fn sync_reader_full(&mut self) {
+        let mut idx = self.reader.index.write();
+        idx.durable = Lsn(self.durable);
+        idx.segments.clear();
+        for (&first, s) in &self.segments {
+            idx.segments.insert(first, s.last);
+        }
+        idx.keys.clear();
+        for (key, k) in &self.keys {
+            if k.gone() {
+                continue;
+            }
+            let dk = DurableKey {
+                checkpoint: k.checkpoint.map(|c| (c.at, DurableLoc { orig_lsn: c.loc.lsn, loc: c.loc })),
+                trim: k.trim.map(|t| t.at),
+                records: k.records.iter().map(|&(at, loc)| (at, DurableLoc { orig_lsn: loc.lsn, loc })).collect(),
+            };
+            idx.keys.insert(key.clone(), dk);
+        }
+        idx.meta.clear();
+        for (slot, entry) in &self.meta {
+            idx.meta.insert(slot.clone(), entry.value.clone());
+        }
+        drop(idx);
+        self.reader.durable.store(self.durable, Ordering::Release);
+        #[cfg(feature = "system")]
+        let _ = self.durable_tx.send(Lsn(self.durable));
     }
 
     fn load(&mut self, first: u64, name: String, data: &[u8], last: bool) -> io::Result<()> {
@@ -561,6 +568,7 @@ impl Log {
             live: 0,
             killed: 0,
             keys: BTreeMap::new(),
+            meta_slots: BTreeMap::new(),
             made: true,
             written: HEADER,
             cut: false,
@@ -575,7 +583,10 @@ impl Log {
                 s.last = loc.lsn;
             }
             self.next += 1;
-            self.apply_tail(frame.key, Applied { kind: frame.kind, at: frame.at, fence: frame.fence(), loc });
+            self.apply_tail(
+                frame.key,
+                Applied { kind: frame.kind, at: frame.at, fence: frame.fence(), body: frame.body, loc },
+            );
             at += frame.len;
         }
         let torn = data_end(at);
@@ -592,6 +603,18 @@ impl Log {
             s.cut = last && if s.size > 0 { torn.is_some() } else { data.len() > at };
         }
         Ok(())
+    }
+
+    /// Returns a cloneable concurrent reader whose reads are clamped to [`durable`](Self::durable) without holding
+    /// any writer lock during I/O.
+    pub fn reader(&self) -> LogReader {
+        LogReader::new(self.reader.clone())
+    }
+
+    /// Returns a lightweight async watcher updated whenever [`written`](Self::written) advances [`durable`](Self::durable).
+    #[cfg(feature = "system")]
+    pub fn durable_watch(&self) -> DurableWatch {
+        DurableWatch::new(self.durable_tx.subscribe())
     }
 
     /// Appends a record at the next number of `epoch` in `key`, raising its fence to `epoch`. Never waits: the record
@@ -678,6 +701,23 @@ impl Log {
         Ok(Lsn(self.push(key, TRIM, through, &[], 0)))
     }
 
+    /// Appends a crash-safe truncate frame rewinding records of `key` strictly above `after`, without lowering the
+    /// key's fence. Refused `Gap` when `after` lies below the key's checkpoint or trim; a position with no records
+    /// above it changes nothing and returns the newest LSN.
+    pub fn truncate_after(&mut self, key: &[u8], after: Address) -> Result<Lsn, LogError> {
+        self.admit(key, 0, false)?;
+        let Some(k) = self.keys.get(key).filter(|k| !k.gone()) else {
+            return Ok(self.newest());
+        };
+        if k.low().is_some_and(|low| after < low) {
+            return Err(LogError::Gap { have: k.length(after.epoch) });
+        }
+        if k.records.back().is_none_or(|(last, _)| *last <= after) {
+            return Ok(self.newest());
+        }
+        Ok(Lsn(self.push(key, TRUNCATE, after, &[], 0)))
+    }
+
     /// The key's records, checkpoint and fence go. The log keeps its fence and numbers until the segments holding its
     /// frames are gone, so a key written again goes on from them. An unknown key changes nothing, and returns the
     /// newest LSN.
@@ -686,6 +726,45 @@ impl Log {
         let (at, fence) = (k.last(), k.fence);
         self.admit(key, 8, false)?;
         Ok(Lsn(self.push(key, REMOVE, at, &fence.to_le_bytes(), fence)))
+    }
+
+    /// Stores a small atomic metadata slot in the WAL, group-committed with regular records, replayed on open, and
+    /// preserved across copy-forward compaction. Durable once [`durable`](Self::durable) reaches the returned LSN.
+    pub fn put_meta(&mut self, slot: &[u8], value: Bytes) -> Result<Lsn, LogError> {
+        let len = FRAME + slot.len() + value.len();
+        if slot.len() > MAX_KEY || value.len() > self.cfg.max_record {
+            return Err(LogError::TooLarge);
+        }
+        if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
+            return Err(LogError::Behind);
+        }
+        let replaced = self.meta.get(slot).map_or(0, |m| u64::from(m.loc.len));
+        if self.live.saturating_sub(replaced) + len as u64 > self.cfg.max_bytes {
+            return Err(LogError::Full);
+        }
+        Ok(Lsn(self.push(slot, META, Address { epoch: 0, seq: META_SET }, &value, 0)))
+    }
+
+    /// Deletes a metadata slot stored via [`put_meta`](Self::put_meta). An absent slot changes nothing and returns
+    /// the newest LSN.
+    pub fn delete_meta(&mut self, slot: &[u8]) -> Result<Lsn, LogError> {
+        if !self.meta.contains_key(slot) {
+            return Ok(self.newest());
+        }
+        let len = FRAME + slot.len();
+        if slot.len() > MAX_KEY {
+            return Err(LogError::TooLarge);
+        }
+        if self.unwritten_bytes + len > self.cfg.max_unwritten_bytes {
+            return Err(LogError::Behind);
+        }
+        Ok(Lsn(self.push(slot, META, Address { epoch: 0, seq: META_DELETE }, &[], 0)))
+    }
+
+    /// Reads the latest value of a metadata slot (including uncommitted writes queued on this [`Log`]).
+    /// For durable-only reads, use [`LogReader::meta`].
+    pub fn meta(&self, slot: &[u8]) -> Option<Bytes> {
+        self.meta.get(slot).map(|m| m.value.clone())
     }
 
     fn newest(&self) -> Lsn {
@@ -711,6 +790,10 @@ impl Log {
         self.keys.get_key_value(key).map_or_else(|| Bytes::copy_from_slice(key), |(k, _)| k.clone())
     }
 
+    fn meta_slot_bytes(&self, slot: &[u8]) -> Bytes {
+        self.meta.get_key_value(slot).map_or_else(|| Bytes::copy_from_slice(slot), |(k, _)| k.clone())
+    }
+
     /// Frames, places and indexes a change.
     fn push(&mut self, key: &[u8], kind: u8, at: Address, body: &[u8], fence: u64) -> u64 {
         let frame_len = FRAME + key.len() + body.len();
@@ -733,6 +816,7 @@ impl Log {
                     live: 0,
                     killed: 0,
                     keys: BTreeMap::new(),
+                    meta_slots: BTreeMap::new(),
                     made: false,
                     written: 0,
                     cut: false,
@@ -763,14 +847,53 @@ impl Log {
             });
         }
         self.unwritten_bytes += frame_len;
-        self.apply_tail(key, Applied { kind, at, fence, loc: Loc { lsn, offset, len: len as u32 } });
+        let loc = Loc { lsn, offset, len: len as u32 };
+        self.apply_tail(key, Applied { kind, at, fence, body, loc });
+        self.queue_durable_op(key, kind, at, body, loc);
         lsn
     }
 
+    fn queue_durable_op(&mut self, key: &[u8], kind: u8, at: Address, body: &[u8], loc: Loc) {
+        let lsn = loc.lsn;
+        let op = match kind {
+            RECORD => DurableOp::Record { lsn, key: self.key_bytes(key), at, loc },
+            CHECKPOINT => DurableOp::Checkpoint { lsn, key: self.key_bytes(key), at, loc },
+            TRIM => DurableOp::Trim { lsn, key: self.key_bytes(key), at },
+            REMOVE => DurableOp::Remove { lsn, key: self.key_bytes(key), at },
+            TRUNCATE => DurableOp::Truncate { lsn, key: self.key_bytes(key), after: at },
+            META if at.seq == META_SET => {
+                DurableOp::MetaSet { lsn, slot: self.meta_slot_bytes(key), value: Bytes::copy_from_slice(body) }
+            }
+            META => DurableOp::MetaDelete { lsn, slot: Bytes::copy_from_slice(key) },
+            _ => return,
+        };
+        self.pending_durable.push_back(op);
+    }
+
     /// Takes a frame belonging to the tail segment into the index, in LSN order: as it is appended, and on open.
-    fn apply_tail(&mut self, key: &[u8], f: Applied) {
+    fn apply_tail(&mut self, key: &[u8], f: Applied<'_>) {
         let lsn = f.loc.lsn;
         let len = u64::from(f.loc.len);
+        if f.kind == META {
+            let slot_bytes = self.meta_slot_bytes(key);
+            if let Some((_, s)) = self.segments.iter_mut().next_back() {
+                s.meta_slots.entry(slot_bytes.clone()).or_insert(0);
+            }
+            if f.at.seq == META_SET {
+                if let Some(old) =
+                    self.meta.insert(slot_bytes.clone(), MetaSlot { value: Bytes::copy_from_slice(f.body), loc: f.loc })
+                {
+                    mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
+                }
+                mark_meta_live_tail(&mut self.segments, &mut self.live, &slot_bytes, len);
+            } else {
+                if let Some(old) = self.meta.remove(&slot_bytes) {
+                    mark_meta_dead(&mut self.segments, &mut self.live, &slot_bytes, old.loc, lsn);
+                }
+                self.meta_tombs.insert(slot_bytes, f.loc);
+            }
+            return;
+        }
         // Fast path for the common case: a RECORD appended in order to a key already indexed in the tail segment.
         if f.kind == RECORD
             && let Some((_, s)) = self.segments.iter_mut().next_back()
@@ -872,6 +995,15 @@ impl Log {
                         }
                     }
                     cut_below_in(&mut self.segments, &mut self.live, key, k, f.at, lsn);
+                }
+            }
+            TRUNCATE => {
+                k.truncates.push(f.loc);
+                while let Some(&(rec_at, loc)) = k.records.back()
+                    && rec_at > f.at
+                {
+                    k.records.pop_back();
+                    mark_dead(&mut self.segments, &mut self.live, key, k, loc, lsn);
                 }
             }
             FENCE if k.fence_frame.is_none_or(|m| f.at.epoch >= m.at.epoch) => {
@@ -1040,8 +1172,8 @@ impl Log {
         }))
     }
 
-    /// Nothing live, every frame durable, no copy forward still to read from it, and nothing on disk that its remove
-    /// frames still end.
+    /// Nothing live, every frame durable, no copy forward still to read from it, and nothing on disk that its remove,
+    /// truncate, or meta-delete frames still end.
     fn removable(&self, s: &Segment, upto: u64) -> bool {
         s.live == 0
             && s.made
@@ -1049,8 +1181,15 @@ impl Log {
             && s.killed <= upto
             && !self.copies.iter().any(|c| s.holds(&c.from))
             && s.keys.keys().all(|key| {
-                let ends = self.keys.get(key).is_some_and(|k| k.tomb.is_some_and(|t| s.holds(&t)));
+                let ends = self
+                    .keys
+                    .get(key)
+                    .is_some_and(|k| k.tomb.is_some_and(|t| s.holds(&t)) || k.truncates.iter().any(|t| s.holds(t)));
                 !ends || !self.segments.range(..s.first).any(|(_, older)| older.keys.contains_key(key))
+            })
+            && s.meta_slots.keys().all(|slot| {
+                let ends = self.meta_tombs.get(slot).is_some_and(|t| s.holds(t));
+                !ends || !self.segments.range(..s.first).any(|(_, older)| older.meta_slots.contains_key(slot))
             })
     }
 
@@ -1088,6 +1227,11 @@ impl Log {
                 }
             }
         }
+        for (slot, _) in o.meta_slots.iter().filter(|(_, bytes)| **bytes > 0) {
+            if let Some(m) = self.meta.get(slot).filter(|m| o.holds(&m.loc)) {
+                live.push((m.loc, slot.clone(), Slot::Meta));
+            }
+        }
         live.sort_by_key(|(loc, ..)| loc.lsn);
         let mut used = 0;
         for (from, key, slot) in live {
@@ -1101,7 +1245,9 @@ impl Log {
             let Some(h) = self.segments.get_mut(&head) else { return };
             let offset = h.end;
             (h.end, h.last) = (h.end + len, lsn);
-            if !h.keys.contains_key(&key) {
+            if matches!(slot, Slot::Meta) {
+                h.meta_slots.entry(key.clone()).or_insert(0);
+            } else if !h.keys.contains_key(&key) {
                 h.keys.insert(key.clone(), 0);
                 if let Some(k) = self.keys.get_mut(&key) {
                     k.present += 1;
@@ -1142,12 +1288,39 @@ impl Log {
                 let durable = self.durable;
                 let (done, copies): (Vec<_>, Vec<_>) = self.copies.drain(..).partition(|c| c.to.lsn <= durable);
                 self.copies = copies;
+                let mut moved_copies = Vec::new();
                 for copy in done {
-                    self.copied(copy);
+                    if self.copied(&copy) {
+                        moved_copies.push(copy);
+                    }
                 }
-                for first in pending.removes {
+                for &first in &pending.removes {
                     self.drop_segment(first);
                 }
+                // Publish durable index before notifying watch waiters so woken readers see all durable entries.
+                {
+                    let mut idx = self.reader.index.write();
+                    if let Some((last, segment, ..)) = pending.frames {
+                        idx.segments.entry(segment).and_modify(|l| *l = (*l).max(last)).or_insert(last);
+                    }
+                    while let Some(front) = self.pending_durable.front()
+                        && front.lsn() <= durable
+                    {
+                        if let Some(op) = self.pending_durable.pop_front() {
+                            idx.apply_op(op);
+                        }
+                    }
+                    for copy in &moved_copies {
+                        idx.apply_copy(copy);
+                    }
+                    for first in pending.removes {
+                        idx.segments.remove(&first);
+                    }
+                    idx.durable = Lsn(durable);
+                }
+                self.reader.durable.store(durable, Ordering::Release);
+                #[cfg(feature = "system")]
+                let _ = self.durable_tx.send(Lsn(durable));
             }
             Err(e) => {
                 (self.failing, self.stats.failed_writes) = (Some(e.kind()), self.stats.failed_writes + 1);
@@ -1163,8 +1336,19 @@ impl Log {
         Lsn(self.durable)
     }
 
-    fn copied(&mut self, copy: Copied) {
-        let Some(k) = self.keys.get_mut(&copy.key) else { return };
+    fn copied(&mut self, copy: &Copied) -> bool {
+        if matches!(copy.slot, Slot::Meta) {
+            let Some(m) = self.meta.get_mut(&copy.key) else { return false };
+            if m.loc != copy.from {
+                return false;
+            }
+            m.loc = copy.to;
+            self.stats.copied_bytes += u64::from(copy.to.len);
+            mark_meta_dead(&mut self.segments, &mut self.live, &copy.key, copy.from, copy.to.lsn);
+            mark_meta_live(&mut self.segments, &mut self.live, &copy.key, copy.to);
+            return true;
+        }
+        let Some(k) = self.keys.get_mut(&copy.key) else { return false };
         let moved = |meta: &mut Option<Meta>| match meta {
             Some(m) if m.live && m.loc == copy.from => {
                 m.loc = copy.to;
@@ -1183,12 +1367,14 @@ impl Log {
             Slot::Checkpoint => moved(&mut k.checkpoint),
             Slot::Trim => moved(&mut k.trim),
             Slot::Fence => moved(&mut k.fence_frame),
+            Slot::Meta => unreachable!("handled above"),
         };
         if moved {
             self.stats.copied_bytes += u64::from(copy.to.len);
             mark_dead(&mut self.segments, &mut self.live, &copy.key, k, copy.from, copy.to.lsn);
             mark_live(&mut self.segments, &mut self.live, &copy.key, k, copy.to);
         }
+        moved
     }
 
     fn drop_segment(&mut self, first: u64) {
@@ -1196,15 +1382,21 @@ impl Log {
         for key in std::mem::take(&mut s.keys).into_keys() {
             let Some(mut k) = self.keys.remove(&key) else { continue };
             k.present = k.present.saturating_sub(1);
-            // Only a remove frame, never live, can be in a segment that goes.
+            // Only a remove or truncate frame, never live, can be in a segment that goes.
             if k.trim.is_some_and(|t| s.holds(&t.loc)) {
                 (k.trim, k.removed) = (None, false);
             }
             if k.tomb.is_some_and(|t| s.holds(&t)) {
                 k.tomb = None;
             }
+            k.truncates.retain(|t| !s.holds(t));
             if k.present > 0 {
                 self.keys.insert(key, k);
+            }
+        }
+        for slot in std::mem::take(&mut s.meta_slots).into_keys() {
+            if self.meta_tombs.get(&slot).is_some_and(|t| s.holds(t)) {
+                self.meta_tombs.remove(&slot);
             }
         }
     }
@@ -1249,7 +1441,6 @@ impl Log {
         let Some((key_bytes, k)) = self.keys.get_key_value(key) else {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         };
-        // Each entry's segment, place, kind and address.
         let mut plan: Vec<(u64, Loc, u8, Address)> = Vec::new();
         let mut used = 0usize;
         let mut cached_seg: Option<(u64, u64)> = None;
@@ -1287,47 +1478,7 @@ impl Log {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         }
         let (files, key, log) = (self.files.clone(), key_bytes.clone(), self.cfg.name.clone());
-        Box::pin(async move {
-            let mut runs = Vec::new();
-            let mut i = 0;
-            while i < plan.len() {
-                let (segment, start, end, j) = read_run(&plan, i, |(segment, loc, ..)| (*segment, loc.offset, loc.len));
-                runs.push((segment, start, end, i, j));
-                i = j;
-            }
-            let mut entries = Vec::with_capacity(plan.len());
-            let mut last_seg: Option<(u64, String)> = None;
-            let mut seg_name = |segment: u64| -> String {
-                if let Some((prev, name)) = &last_seg
-                    && *prev == segment
-                {
-                    return name.clone();
-                }
-                let name = segment_name(&log, segment);
-                last_seg = Some((segment, name.clone()));
-                name
-            };
-            if runs.len() == 1 {
-                let (segment, start, end, i, j) = runs[0];
-                let name = seg_name(segment);
-                let data = Bytes::from(files.read_range(&name, start, (end - start) as usize).await?);
-                decode_read_run(&data, &name, start, &plan[i..j], &key, &mut entries)?;
-                return Ok(entries);
-            }
-            let mut ranges = Vec::with_capacity(runs.len());
-            let mut names = Vec::with_capacity(runs.len());
-            for &(segment, start, end, ..) in &runs {
-                let name = seg_name(segment);
-                ranges.push((name.clone(), start, (end - start) as usize));
-                names.push(name);
-            }
-            let buffers = files.read_ranges(ranges).await?;
-            for ((&(_, start, _, i, j), name), data) in runs.iter().zip(names).zip(buffers) {
-                let data = Bytes::from(data);
-                decode_read_run(&data, &name, start, &plan[i..j], &key, &mut entries)?;
-            }
-            Ok(entries)
-        })
+        Box::pin(async move { execute_read_plan(&*files, &log, &key, &plan).await })
     }
 
     /// Up to `limit` keys whose live frames hold the oldest segments, oldest segment first and the most bytes first in
@@ -1370,58 +1521,6 @@ impl Log {
     }
 }
 
-struct CopyRead {
-    /// Where the copy goes in the write's bytes.
-    at: usize,
-    /// The segment it is read from.
-    from: u64,
-    offset: u64,
-    len: u32,
-    lsn: u64,
-}
-
-/// The frames from `items[i]` on that one read covers: of one segment, in offset order, each less than `READ_GAP`
-/// after the last. Their segment, the read's start and end offsets, and the index after them.
-fn read_run<T>(items: &[T], i: usize, place: impl Fn(&T) -> (u64, u64, u32)) -> (u64, u64, u64, usize) {
-    let (segment, start, len) = place(&items[i]);
-    let (mut end, mut j) = (start + u64::from(len), i + 1);
-    while let Some((next, offset, len)) = items.get(j).map(&place)
-        && next == segment
-        && offset >= end
-        && offset - end <= READ_GAP
-    {
-        (end, j) = (offset + u64::from(len), j + 1);
-    }
-    (segment, start, end, j)
-}
-
-/// Reads the frames a write copies forward, each run of a segment in one read, and gives each its new LSN.
-async fn copy_forward(files: &dyn Files, log: &str, buf: &mut BytesMut, reads: &[CopyRead]) -> io::Result<()> {
-    let mut i = 0;
-    while i < reads.len() {
-        let (segment, start, end, j) = read_run(reads, i, |r| (r.from, r.offset, r.len));
-        let source = segment_name(log, segment);
-        let data = files.read_range(&source, start, (end - start) as usize).await?;
-        for read in &reads[i..j] {
-            let from = (read.offset - start) as usize;
-            let len = read.len as usize;
-            let frame = data.get(from..).and_then(Parsed::read).filter(|f| f.len == len).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{source}: a frame to copy that does not read back at offset {}", read.offset),
-                )
-            })?;
-            let to = &mut buf[read.at..read.at + frame.len];
-            to.copy_from_slice(&data[from..from + len]);
-            to[8..16].copy_from_slice(&read.lsn.to_le_bytes());
-            let crc = crc32(&to[8..]);
-            to[4..8].copy_from_slice(&crc.to_le_bytes());
-        }
-        i = j;
-    }
-    Ok(())
-}
-
 fn mark_live_tail(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, len: u64) {
     let Some((_, s)) = segments.iter_mut().next_back() else { return };
     let Some(bytes) = s.keys.get_mut(key) else { return };
@@ -1447,6 +1546,30 @@ fn mark_dead(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], 
     s.killed = s.killed.max(by);
 }
 
+fn mark_meta_live_tail(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, slot: &[u8], len: u64) {
+    let Some((_, s)) = segments.iter_mut().next_back() else { return };
+    let Some(bytes) = s.meta_slots.get_mut(slot) else { return };
+    (s.live, *bytes, *live) = (s.live + len, *bytes + len, *live + len);
+}
+
+fn mark_meta_live(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, slot: &[u8], loc: Loc) {
+    let len = u64::from(loc.len);
+    let Some((_, s)) = segments.range_mut(..=loc.lsn).next_back() else { return };
+    let Some(bytes) = s.meta_slots.get_mut(slot) else { return };
+    (s.live, *bytes, *live) = (s.live + len, *bytes + len, *live + len);
+}
+
+fn mark_meta_dead(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, slot: &[u8], loc: Loc, by: u64) {
+    let len = u64::from(loc.len);
+    let Some((_, s)) = segments.range_mut(..=loc.lsn).next_back() else { return };
+    let Some(bytes) = s.meta_slots.get_mut(slot) else { return };
+    debug_assert!(*bytes >= len && s.live >= len, "a meta frame counted dead twice");
+    s.live = s.live.saturating_sub(len);
+    *bytes = bytes.saturating_sub(len);
+    *live = live.saturating_sub(len);
+    s.killed = s.killed.max(by);
+}
+
 /// The records at or before `at` go, and a trim the checkpoint covers.
 fn cut_below_in(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8], k: &mut Key, at: Address, by: u64) {
     while let Some(&(record, loc)) = k.records.front()
@@ -1462,159 +1585,5 @@ fn cut_below_in(segments: &mut BTreeMap<u64, Segment>, live: &mut u64, key: &[u8
             mark_dead(segments, live, key, k, trim.loc, by);
         }
         (k.trim, k.removed) = (None, false);
-    }
-}
-
-fn decode_read_run(
-    data: &Bytes,
-    name: &str,
-    start: u64,
-    items: &[(u64, Loc, u8, Address)],
-    key: &Bytes,
-    entries: &mut Vec<Entry>,
-) -> io::Result<()> {
-    for (_, loc, kind, at) in items {
-        let offset = (loc.offset - start) as usize;
-        let frame = data
-            .get(offset..)
-            .and_then(Parsed::read)
-            .filter(|f| f.len == loc.len as usize && f.lsn == loc.lsn && f.kind == *kind)
-            .filter(|f| f.key == key && f.at == *at)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{name}: a frame that does not read back at offset {}", loc.offset),
-                )
-            })?;
-        let body = data.slice_ref(frame.body);
-        entries.push(match *kind {
-            CHECKPOINT => Entry::Checkpoint { through: *at, state: body },
-            _ => Entry::Record { at: *at, body },
-        });
-    }
-    Ok(())
-}
-
-/// Where the last non-zero byte after `from` ends.
-fn data_end(data: &[u8], from: usize) -> Option<usize> {
-    let slice = data.get(from..)?;
-    let mut end = slice.len();
-    while end >= 8 {
-        if slice[end - 8..end] != [0u8; 8] {
-            break;
-        }
-        end -= 8;
-    }
-    while end > 0 && slice[end - 1] == 0 {
-        end -= 1;
-    }
-    (end > 0).then_some(from + end)
-}
-
-fn segment_name(name: &str, first: u64) -> String {
-    format!("{name}.{first:020}")
-}
-
-fn segment_first(name: &str, file: &str) -> Option<u64> {
-    let digits = file.strip_prefix(name)?.strip_prefix('.')?;
-    (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
-}
-
-struct Header {
-    id: u64,
-    first: u64,
-    created_ms: u64,
-    size: u64,
-}
-
-impl Header {
-    fn bytes(&self) -> [u8; HEADER as usize] {
-        let mut h = [0u8; HEADER as usize];
-        h[0..4].copy_from_slice(MAGIC);
-        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
-        h[6..8].copy_from_slice(&if self.size > 0 { ZERO_FILLED } else { 0 }.to_le_bytes());
-        h[8..16].copy_from_slice(&self.id.to_le_bytes());
-        h[16..24].copy_from_slice(&self.first.to_le_bytes());
-        h[24..32].copy_from_slice(&self.created_ms.to_le_bytes());
-        h[32..40].copy_from_slice(&self.size.to_le_bytes());
-        let crc = crc32(&h[..40]);
-        h[40..44].copy_from_slice(&crc.to_le_bytes());
-        h
-    }
-
-    fn parse(data: &[u8]) -> Option<Header> {
-        let h = data.get(..HEADER as usize)?;
-        let flags = u16::from_le_bytes(h[6..8].try_into().ok()?);
-        let header = Header { id: le64(h, 8)?, first: le64(h, 16)?, created_ms: le64(h, 24)?, size: le64(h, 32)? };
-        let ok = &h[0..4] == MAGIC
-            && u16::from_le_bytes(h[4..6].try_into().ok()?) == VERSION
-            && u32::from_le_bytes(h[40..44].try_into().ok()?) == crc32(&h[..40])
-            && flags == if header.size > 0 { ZERO_FILLED } else { 0 }
-            && (header.size == 0 || header.size >= HEADER)
-            && header.id != 0;
-        ok.then_some(header)
-    }
-}
-
-fn le64(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(data.get(at..at + 8)?.try_into().ok()?))
-}
-
-fn encode_into(f: &mut BytesMut, lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) {
-    let start = f.len();
-    f.reserve(FRAME + key.len() + body.len());
-    f.put_u32_le((AFTER_CRC + key.len() + body.len()) as u32);
-    f.put_u32_le(0);
-    f.put_u64_le(lsn);
-    f.put_u8(kind);
-    f.put_u16_le(key.len() as u16);
-    f.put_u64_le(at.epoch);
-    f.put_u64_le(at.seq);
-    f.put_slice(key);
-    f.put_slice(body);
-    let crc = crc32(&f[start + 8..]);
-    f[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
-}
-
-#[cfg(test)]
-fn encode(lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) -> Bytes {
-    let mut f = BytesMut::with_capacity(FRAME + key.len() + body.len());
-    encode_into(&mut f, lsn, kind, key, at, body);
-    f.freeze()
-}
-
-/// A frame that reads back: its length in range, its CRC, a known kind and the body that kind has.
-struct Parsed<'a> {
-    len: usize,
-    lsn: u64,
-    kind: u8,
-    key: &'a [u8],
-    at: Address,
-    body: &'a [u8],
-}
-
-impl<'a> Parsed<'a> {
-    fn read(data: &'a [u8]) -> Option<Self> {
-        let n = u32::from_le_bytes(data.get(0..4)?.try_into().ok()?) as usize;
-        let rest = data.get(8..8usize.checked_add(n)?).filter(|_| n >= AFTER_CRC)?;
-        if u32::from_le_bytes(data[4..8].try_into().ok()?) != crc32(rest) {
-            return None;
-        }
-        let (kind, key_len) = (rest[8], usize::from(u16::from_le_bytes(rest[9..11].try_into().ok()?)));
-        let at = Address { epoch: le64(rest, 11)?, seq: le64(rest, 19)? };
-        let key = rest.get(AFTER_CRC..AFTER_CRC + key_len)?;
-        let body = &rest[AFTER_CRC + key_len..];
-        let known = match kind {
-            RECORD | CHECKPOINT => true,
-            FENCE => at.seq == 0 && body.is_empty(),
-            TRIM => body.is_empty(),
-            REMOVE => body.len() == 8,
-            _ => false,
-        };
-        known.then_some(Parsed { len: 8 + n, lsn: le64(rest, 0)?, kind, key, at, body })
-    }
-
-    fn fence(&self) -> u64 {
-        if self.kind == REMOVE { le64(self.body, 0).unwrap_or(0) } else { 0 }
     }
 }
