@@ -1,5 +1,6 @@
 //! Ergonomic origin publisher helper over [`StreamNode`] with clock-safe monotonic generations.
 
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -22,6 +23,17 @@ struct ManagedInner {
 /// never silently stall.
 #[derive(Clone)]
 pub struct ManagedOrigin(Arc<ManagedInner>);
+
+impl fmt::Debug for ManagedOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManagedOrigin")
+            .field("key", &self.0.key)
+            .field("policy", &self.0.policy)
+            .field("generation", &self.generation())
+            .field("open", &self.is_open())
+            .finish()
+    }
+}
 
 impl ManagedOrigin {
     /// Creates a managed origin for `key` on `node` with `policy`. The stream is opened lazily on
@@ -49,6 +61,11 @@ impl ManagedOrigin {
 
     pub fn policy(&self) -> DeliveryPolicy {
         self.0.policy
+    }
+
+    /// Returns `true` if this handle believes the stream is currently open.
+    pub fn is_open(&self) -> bool {
+        self.0.open.load(Ordering::Acquire)
     }
 
     /// Returns the most recently opened generation, or `0` if none has been opened yet.
@@ -79,8 +96,12 @@ impl ManagedOrigin {
         if self.0.open.load(Ordering::Acquire) && self.0.node.cursor(&self.0.key).is_some() {
             return Ok(self.generation());
         }
-        let floor = self.0.node.cursor(&self.0.key).map_or(0, |c| c.generation);
-        let generation = self.bump_generation(floor);
+        self.open_fresh_locked().await
+    }
+
+    /// Opens a stream expected to be closed/absent without wasting a `restart_stream` call first.
+    async fn open_fresh_locked(&self) -> Result<u64, StreamError> {
+        let generation = self.bump_generation(0);
         match self.0.node.open_stream(&self.0.key, generation, self.0.policy).await {
             Ok(()) => {
                 self.0.open.store(true, Ordering::Release);
@@ -111,8 +132,7 @@ impl ManagedOrigin {
     }
 
     async fn reopen_locked(&self) -> Result<u64, StreamError> {
-        let floor = self.0.node.cursor(&self.0.key).map_or(0, |c| c.generation);
-        let generation = self.bump_generation(floor);
+        let generation = self.bump_generation(0);
         match self.0.node.restart_stream(&self.0.key, generation) {
             Ok(()) => {
                 self.0.open.store(true, Ordering::Release);
@@ -155,10 +175,15 @@ impl ManagedOrigin {
         }
         match self.0.node.publish(&self.0.key, records) {
             Ok(cursor) => Ok(cursor),
-            Err(PublishError {
-                error: StreamError::UnknownStream | StreamError::Recovery(RecoveryError::GenerationMismatch),
-                returned,
-            }) => {
+            Err(PublishError { error: StreamError::UnknownStream, returned }) => {
+                let _guard = self.0.lifecycle.lock().await;
+                self.0.open.store(false, Ordering::Release);
+                if let Err(reopen_err) = self.open_fresh_locked().await {
+                    return Err(PublishError { error: reopen_err, returned });
+                }
+                self.0.node.publish(&self.0.key, returned)
+            }
+            Err(PublishError { error: StreamError::Recovery(RecoveryError::GenerationMismatch), returned }) => {
                 let _guard = self.0.lifecycle.lock().await;
                 self.0.open.store(false, Ordering::Release);
                 if let Err(reopen_err) = self.reopen_locked().await {
@@ -168,6 +193,14 @@ impl ManagedOrigin {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Publishes a single record with the same automatic open/recovery guarantees as
+    /// [`publish`](Self::publish), preserving `record` on error.
+    pub async fn publish_one(&self, record: Payload) -> Result<Cursor, PublishError<Payload>> {
+        self.publish(vec![record])
+            .await
+            .map_err(|mut err| PublishError { error: err.error, returned: err.returned.pop().unwrap_or_default() })
     }
 
     /// Closes the stream on this node while retaining the monotonic generation floor for future opens.

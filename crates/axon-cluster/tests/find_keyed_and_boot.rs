@@ -296,3 +296,40 @@ async fn partition_map_immediately_displaces_old_incarnation_of_same_node_id() {
     sys_new.shutdown().await.unwrap();
     sys_old.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn partition_map_helpers_and_debug() {
+    let discovery = MemoryDiscovery::new();
+    let mut cfg1 = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), common::transport("pm-h1"), discovery.clone());
+    common::short(&mut cfg1);
+    let sys1 = ActorSystem::builder().build().unwrap();
+    let c1 = Cluster::start(&sys1, cfg1).await.unwrap();
+
+    let mut cfg2 = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), common::transport("pm-h2"), discovery.clone());
+    common::short(&mut cfg2);
+    let sys2 = ActorSystem::builder().build().unwrap();
+    let _c2 = Cluster::start(&sys2, cfg2).await.unwrap();
+
+    eventually("2 nodes visible", || async { c1.view().members.len() == 2 }).await;
+
+    let pcfg = PartitionConfig::new(32)
+        .with_view_wait(Duration::from_secs(3))
+        .with_view_settle(Duration::from_millis(20))
+        .with_join_hold(Duration::ZERO);
+    let map = PartitionMap::start(&c1, Placement::default(), pcfg).await.unwrap();
+    assert_eq!(map.partitions(), 32);
+    assert!(map.revision() >= 1);
+    assert!(format!("{map:?}").contains("PartitionMap"));
+
+    let snap = map.snapshot();
+    assert_eq!(snap.partitions(), 32);
+    assert_eq!(snap.owned_by_self_slice(), snap.owned_by_self().as_slice());
+    for p in 0..32u32 {
+        assert_eq!(snap.owner_str(p), snap.owner(p).as_deref());
+        assert_eq!(map.owns(p), snap.owns(p));
+        assert_eq!(map.owns(p), snap.owner_str(p) == Some("pm-h1"));
+    }
+    drop(map);
+    sys2.shutdown().await.unwrap();
+    sys1.shutdown().await.unwrap();
+}

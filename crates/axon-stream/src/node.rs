@@ -442,20 +442,31 @@ impl Inner {
 
     /// Best-effort control-lane advertisement of a continuing stream's `origin_epoch` so relays can
     /// immediately fence stale epochs and splice to the higher-epoch origin.
-    fn broadcast_advert(self: &Arc<Self>, key: &StreamKey, origin_epoch: u64, origin_node: &str) {
+    fn broadcast_advert(
+        self: &Arc<Self>,
+        key: &StreamKey,
+        origin_epoch: u64,
+        origin_node: &str,
+        exclude: Option<&str>,
+    ) {
         if origin_epoch == 0 {
             return;
         }
-        let body = wire::encode_advert(key, origin_epoch, origin_node);
         let me = &self.cluster.identity().node_id;
         let view = self.cluster.view();
+        let mut body: Option<Bytes> = None;
         for m in &view.members {
-            if !m.reachable || m.record.id == *me {
+            if !m.reachable
+                || m.record.id == *me
+                || m.record.id == origin_node
+                || exclude.is_some_and(|ex| m.record.id == ex)
+            {
                 continue;
             }
-            let (inner, target, body) = (self.clone(), m.record.id.clone(), body.clone());
+            let encoded = body.get_or_insert_with(|| wire::encode_advert(key, origin_epoch, origin_node)).clone();
+            let (inner, target) = (self.clone(), m.record.id.clone());
             self.runtime.spawn(async move {
-                let _ = inner.cluster.request(&target, ENDPOINT, PROTOCOL, SCHEMA, body).await;
+                let _ = inner.cluster.request(&target, ENDPOINT, PROTOCOL, SCHEMA, encoded).await;
             });
         }
     }
@@ -474,7 +485,7 @@ impl Inner {
             core.note_origin_epoch(&peer_id, &key, origin_epoch, &origin_node, now.into_std())
         });
         if raised {
-            self.broadcast_advert(&key, origin_epoch, &origin_node);
+            self.broadcast_advert(&key, origin_epoch, &origin_node, Some(&identity.node_id));
         }
         Ok(())
     }
@@ -1083,8 +1094,8 @@ impl StreamNode {
             Ok(())
         });
         if res.is_ok() && origin_epoch > 0 {
-            let me = self.0.cluster.identity().node_id.clone();
-            self.0.0.broadcast_advert(key, origin_epoch, &me);
+            let me = &self.0.cluster.identity().node_id;
+            self.0.0.broadcast_advert(key, origin_epoch, me, None);
         }
         res
     }
@@ -1370,9 +1381,19 @@ impl StreamNode {
     /// and can be attached directly to an actor via `cx.attach`.
     pub fn mux(&self) -> (MuxHandle, StreamMux) {
         let state = Arc::new(Mutex::new(MuxState::default()));
+        let signals = Arc::new(MuxSignals::default());
         (
-            MuxHandle { node: self.0.clone(), state: state.clone() },
-            StreamMux { node: self.0.clone(), state, retry_sleep: None },
+            MuxHandle { node: self.0.clone(), state: state.clone(), signals: signals.clone() },
+            StreamMux {
+                node: self.0.clone(),
+                state,
+                signals,
+                retry_sleep: None,
+                local_buf: VecDeque::with_capacity(32),
+                scratch_picked: Vec::with_capacity(32),
+                scratch_polled: Vec::with_capacity(32),
+                seen_unsub_gen: 0,
+            },
         )
     }
 
@@ -1533,6 +1554,25 @@ impl Subscription {
     }
 }
 
+impl Subscription {
+    /// Pops the next immediately available event without blocking or overwriting any registered waker.
+    pub(crate) fn try_next(&mut self) -> Option<StreamEvent> {
+        loop {
+            {
+                let mut inbox = self.inbox.lock();
+                if let Some(event) = inbox.events.pop_front() {
+                    return Some(event);
+                }
+                if !inbox.open || !inbox.behind {
+                    return None;
+                }
+            }
+            let (id, inbox) = (self.id, &self.inbox);
+            self.node.with(|core| drop(inbox.lock().fill(core, id)));
+        }
+    }
+}
+
 /// A subscription is a stream of events, so an actor can own it: `cx.attach(subscription, map)`.
 impl Stream for Subscription {
     type Item = StreamEvent;
@@ -1591,6 +1631,19 @@ struct FollowerRetry {
 /// [`StreamNode::follow_with`]. Tracks the last applied cursor, transparently re-subscribes
 /// according to [`FollowPolicy`], and retries transient subscribe errors (such as
 /// [`StreamError::LimitExceeded`]) with bounded [`axon::Backoff`] instead of halting permanently.
+impl std::fmt::Debug for Follower {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Follower")
+            .field("key", &self.key)
+            .field("cursor", &self.cursor)
+            .field("resets", &self.resets)
+            .field("resubscribes", &self.resubscribes)
+            .field("retrying", &self.retry.is_some())
+            .field("halted", &self.halted)
+            .finish()
+    }
+}
+
 pub struct Follower {
     node: StreamNode,
     key: StreamKey,
@@ -1663,6 +1716,58 @@ impl Follower {
             }
         }
     }
+
+    fn handle_event(&mut self, event: StreamEvent) -> Option<StreamEvent> {
+        self.note_event(&event);
+        match event {
+            StreamEvent::End(reason) => {
+                let transient = matches!(reason, EndReason::StreamClosed | EndReason::UpstreamLost);
+                match self.policy.mode {
+                    FollowMode::FollowGeneration | FollowMode::FollowForever { .. } if transient => {
+                        let start = self.cursor.map(StartPosition::FollowAfter).unwrap_or(self.options.start);
+                        if self.resubscribe(start) {
+                            return self
+                                .policy
+                                .report_interruptions
+                                .then_some(StreamEvent::UpstreamInterrupted(reason));
+                        }
+                        Some(StreamEvent::End(reason))
+                    }
+                    _ => {
+                        self.halted = true;
+                        Some(StreamEvent::End(reason))
+                    }
+                }
+            }
+            StreamEvent::ResetRequired(reason) => match self.policy.mode {
+                FollowMode::FollowForever { .. } => {
+                    self.resets += 1;
+                    self.cursor = None;
+                    let next_start = self.policy.next_start_for_reset(reason);
+                    let _ = self.resubscribe(next_start);
+                    Some(StreamEvent::ResetRequired(reason))
+                }
+                FollowMode::Once | FollowMode::FollowGeneration => {
+                    self.halted = true;
+                    Some(StreamEvent::ResetRequired(reason))
+                }
+            },
+            other => Some(other),
+        }
+    }
+
+    /// Pops the next immediately ready event without blocking or touching any waker.
+    pub(crate) fn try_next(&mut self) -> Option<StreamEvent> {
+        loop {
+            if self.halted || self.retry.is_some() {
+                return None;
+            }
+            let event = self.sub.as_mut()?.try_next()?;
+            if let Some(out) = self.handle_event(event) {
+                return Some(out);
+            }
+        }
+    }
 }
 
 impl Stream for Follower {
@@ -1713,42 +1818,8 @@ impl Stream for Follower {
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(event)) => {
-                    this.note_event(&event);
-                    match event {
-                        StreamEvent::End(reason) => {
-                            let transient = matches!(reason, EndReason::StreamClosed | EndReason::UpstreamLost);
-                            match this.policy.mode {
-                                FollowMode::FollowGeneration | FollowMode::FollowForever { .. } if transient => {
-                                    let start =
-                                        this.cursor.map(StartPosition::FollowAfter).unwrap_or(this.options.start);
-                                    if this.resubscribe(start) {
-                                        if this.policy.report_interruptions {
-                                            return Poll::Ready(Some(StreamEvent::UpstreamInterrupted(reason)));
-                                        }
-                                        continue;
-                                    }
-                                    return Poll::Ready(Some(StreamEvent::End(reason)));
-                                }
-                                _ => {
-                                    this.halted = true;
-                                    return Poll::Ready(Some(StreamEvent::End(reason)));
-                                }
-                            }
-                        }
-                        StreamEvent::ResetRequired(reason) => match this.policy.mode {
-                            FollowMode::FollowForever { .. } => {
-                                this.resets += 1;
-                                this.cursor = None;
-                                let next_start = this.policy.next_start_for_reset(reason);
-                                let _ = this.resubscribe(next_start);
-                                return Poll::Ready(Some(StreamEvent::ResetRequired(reason)));
-                            }
-                            FollowMode::Once | FollowMode::FollowGeneration => {
-                                this.halted = true;
-                                return Poll::Ready(Some(StreamEvent::ResetRequired(reason)));
-                            }
-                        },
-                        other => return Poll::Ready(Some(other)),
+                    if let Some(out) = this.handle_event(event) {
+                        return Poll::Ready(Some(out));
                     }
                 }
             }
@@ -1830,6 +1901,9 @@ struct MuxState {
     sub_to_handle: HashMap<u64, u64, IdHash>,
     ready: VecDeque<u64>,
     events: VecDeque<MuxEvent>,
+    /// Count of entries in `subs` with an active retry timer (`follow.retry.is_some()`).
+    /// Lets the steady-state poll path skip `Instant::now()` and any scan over `subs`.
+    pending_retries: usize,
     waker: Option<Waker>,
     closed: bool,
 }
@@ -1864,10 +1938,17 @@ impl MuxState {
 }
 
 /// Control handle for dynamically adding and removing subscriptions in a [`StreamMux`].
+#[derive(Default)]
+struct MuxSignals {
+    unsub_gen: std::sync::atomic::AtomicU64,
+    control_events: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Clone)]
 pub struct MuxHandle {
     node: Arc<Handle>,
     state: Arc<Mutex<MuxState>>,
+    signals: Arc<MuxSignals>,
 }
 
 impl MuxHandle {
@@ -1927,7 +2008,15 @@ impl MuxHandle {
                         let removed = tracked_task.lock().remove(&member);
                         if let Some((key, id)) = removed {
                             handle.unsubscribe(id);
-                            let waker = handle.state.lock().push_event(MuxEvent::MemberLeft(key));
+                            let waker = {
+                                let mut st = handle.state.lock();
+                                let w = st.push_event(MuxEvent::MemberLeft(key));
+                                handle
+                                    .signals
+                                    .control_events
+                                    .store(st.events.len(), std::sync::atomic::Ordering::Release);
+                                w
+                            };
                             if let Some(waker) = waker {
                                 waker.wake();
                             }
@@ -2002,6 +2091,7 @@ impl MuxHandle {
                         handle_id,
                         MuxEntry { key: key.clone(), sub_id: None, in_ready: false, follow: Some(follow) },
                     );
+                    state.pending_retries += 1;
                     (handle_id, state.waker.take())
                 };
                 if let Some(waker) = waker {
@@ -2019,6 +2109,10 @@ impl MuxHandle {
             let mut state = self.state.lock();
             match state.subs.remove(&id) {
                 Some(entry) => {
+                    self.signals.unsub_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    if entry.follow.as_ref().is_some_and(|f| f.retry.is_some()) {
+                        state.pending_retries = state.pending_retries.saturating_sub(1);
+                    }
                     if let Some(sub_id) = entry.sub_id {
                         state.sub_to_handle.remove(&sub_id);
                     }
@@ -2050,12 +2144,18 @@ impl MuxHandle {
                 state.subs.iter().filter(|(_, e)| e.key == *key).map(|(&id, _)| id).collect();
             handle_ids.sort_unstable();
             let mut sub_ids = Vec::with_capacity(handle_ids.len());
+            if !handle_ids.is_empty() {
+                self.signals.unsub_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             for &hid in &handle_ids {
-                if let Some(entry) = state.subs.remove(&hid)
-                    && let Some(sid) = entry.sub_id
-                {
-                    state.sub_to_handle.remove(&sid);
-                    sub_ids.push(sid);
+                if let Some(entry) = state.subs.remove(&hid) {
+                    if entry.follow.as_ref().is_some_and(|f| f.retry.is_some()) {
+                        state.pending_retries = state.pending_retries.saturating_sub(1);
+                    }
+                    if let Some(sid) = entry.sub_id {
+                        state.sub_to_handle.remove(&sid);
+                        sub_ids.push(sid);
+                    }
                 }
             }
             sub_ids.sort_unstable();
@@ -2093,6 +2193,22 @@ impl MuxHandle {
     pub fn is_empty(&self) -> bool {
         self.state.lock().subs.is_empty()
     }
+
+    /// Returns `true` if the paired [`StreamMux`] has been dropped.
+    pub fn is_closed(&self) -> bool {
+        self.state.lock().closed
+    }
+}
+
+impl std::fmt::Debug for MuxHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("MuxHandle")
+            .field("subscriptions", &state.subs.len())
+            .field("pending_retries", &state.pending_retries)
+            .field("closed", &state.closed)
+            .finish()
+    }
 }
 
 type TrackedMembers = Arc<Mutex<BTreeMap<Arc<str>, (StreamKey, u64)>>>;
@@ -2105,7 +2221,21 @@ pub struct MemberFollowGuard {
     task: Option<JoinHandle<()>>,
 }
 
+impl std::fmt::Debug for MemberFollowGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberFollowGuard")
+            .field("tracked_members", &self.tracked.lock().len())
+            .field("active", &self.task.is_some())
+            .finish()
+    }
+}
+
 impl MemberFollowGuard {
+    /// Returns the number of currently tracked member streams.
+    pub fn tracked_len(&self) -> usize {
+        self.tracked.lock().len()
+    }
+
     /// Stops watching membership and unsubscribes all member streams added by this guard.
     pub fn stop(mut self) {
         self.cleanup();
@@ -2130,10 +2260,18 @@ impl Drop for MemberFollowGuard {
 
 /// Multiplexed stream of `(StreamKey, StreamEvent)` across a dynamic set of subscriptions,
 /// sharing one waker and draining ready keys in fair round-robin order.
+const MUX_REFILL_BATCH: usize = 32;
+
 pub struct StreamMux {
     node: Arc<Handle>,
     state: Arc<Mutex<MuxState>>,
+    signals: Arc<MuxSignals>,
     retry_sleep: Option<(Instant, Pin<Box<tokio::time::Sleep>>)>,
+    /// Private round-robin refill buffer amortizing `core.lock()` and `state.lock()` across bursts.
+    local_buf: VecDeque<(u64, StreamKey, StreamEvent)>,
+    scratch_picked: Vec<(u64, u64, StreamKey)>,
+    scratch_polled: Vec<(Option<StreamEvent>, bool, bool)>,
+    seen_unsub_gen: u64,
 }
 
 impl StreamMux {
@@ -2152,100 +2290,182 @@ impl StreamMux {
         MuxEvents(self)
     }
 
-    fn poll_next_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<MuxEvent>> {
-        loop {
-            // 1. Drain any queued control events (e.g. MemberLeft).
-            if let Some(ev) = self.state.lock().events.pop_front() {
-                return Poll::Ready(Some(ev));
-            }
-            // 2. Drive any due followed-subscription retries sharing this single task & waker.
-            let now = Instant::now();
-            let due_retries: Vec<(u64, StreamKey, SubscribeOptions, FollowPolicy, u32)> = {
-                let state = self.state.lock();
-                #[expect(clippy::disallowed_methods, reason = "sorted by handle id immediately below")]
-                let mut due: Vec<_> = state
-                    .subs
-                    .iter()
-                    .filter_map(|(&hid, entry)| {
-                        let follow = entry.follow.as_ref()?;
-                        let (start, failures, at) = follow.retry?;
-                        (at <= now).then(|| {
-                            (
-                                hid,
-                                entry.key.clone(),
-                                SubscribeOptions { start, ..follow.options },
-                                follow.policy.clone(),
-                                failures,
-                            )
-                        })
-                    })
-                    .collect();
-                due.sort_by_key(|(hid, _, _, _, _)| *hid);
-                due
-            };
-            for (hid, key, opts, policy, failures) in due_retries {
-                match self.node.with(|core| core.subscribe(&key, opts)) {
-                    Ok(new_sub_id) => {
-                        self.node.locals.lock().insert(new_sub_id, LocalTarget::Mux(self.state.clone()));
-                        let mut state = self.state.lock();
-                        let MuxState { subs, sub_to_handle, ready, .. } = &mut *state;
-                        if let Some(entry) = subs.get_mut(&hid) {
-                            entry.sub_id = Some(new_sub_id);
-                            if let Some(f) = entry.follow.as_mut() {
-                                f.retry = None;
-                            }
-                            sub_to_handle.insert(new_sub_id, hid);
-                            if !entry.in_ready {
-                                entry.in_ready = true;
-                                ready.push_back(hid);
-                            }
-                        } else {
-                            drop(state);
-                            self.node.locals.lock().remove(&new_sub_id);
-                            self.node.with(|core| core.unsubscribe(new_sub_id));
-                        }
-                    }
-                    Err(err) if is_transient_subscribe_error(&err) => {
-                        let next_failures = failures.saturating_add(1);
-                        let delay = retry_delay(&policy, &err, next_failures);
-                        let next_at = Instant::now() + delay;
-                        let mut state = self.state.lock();
-                        if let Some(entry) = state.subs.get_mut(&hid)
-                            && let Some(f) = entry.follow.as_mut()
+    fn drive_due_retries(&mut self, due_retries: Vec<(u64, StreamKey, SubscribeOptions, FollowPolicy, u32)>) {
+        for (hid, key, opts, policy, failures) in due_retries {
+            match self.node.with(|core| core.subscribe(&key, opts)) {
+                Ok(new_sub_id) => {
+                    self.node.locals.lock().insert(new_sub_id, LocalTarget::Mux(self.state.clone()));
+                    let mut state = self.state.lock();
+                    let MuxState { subs, sub_to_handle, ready, pending_retries, .. } = &mut *state;
+                    if let Some(entry) = subs.get_mut(&hid) {
+                        entry.sub_id = Some(new_sub_id);
+                        if let Some(f) = entry.follow.as_mut()
+                            && f.retry.take().is_some()
                         {
-                            f.retry = Some((opts.start, next_failures, next_at));
+                            *pending_retries = pending_retries.saturating_sub(1);
                         }
+                        sub_to_handle.insert(new_sub_id, hid);
+                        if !entry.in_ready {
+                            entry.in_ready = true;
+                            ready.push_back(hid);
+                        }
+                    } else {
+                        drop(state);
+                        self.node.locals.lock().remove(&new_sub_id);
+                        self.node.with(|core| core.unsubscribe(new_sub_id));
                     }
-                    Err(_) => {
-                        let mut state = self.state.lock();
-                        state.subs.remove(&hid);
+                }
+                Err(err) if is_transient_subscribe_error(&err) => {
+                    let next_failures = failures.saturating_add(1);
+                    let delay = retry_delay(&policy, &err, next_failures);
+                    let next_at = Instant::now() + delay;
+                    let mut state = self.state.lock();
+                    let MuxState { subs, pending_retries, .. } = &mut *state;
+                    if let Some(entry) = subs.get_mut(&hid)
+                        && let Some(f) = entry.follow.as_mut()
+                    {
+                        if f.retry.is_none() {
+                            *pending_retries += 1;
+                        }
+                        f.retry = Some((opts.start, next_failures, next_at));
+                    }
+                }
+                Err(_) => {
+                    let mut state = self.state.lock();
+                    if let Some(entry) = state.subs.remove(&hid)
+                        && entry.follow.as_ref().is_some_and(|f| f.retry.is_some())
+                    {
+                        state.pending_retries = state.pending_retries.saturating_sub(1);
                     }
                 }
             }
-            // 3. Pick next ready subscription in fair round-robin order.
-            let picked = {
+        }
+    }
+
+    fn poll_next_event(&mut self, cx: &mut Context<'_>) -> Poll<Option<MuxEvent>> {
+        enum NextStep {
+            Control(MuxEvent),
+            Retries(Vec<(u64, StreamKey, SubscribeOptions, FollowPolicy, u32)>),
+            Refill,
+            Pending(Option<Instant>),
+        }
+        struct ResubscribeWork {
+            hid: u64,
+            sub_id: u64,
+            key: StreamKey,
+            open: bool,
+            start: StartPosition,
+            options: SubscribeOptions,
+            policy: FollowPolicy,
+            emit: Option<StreamEvent>,
+            fallback_event: Option<StreamEvent>,
+        }
+        loop {
+            // 0. Lock-free fast path: serve from private batch buffer when no control event or unsubscribe occurred.
+            if !self.local_buf.is_empty() {
+                let ctrl = self.signals.control_events.load(std::sync::atomic::Ordering::Acquire);
+                let cur_gen = self.signals.unsub_gen.load(std::sync::atomic::Ordering::Acquire);
+                if ctrl == 0 && cur_gen == self.seen_unsub_gen {
+                    if let Some((_, key, event)) = self.local_buf.pop_front() {
+                        return Poll::Ready(Some(MuxEvent::Stream(key, event)));
+                    }
+                } else {
+                    let mut state = self.state.lock();
+                    if let Some(ev) = state.events.pop_front() {
+                        self.signals.control_events.store(state.events.len(), std::sync::atomic::Ordering::Release);
+                        return Poll::Ready(Some(ev));
+                    }
+                    self.signals.control_events.store(0, std::sync::atomic::Ordering::Release);
+                    let fresh_gen = self.signals.unsub_gen.load(std::sync::atomic::Ordering::Acquire);
+                    if fresh_gen != self.seen_unsub_gen {
+                        self.seen_unsub_gen = fresh_gen;
+                        self.local_buf.retain(|(hid, _, _)| state.subs.contains_key(hid));
+                    }
+                    drop(state);
+                    if let Some((_, key, event)) = self.local_buf.pop_front() {
+                        return Poll::Ready(Some(MuxEvent::Stream(key, event)));
+                    }
+                }
+            }
+            // 1. Under a single lock: drain control events, check retries ONLY when pending_retries > 0,
+            // or pop up to MUX_REFILL_BATCH ready subscriptions in fair round-robin order.
+            self.scratch_picked.clear();
+            let step = {
                 let mut state = self.state.lock();
-                let mut picked = None;
-                while let Some(hid) = state.ready.pop_front() {
-                    if let Some(entry) = state.subs.get_mut(&hid) {
-                        entry.in_ready = false;
-                        if let Some(sub_id) = entry.sub_id {
-                            picked = Some((hid, sub_id, entry.key.clone()));
-                            break;
+                self.seen_unsub_gen = self.signals.unsub_gen.load(std::sync::atomic::Ordering::Acquire);
+                if let Some(ev) = state.events.pop_front() {
+                    self.signals.control_events.store(state.events.len(), std::sync::atomic::Ordering::Release);
+                    NextStep::Control(ev)
+                } else {
+                    let mut due_retries = None;
+                    if state.pending_retries > 0 {
+                        let now = Instant::now();
+                        #[expect(clippy::disallowed_methods, reason = "sorted by handle id immediately below")]
+                        let mut due: Vec<_> = state
+                            .subs
+                            .iter()
+                            .filter_map(|(&hid, entry)| {
+                                let follow = entry.follow.as_ref()?;
+                                let (start, failures, at) = follow.retry?;
+                                (at <= now).then(|| {
+                                    (
+                                        hid,
+                                        entry.key.clone(),
+                                        SubscribeOptions { start, ..follow.options },
+                                        follow.policy.clone(),
+                                        failures,
+                                    )
+                                })
+                            })
+                            .collect();
+                        if !due.is_empty() {
+                            due.sort_by_key(|(hid, _, _, _, _)| *hid);
+                            due_retries = Some(due);
+                        }
+                    }
+                    if let Some(due) = due_retries {
+                        NextStep::Retries(due)
+                    } else {
+                        while self.scratch_picked.len() < MUX_REFILL_BATCH {
+                            let Some(hid) = state.ready.pop_front() else { break };
+                            if let Some(entry) = state.subs.get_mut(&hid) {
+                                entry.in_ready = false;
+                                if let Some(sub_id) = entry.sub_id {
+                                    self.scratch_picked.push((hid, sub_id, entry.key.clone()));
+                                }
+                            }
+                        }
+                        if !self.scratch_picked.is_empty() {
+                            NextStep::Refill
+                        } else {
+                            if !state.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                                state.waker = Some(cx.waker().clone());
+                            }
+                            let next_retry = if state.pending_retries > 0 {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "min() is commutative and order-independent"
+                                )]
+                                state
+                                    .subs
+                                    .values()
+                                    .filter_map(|e| e.follow.as_ref().and_then(|f| f.retry).map(|(_, _, at)| at))
+                                    .min()
+                            } else {
+                                None
+                            };
+                            NextStep::Pending(next_retry)
                         }
                     }
                 }
-                if picked.is_none() {
-                    if !state.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                        state.waker = Some(cx.waker().clone());
-                    }
-                    #[expect(clippy::disallowed_methods, reason = "min() is commutative and order-independent")]
-                    let next_retry = state
-                        .subs
-                        .values()
-                        .filter_map(|e| e.follow.as_ref().and_then(|f| f.retry).map(|(_, _, at)| at))
-                        .min();
-                    drop(state);
+            };
+            match step {
+                NextStep::Control(ev) => return Poll::Ready(Some(ev)),
+                NextStep::Retries(due) => {
+                    self.drive_due_retries(due);
+                    continue;
+                }
+                NextStep::Pending(next_retry) => {
                     if let Some(when) = next_retry {
                         let sleep = match &mut self.retry_sleep {
                             Some((at, s)) => {
@@ -2265,30 +2485,44 @@ impl StreamMux {
                     }
                     return Poll::Pending;
                 }
-                picked
-            };
-            let Some((hid, sub_id, key)) = picked else { unreachable!() };
-            let (event, has_more, open) = self.node.with(|core| core.poll_mux(sub_id));
-            if !open {
-                self.node.locals.lock().remove(&sub_id);
+                NextStep::Refill => {}
             }
-            // Handle auto-follow continuity / reset recovery if this entry is a followed subscription.
-            enum FollowAction {
-                Normal,
-                Resubscribe {
-                    start: StartPosition,
-                    options: SubscribeOptions,
-                    policy: FollowPolicy,
-                    emit: Option<StreamEvent>,
-                },
+            // 2. Poll all picked subscriptions under ONE `core.lock()`.
+            self.scratch_polled.clear();
+            let picked = &self.scratch_picked;
+            let polled = &mut self.scratch_polled;
+            let mut closed_subs = Vec::new();
+            self.node.with(|core| {
+                for &(_, sub_id, _) in picked {
+                    let res = core.poll_mux(sub_id);
+                    if !res.2 {
+                        closed_subs.push(sub_id);
+                    }
+                    polled.push(res);
+                }
+            });
+            if !closed_subs.is_empty() {
+                let mut locals = self.node.locals.lock();
+                for sid in closed_subs {
+                    locals.remove(&sid);
+                }
             }
-            let action = {
+            // 3. Apply cursor updates, re-queue `has_more`, and collect events under ONE `state.lock()`.
+            let mut resubs: Vec<ResubscribeWork> = Vec::new();
+            {
                 let mut state = self.state.lock();
-                if let Some(entry) = state.subs.get_mut(&hid) {
+                self.seen_unsub_gen = self.signals.unsub_gen.load(std::sync::atomic::Ordering::Acquire);
+                let MuxState { subs, sub_to_handle, ready, pending_retries, .. } = &mut *state;
+                for ((hid, sub_id, key), (event, has_more, open)) in
+                    self.scratch_picked.drain(..).zip(self.scratch_polled.drain(..))
+                {
+                    let Some(entry) = subs.get_mut(&hid) else {
+                        continue;
+                    };
                     if entry.sub_id != Some(sub_id) {
-                        // Already replaced or removed concurrently.
                         continue;
                     }
+                    let mut resub = None;
                     if let Some(follow) = entry.follow.as_mut() {
                         if let Some(ev) = &event {
                             match ev {
@@ -2316,8 +2550,18 @@ impl StreamMux {
                                     .then_some(StreamEvent::UpstreamInterrupted(*reason));
                                 let (options, policy) = (follow.options, follow.policy.clone());
                                 entry.sub_id = None;
-                                state.sub_to_handle.remove(&sub_id);
-                                FollowAction::Resubscribe { start, options, policy, emit }
+                                sub_to_handle.remove(&sub_id);
+                                resub = Some(ResubscribeWork {
+                                    hid,
+                                    sub_id,
+                                    key: key.clone(),
+                                    open,
+                                    start,
+                                    options,
+                                    policy,
+                                    emit,
+                                    fallback_event: event.clone(),
+                                });
                             }
                             Some(StreamEvent::ResetRequired(reason))
                                 if matches!(follow.policy.mode, FollowMode::FollowForever { .. }) =>
@@ -2326,96 +2570,110 @@ impl StreamMux {
                                 let start = follow.policy.next_start_for_reset(*reason);
                                 let (options, policy) = (follow.options, follow.policy.clone());
                                 entry.sub_id = None;
-                                state.sub_to_handle.remove(&sub_id);
-                                FollowAction::Resubscribe {
+                                sub_to_handle.remove(&sub_id);
+                                resub = Some(ResubscribeWork {
+                                    hid,
+                                    sub_id,
+                                    key: key.clone(),
+                                    open,
                                     start,
                                     options,
                                     policy,
                                     emit: Some(StreamEvent::ResetRequired(*reason)),
-                                }
+                                    fallback_event: event.clone(),
+                                });
                             }
-                            _ => FollowAction::Normal,
+                            _ => {}
                         }
+                    }
+                    if let Some(work) = resub {
+                        resubs.push(work);
                     } else {
-                        FollowAction::Normal
-                    }
-                } else {
-                    continue;
-                }
-            };
-            match action {
-                FollowAction::Normal => {
-                    if !open {
-                        let mut state = self.state.lock();
-                        state.sub_to_handle.remove(&sub_id);
-                        state.subs.remove(&hid);
-                    } else if has_more {
-                        let mut state = self.state.lock();
-                        if let Some(entry) = state.subs.get_mut(&hid)
-                            && !entry.in_ready
-                        {
-                            entry.in_ready = true;
-                            state.ready.push_back(hid);
-                        }
-                    }
-                    if let Some(event) = event {
-                        return Poll::Ready(Some(MuxEvent::Stream(key, event)));
-                    }
-                }
-                FollowAction::Resubscribe { start, options, policy, emit } => {
-                    if open {
-                        self.node.locals.lock().remove(&sub_id);
-                        self.node.with(|core| core.unsubscribe(sub_id));
-                    }
-                    let opts = SubscribeOptions { start, ..options };
-                    match self.node.with(|core| core.subscribe(&key, opts)) {
-                        Ok(new_sub_id) => {
-                            self.node.locals.lock().insert(new_sub_id, LocalTarget::Mux(self.state.clone()));
-                            let mut state = self.state.lock();
-                            let MuxState { subs, sub_to_handle, ready, .. } = &mut *state;
-                            if let Some(entry) = subs.get_mut(&hid) {
-                                entry.sub_id = Some(new_sub_id);
-                                if let Some(f) = entry.follow.as_mut() {
-                                    f.retry = None;
-                                }
-                                sub_to_handle.insert(new_sub_id, hid);
-                                if !entry.in_ready {
-                                    entry.in_ready = true;
-                                    ready.push_back(hid);
-                                }
-                            } else {
-                                drop(state);
-                                self.node.locals.lock().remove(&new_sub_id);
-                                self.node.with(|core| core.unsubscribe(new_sub_id));
-                            }
-                        }
-                        Err(err) if is_transient_subscribe_error(&err) => {
-                            let delay = retry_delay(&policy, &err, 1);
-                            let retry_at = Instant::now() + delay;
-                            let mut state = self.state.lock();
-                            if let Some(entry) = state.subs.get_mut(&hid)
-                                && let Some(f) = entry.follow.as_mut()
+                        if !open {
+                            sub_to_handle.remove(&sub_id);
+                            if let Some(removed) = subs.remove(&hid)
+                                && removed.follow.as_ref().is_some_and(|f| f.retry.is_some())
                             {
-                                f.retry = Some((start, 1, retry_at));
+                                *pending_retries = pending_retries.saturating_sub(1);
                             }
+                        } else if has_more && !entry.in_ready {
+                            entry.in_ready = true;
+                            ready.push_back(hid);
                         }
-                        Err(_) => {
-                            let mut state = self.state.lock();
-                            state.subs.remove(&hid);
-                            if let Some(event) = event {
-                                return Poll::Ready(Some(MuxEvent::Stream(key, event)));
-                            }
+                        if let Some(ev) = event {
+                            self.local_buf.push_back((hid, key, ev));
                         }
-                    }
-                    if let Some(ev) = emit {
-                        return Poll::Ready(Some(MuxEvent::Stream(key, ev)));
                     }
                 }
+            }
+            for work in resubs {
+                if work.open {
+                    self.node.locals.lock().remove(&work.sub_id);
+                    self.node.with(|core| core.unsubscribe(work.sub_id));
+                }
+                let opts = SubscribeOptions { start: work.start, ..work.options };
+                match self.node.with(|core| core.subscribe(&work.key, opts)) {
+                    Ok(new_sub_id) => {
+                        self.node.locals.lock().insert(new_sub_id, LocalTarget::Mux(self.state.clone()));
+                        let mut state = self.state.lock();
+                        let MuxState { subs, sub_to_handle, ready, pending_retries, .. } = &mut *state;
+                        if let Some(entry) = subs.get_mut(&work.hid) {
+                            entry.sub_id = Some(new_sub_id);
+                            if let Some(f) = entry.follow.as_mut()
+                                && f.retry.take().is_some()
+                            {
+                                *pending_retries = pending_retries.saturating_sub(1);
+                            }
+                            sub_to_handle.insert(new_sub_id, work.hid);
+                            if !entry.in_ready {
+                                entry.in_ready = true;
+                                ready.push_back(work.hid);
+                            }
+                        } else {
+                            drop(state);
+                            self.node.locals.lock().remove(&new_sub_id);
+                            self.node.with(|core| core.unsubscribe(new_sub_id));
+                        }
+                    }
+                    Err(err) if is_transient_subscribe_error(&err) => {
+                        let delay = retry_delay(&work.policy, &err, 1);
+                        let retry_at = Instant::now() + delay;
+                        let mut state = self.state.lock();
+                        let MuxState { subs, pending_retries, .. } = &mut *state;
+                        if let Some(entry) = subs.get_mut(&work.hid)
+                            && let Some(f) = entry.follow.as_mut()
+                        {
+                            if f.retry.is_none() {
+                                *pending_retries += 1;
+                            }
+                            f.retry = Some((work.start, 1, retry_at));
+                        }
+                    }
+                    Err(_) => {
+                        let mut state = self.state.lock();
+                        if let Some(removed) = state.subs.remove(&work.hid)
+                            && removed.follow.as_ref().is_some_and(|f| f.retry.is_some())
+                        {
+                            state.pending_retries = state.pending_retries.saturating_sub(1);
+                        }
+                        if let Some(ev) = work.fallback_event {
+                            self.local_buf.push_back((work.hid, work.key, ev));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(ev) = work.emit {
+                    self.local_buf.push_back((work.hid, work.key, ev));
+                }
+            }
+            // Loop back to step 0 so any concurrent `unsubscribe()` or control event during
+            // refill/resubscribe is applied before delivering buffered items.
+            if !self.local_buf.is_empty() {
+                continue;
             }
         }
     }
 }
-
 impl Stream for StreamMux {
     type Item = (StreamKey, StreamEvent);
 
@@ -2432,8 +2690,26 @@ impl Stream for StreamMux {
     }
 }
 
+impl std::fmt::Debug for StreamMux {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
+        f.debug_struct("StreamMux")
+            .field("subscriptions", &state.subs.len())
+            .field("ready", &state.ready.len())
+            .field("pending_retries", &state.pending_retries)
+            .field("closed", &state.closed)
+            .finish()
+    }
+}
+
 /// [`StreamMux`] adapter implementing `axon::Stream<Item = MuxEvent>`.
 pub struct MuxEvents(StreamMux);
+
+impl std::fmt::Debug for MuxEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MuxEvents").field(&self.0).finish()
+    }
+}
 
 impl MuxEvents {
     pub async fn next(&mut self) -> Option<MuxEvent> {
@@ -2456,6 +2732,7 @@ impl Drop for StreamMux {
             state.closed = true;
             state.ready.clear();
             state.events.clear();
+            state.pending_retries = 0;
             state.waker = None;
             state.sub_to_handle.clear();
             #[expect(

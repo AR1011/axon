@@ -6,18 +6,25 @@
 //! fast crash failover, and observing a newer incarnation with this node's own `node_id` latches
 //! displacement (`is_displaced() == true`) and clears `owned_by_self()` immediately.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-use crate::placement::{Placement, fnv};
+use crate::placement::{Placement, fnv_slice};
 use crate::{Cluster, ClusterError, MemberChange, MembershipEvent, MembershipSubscription, View};
 
 const PARTITION_SCOPE: u64 = 0xcbf2_9ce4_8422_2325;
+const TLS_CACHE_SLOTS: usize = 8;
+
+static NEXT_MAP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration for [`PartitionMap::start`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,37 +95,155 @@ pub struct PartitionSnapshot {
 
 impl PartitionSnapshot {
     /// Returns the owner of `partition`, or `None` if out of range or no active member exists.
+    #[inline]
     pub fn owner(&self, partition: u32) -> Option<Arc<str>> {
         self.owners.get(partition as usize).and_then(Clone::clone)
     }
 
+    /// Borrows the owner node id of `partition` without cloning the `Arc<str>`.
+    #[inline]
+    pub fn owner_str(&self, partition: u32) -> Option<&str> {
+        self.owners.get(partition as usize)?.as_deref()
+    }
+
     /// Returns the sorted list of partitions owned by this node (empty when displaced).
+    #[inline]
     pub fn owned_by_self(&self) -> Vec<u32> {
         self.owned_by_self.to_vec()
     }
 
+    /// Borrows the sorted partition indices owned by this node without allocating a `Vec`.
+    #[inline]
+    pub fn owned_by_self_slice(&self) -> &[u32] {
+        &self.owned_by_self
+    }
+
+    /// Returns `true` if this node currently owns `partition` (always `false` when displaced).
+    #[inline]
+    pub fn owns(&self, partition: u32) -> bool {
+        !self.displaced && self.owned_by_self.binary_search(&partition).is_ok()
+    }
+
+    /// Total number of partitions tracked by this snapshot.
+    #[inline]
+    pub fn partitions(&self) -> u32 {
+        self.owners.len() as u32
+    }
+
     /// Returns `true` if this boot was displaced by a newer incarnation of the same `node_id`.
+    #[inline]
     pub fn is_displaced(&self) -> bool {
         self.displaced
     }
 }
 
-struct TaskGuard(JoinHandle<()>);
+type TlsSlot = (u64, u64, Option<Arc<PartitionSnapshot>>);
+
+thread_local! {
+    static SNAP_CACHE: RefCell<[TlsSlot; TLS_CACHE_SLOTS]> = const {
+        RefCell::new([const { (0, 0, None) }; TLS_CACHE_SLOTS])
+    };
+}
+
+struct MapInner {
+    id: u64,
+    partitions: u32,
+    version: AtomicU64,
+    displaced: AtomicBool,
+    current: Mutex<Arc<PartitionSnapshot>>,
+}
+
+impl MapInner {
+    fn publish(&self, snap: Arc<PartitionSnapshot>) {
+        self.displaced.store(snap.displaced, Ordering::Release);
+        let mut guard = self.current.lock();
+        *guard = snap;
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn with_snapshot<R>(&self, f: impl FnOnce(&PartitionSnapshot) -> R) -> R {
+        let ver = self.version.load(Ordering::Acquire);
+        let slot_idx = (self.id as usize) & (TLS_CACHE_SLOTS - 1);
+        let mut f_opt = Some(f);
+        let cached = SNAP_CACHE.try_with(|cell| {
+            if let Ok(slots) = cell.try_borrow() {
+                let slot = &slots[slot_idx];
+                if slot.0 == self.id
+                    && slot.1 == ver
+                    && let Some(snap) = slot.2.as_ref()
+                {
+                    let cb = f_opt.take().expect("called once");
+                    return Some(cb(snap));
+                }
+            }
+            let Ok(mut slots) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let (actual_ver, arc) = {
+                let guard = self.current.lock();
+                (self.version.load(Ordering::Acquire), guard.clone())
+            };
+            slots[slot_idx] = (self.id, actual_ver, Some(arc));
+            if let Some(snap) = slots[slot_idx].2.as_ref() {
+                let cb = f_opt.take().expect("called once");
+                return Some(cb(snap));
+            }
+            None
+        });
+        if let Ok(Some(res)) = cached {
+            return res;
+        }
+        let snap = self.current.lock().clone();
+        let cb = f_opt.take().expect("fallback called once");
+        cb(&snap)
+    }
+}
+
+struct TaskGuard {
+    map_id: u64,
+    task: JoinHandle<()>,
+}
 
 impl Drop for TaskGuard {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
+        let slot_idx = (self.map_id as usize) & (TLS_CACHE_SLOTS - 1);
+        let _ = SNAP_CACHE.try_with(|cell| {
+            if let Ok(mut slots) = cell.try_borrow_mut()
+                && slots[slot_idx].0 == self.map_id
+            {
+                slots[slot_idx] = (0, 0, None);
+            }
+        });
     }
 }
 
 /// Stabilized consistent-hash partition map driven by cluster membership.
 ///
-/// Cloning shares the underlying background task and gives each clone an independent cursor for
-/// [`changed`](Self::changed). Dropping the last clone stops the background task.
+/// Hot reads (`owner`, `owns`, `is_displaced`, `owned_by_self`) go through a lock-free per-thread
+/// snapshot cache backed by an atomic version counter. Cloning shares the underlying background task
+/// and gives each clone an independent cursor for [`changed`](Self::changed). Dropping the last
+/// clone stops the background task.
 #[derive(Clone)]
 pub struct PartitionMap {
-    rx: watch::Receiver<PartitionSnapshot>,
+    inner: Arc<MapInner>,
+    rx: watch::Receiver<Arc<PartitionSnapshot>>,
     _guard: Arc<TaskGuard>,
+}
+
+impl fmt::Debug for PartitionMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.with_snapshot(|snap| {
+            f.debug_struct("PartitionMap")
+                .field("partitions", &self.inner.partitions)
+                .field("revision", &snap.revision)
+                .field("active_members", &snap.active_members.len())
+                .field("owned_by_self", &snap.owned_by_self.len())
+                .field("displaced", &snap.displaced)
+                .finish()
+        })
+    }
 }
 
 impl PartitionMap {
@@ -180,37 +305,77 @@ impl PartitionMap {
             }
         }
 
-        let initial = compute_snapshot(1, cfg.partitions, &active, &self_id, displaced);
+        let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed);
+        let initial = Arc::new(compute_snapshot(1, cfg.partitions, &active, &self_id, displaced));
+        let inner = Arc::new(MapInner {
+            id,
+            partitions: cfg.partitions,
+            version: AtomicU64::new(1),
+            displaced: AtomicBool::new(displaced),
+            current: Mutex::new(initial.clone()),
+        });
         let (tx, rx) = watch::channel(initial);
-        let task =
-            tokio::spawn(run_partition_loop(events, placement, cfg, self_id, self_incarnation, active, displaced, tx));
-        Ok(Self { rx, _guard: Arc::new(TaskGuard(task)) })
+        let task = tokio::spawn(run_partition_loop(
+            events,
+            placement,
+            cfg,
+            self_id,
+            self_incarnation,
+            active,
+            displaced,
+            inner.clone(),
+            tx,
+        ));
+        Ok(Self { inner, rx, _guard: Arc::new(TaskGuard { map_id: id, task }) })
+    }
+
+    /// Returns the total partition count configured for this map.
+    #[inline]
+    pub fn partitions(&self) -> u32 {
+        self.inner.partitions
+    }
+
+    /// Returns the monotonically increasing revision of the latest snapshot.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.inner.with_snapshot(|s| s.revision)
     }
 
     /// Returns the assigned owner of `partition`, or `None` if out of range or no active members exist.
+    #[inline]
     pub fn owner(&self, partition: u32) -> Option<Arc<str>> {
-        self.rx.borrow().owner(partition)
+        self.inner.with_snapshot(|s| s.owner(partition))
+    }
+
+    /// Returns `true` if this node currently owns `partition` (always `false` when displaced),
+    /// with zero heap allocations and no shared lock on the hot path.
+    #[inline]
+    pub fn owns(&self, partition: u32) -> bool {
+        self.inner.with_snapshot(|s| s.owns(partition))
     }
 
     /// Returns the sorted partitions currently owned by this node (empty if displaced).
+    #[inline]
     pub fn owned_by_self(&self) -> Vec<u32> {
-        self.rx.borrow().owned_by_self()
+        self.inner.with_snapshot(PartitionSnapshot::owned_by_self)
     }
 
     /// Returns `true` if a newer incarnation with this node's `node_id` has joined the view.
+    #[inline]
     pub fn is_displaced(&self) -> bool {
-        self.rx.borrow().is_displaced()
+        self.inner.displaced.load(Ordering::Acquire)
     }
 
     /// Returns the latest [`PartitionSnapshot`].
+    #[inline]
     pub fn snapshot(&self) -> PartitionSnapshot {
-        self.rx.borrow().clone()
+        self.inner.with_snapshot(Clone::clone)
     }
 
     /// Waits for the next ownership or displacement change and returns the updated snapshot,
     /// or `None` if the cluster shut down.
     pub async fn changed(&mut self) -> Option<PartitionSnapshot> {
-        self.rx.changed().await.ok().map(|()| self.rx.borrow_and_update().clone())
+        self.rx.changed().await.ok().map(|()| (**self.rx.borrow_and_update()).clone())
     }
 }
 
@@ -263,23 +428,25 @@ fn admitted_members(view: &View, placement: &Placement) -> BTreeMap<Arc<str>, u1
     map
 }
 
-fn rendezvous_owner(partition: u32, members: &[Arc<str>]) -> Option<Arc<str>> {
-    if members.is_empty() {
+/// Computes the deterministic rendezvous owner for `partition` over sorted `members`.
+/// Because `members` is sorted in ascending lexicographical order, an earlier member always wins
+/// exact score ties (`member < best_member`), so strict `score > best_score` preserves exact tie-breaking.
+#[inline]
+fn rendezvous_owner_idx(partition: u32, member_bytes: &[&[u8]]) -> Option<usize> {
+    if member_bytes.is_empty() {
         return None;
     }
-    let prefix = fnv(PARTITION_SCOPE, partition.to_be_bytes().into_iter());
-    let mut best: Option<(u64, &Arc<str>)> = None;
-    for member in members {
-        let score = fnv(prefix, member.as_bytes().iter().copied());
-        let wins = match best {
-            None => true,
-            Some((best_score, best_member)) => score > best_score || (score == best_score && member < best_member),
-        };
-        if wins {
-            best = Some((score, member));
+    let prefix = fnv_slice(PARTITION_SCOPE, &partition.to_be_bytes());
+    let mut best_idx = 0usize;
+    let mut best_score = fnv_slice(prefix, member_bytes[0]);
+    for (idx, &bytes) in member_bytes.iter().enumerate().skip(1) {
+        let score = fnv_slice(prefix, bytes);
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
         }
     }
-    best.map(|(_, m)| m.clone())
+    Some(best_idx)
 }
 
 fn compute_snapshot(
@@ -290,14 +457,24 @@ fn compute_snapshot(
     displaced: bool,
 ) -> PartitionSnapshot {
     let active_members: Arc<[Arc<str>]> = active.keys().cloned().collect();
+    let member_bytes: Vec<&[u8]> = active_members.iter().map(|m| m.as_bytes()).collect();
+    let self_idx = if displaced { None } else { active_members.binary_search(self_id).ok() };
     let mut owners = Vec::with_capacity(partitions as usize);
-    let mut owned = Vec::new();
+    let mut owned = Vec::with_capacity(if self_idx.is_some() && !active_members.is_empty() {
+        (partitions as usize / active_members.len()).saturating_add(16)
+    } else {
+        0
+    });
     for p in 0..partitions {
-        let owner = rendezvous_owner(p, &active_members);
-        if !displaced && owner.as_ref().is_some_and(|o| *o == *self_id) {
-            owned.push(p);
+        match rendezvous_owner_idx(p, &member_bytes) {
+            Some(idx) => {
+                if self_idx == Some(idx) {
+                    owned.push(p);
+                }
+                owners.push(Some(active_members[idx].clone()));
+            }
+            None => owners.push(None),
         }
-        owners.push(owner);
     }
     PartitionSnapshot { revision, owners: owners.into(), owned_by_self: owned.into(), displaced, active_members }
 }
@@ -311,7 +488,8 @@ async fn run_partition_loop(
     self_incarnation: u128,
     mut active: BTreeMap<Arc<str>, u128>,
     mut displaced: bool,
-    tx: watch::Sender<PartitionSnapshot>,
+    inner: Arc<MapInner>,
+    tx: watch::Sender<Arc<PartitionSnapshot>>,
 ) {
     let mut pending_joins: BTreeMap<Arc<str>, (u128, Instant)> = BTreeMap::new();
     let mut revision = 1u64;
@@ -330,34 +508,41 @@ async fn run_partition_loop(
                 if displaced != prev_displaced {
                     changed = true;
                 }
-                let admitted = admitted_members(&view, &placement);
+                let admitted: Vec<(&str, u128)> = view
+                    .members
+                    .iter()
+                    .filter(|m| m.available() && placement.admits_in(&view, &m.record))
+                    .map(|m| (m.record.id.as_str(), m.record.incarnation))
+                    .collect();
                 let now = Instant::now();
 
-                // 1. Apply leaves IMMEDIATELY for instant crash failover.
+                // 1. Apply leaves IMMEDIATELY for instant crash failover (`admitted` is sorted by id).
                 let before_active = active.len();
-                active.retain(|id, _| admitted.contains_key(id));
+                active.retain(|id, _| admitted.binary_search_by_key(&id.as_ref(), |&(k, _)| k).is_ok());
                 if active.len() != before_active {
                     changed = true;
                 }
                 // Cancel pending join holds for members that departed before hold expiry.
-                pending_joins.retain(|id, _| admitted.contains_key(id));
+                if !pending_joins.is_empty() {
+                    pending_joins.retain(|id, _| admitted.binary_search_by_key(&id.as_ref(), |&(k, _)| k).is_ok());
+                }
 
                 // 2. Hold newcomers out of ownership for `cfg.join_hold`.
-                for (id, inc) in admitted {
-                    if let Some(cur_inc) = active.get_mut(&id) {
+                for (id_str, inc) in admitted {
+                    if let Some(cur_inc) = active.get_mut(id_str) {
                         *cur_inc = inc;
                         continue;
                     }
                     if cfg.join_hold.is_zero() {
-                        active.insert(id, inc);
+                        active.insert(Arc::from(id_str), inc);
                         changed = true;
-                    } else if let Some((pending_inc, admit_at)) = pending_joins.get_mut(&id) {
+                    } else if let Some((pending_inc, admit_at)) = pending_joins.get_mut(id_str) {
                         if *pending_inc != inc {
                             *pending_inc = inc;
                             *admit_at = now + cfg.join_hold;
                         }
                     } else {
-                        pending_joins.insert(id, (inc, now + cfg.join_hold));
+                        pending_joins.insert(Arc::from(id_str), (inc, now + cfg.join_hold));
                     }
                 }
             }
@@ -378,19 +563,11 @@ async fn run_partition_loop(
         }
 
         if changed {
-            let next_snap = compute_snapshot(revision + 1, cfg.partitions, &active, &self_id, displaced);
-            let same_state = {
-                let cur = tx.borrow();
-                cur.owners == next_snap.owners
-                    && cur.owned_by_self == next_snap.owned_by_self
-                    && cur.displaced == next_snap.displaced
-                    && cur.active_members == next_snap.active_members
-            };
-            if !same_state {
-                revision += 1;
-                if tx.send(next_snap).is_err() {
-                    return;
-                }
+            revision += 1;
+            let next_snap = Arc::new(compute_snapshot(revision, cfg.partitions, &active, &self_id, displaced));
+            inner.publish(next_snap.clone());
+            if tx.send(next_snap).is_err() {
+                return;
             }
         }
     }

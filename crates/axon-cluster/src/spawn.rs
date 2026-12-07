@@ -1034,6 +1034,54 @@ impl Inner {
                 if !inner.engine.authorize(peer, Action::Spawn { kind: &request.kind }) {
                     return Err(Rejection::Forbidden);
                 }
+                if !hand_off && request.lookup_only && request.placement.required_principals.is_empty() {
+                    if !inner.accepting_work() || inner.system.upgrade().is_none() {
+                        let _ = reply.send(encode_result(Err((SpawnRefusal::Leaving as u8, String::new()))));
+                        return Ok(None);
+                    }
+                    let Some((protocol, leased, state)) =
+                        inner.kinds.read().get(&request.kind).map(|k| (k.protocol, k.leased, k.state.clone()))
+                    else {
+                        let _ = reply.send(encode_result(Err((SpawnRefusal::UnknownKind as u8, String::new()))));
+                        return Ok(None);
+                    };
+                    let Some(key) = request.key.as_deref() else {
+                        let _ = reply.send(encode_result(Err((SpawnRefusal::NotFound as u8, String::new()))));
+                        return Ok(None);
+                    };
+                    let placed = state.unique.lock().get(key).filter(|u| u.live()).map(|u| Placed {
+                        route: Route {
+                            incarnation: inner.engine.local.identity.incarnation,
+                            epoch: 0,
+                            protocol,
+                            endpoints: u.endpoints.to_arc(),
+                        },
+                        epoch: u.epoch,
+                        started: false,
+                    });
+                    if let Some(placed) = placed {
+                        let _ = reply.send(encode_result(Ok(placed.encode())));
+                        return Ok(None);
+                    }
+                    if !leased || inner.ownership.is_none() {
+                        let _ = reply.send(encode_result(Err((SpawnRefusal::NotFound as u8, String::new()))));
+                        return Ok(None);
+                    }
+                    let lease_key = lease_of(&request.kind, key);
+                    tokio.spawn(async move {
+                        let res = if let Some(authority) = &inner.ownership
+                            && let Ok(Ok(snap)) = timeout(inner.operation_timeout, authority.inspect(&lease_key)).await
+                            && let Some(holder) = snap.holder
+                            && holder != inner.local_node()
+                        {
+                            Err((SpawnRefusal::Held as u8, holder))
+                        } else {
+                            Err((SpawnRefusal::NotFound as u8, String::new()))
+                        };
+                        let _ = reply.send(encode_result(res));
+                    });
+                    return Ok(None);
+                }
                 let caller = peer.identity.clone();
                 let caller_principal = peer.auth.principal.clone();
                 let name = request.key.as_ref().filter(|_| hand_off).map(|key| lease_of(&request.kind, key));
@@ -1306,7 +1354,9 @@ impl Inner {
                 return self.place_at(&view, node, &request, schema).await;
             }
             let key = request.key.as_deref().expect("a keyed request");
-            request.passed = view.unavailable_ahead(&request.kind, key, &node);
+            if !request.lookup_only {
+                request.passed = view.unavailable_ahead(&request.kind, key, &node);
+            }
             let mut first = None;
             for _ in 0..FALL_THROUGH {
                 let error = match self.place_at(&view, node.clone(), &request, schema).await {
@@ -1930,7 +1980,16 @@ impl Inner {
             if let Some(placed) = placed {
                 return Ok(placed);
             }
-            if request.lookup_only && (!leased || self.ownership.is_none()) {
+            if request.lookup_only {
+                if leased
+                    && let Some(authority) = &self.ownership
+                    && let Ok(Ok(snap)) =
+                        timeout(self.operation_timeout, authority.inspect(&lease_of(&request.kind, key))).await
+                    && let Some(holder) = snap.holder
+                    && holder != self.local_node()
+                {
+                    return Err(self.refused(SpawnRefusal::Held, holder));
+                }
                 return Err(ClusterError::Spawn(SpawnRefusal::NotFound, String::new()));
             }
         }
@@ -3274,7 +3333,31 @@ impl Cluster {
         key: &str,
         placement: &Placement,
     ) -> Result<Option<RemoteRef<P>>, ClusterError> {
-        self.verify_placement_principals(Some(kind), placement).await;
+        if !placement.required_principals.is_empty() {
+            self.verify_placement_principals(Some(kind), placement).await;
+        } else if self.0.accepting_work() && self.0.system.upgrade().is_some() {
+            // Fast path: when this node is the current owner and already hosts the live actor,
+            // return immediately without allocating a `SpawnRequest` or interning placement.
+            let view = self.0.engine.membership.view();
+            let schema = (P::ID != 0).then_some(P::SCHEMA);
+            if let Some(owner) = view.owner_past_arc(kind, key, placement, &[])
+                && *owner == *self.0.local_node()
+                && serves(&view, &owner, kind, schema).is_ok()
+                && let Some((protocol, state)) = self.0.kinds.read().get(kind).map(|k| (k.protocol, k.state.clone()))
+                && let Some(placed) = state.unique.lock().get(key).filter(|u| u.live()).map(|u| Placed {
+                    route: Route {
+                        incarnation: self.0.engine.local.identity.incarnation,
+                        epoch: 0,
+                        protocol,
+                        endpoints: u.endpoints.to_arc(),
+                    },
+                    epoch: u.epoch,
+                    started: false,
+                })
+            {
+                return Ok(Some(self.remote((owner, placed))?));
+            }
+        }
         let request = SpawnRequest::lookup(kind, key.to_owned(), self.0.intern_placement(placement));
         match self.0.place_keyed(request, (P::ID != 0).then_some(P::SCHEMA), Follow::Held).await {
             Ok(placed) => Ok(Some(self.remote(placed)?)),

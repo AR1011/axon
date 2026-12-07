@@ -102,6 +102,19 @@ pub struct OpenContinuing {
     pub policy: DeliveryPolicy,
 }
 
+impl OpenContinuing {
+    /// Creates parameters for opening a continuing origin stream with no initial seed batches.
+    pub fn new(generation: u64, origin_epoch: u64, next_seq: u64, policy: DeliveryPolicy) -> Self {
+        Self { generation, origin_epoch, seed_batches: Vec::new(), next_seq, policy }
+    }
+
+    /// Attaches contiguous seed batches ending at `next_seq - 1`.
+    pub fn with_seed_batches(mut self, seed_batches: Vec<SequencedBatch>) -> Self {
+        self.seed_batches = seed_batches;
+        self
+    }
+}
+
 /// A parent's answer for one wanted key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {

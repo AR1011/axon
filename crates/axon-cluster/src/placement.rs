@@ -703,7 +703,7 @@ fn score4(prefix: u64, s0: &[u8], s1: &[u8], s2: &[u8], s3: &[u8]) -> (u64, u64,
 }
 
 #[inline]
-fn fnv_slice(mut h: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv_slice(mut h: u64, bytes: &[u8]) -> u64 {
     for &byte in bytes {
         h = (h ^ byte as u64).wrapping_mul(FNV_PRIME);
     }

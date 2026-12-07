@@ -118,7 +118,7 @@ struct Shared {
     /// Striped serialization locks for concurrent local metadata writes / CAS operations.
     meta_locks: Box<[tokio::sync::Mutex<()>]>,
     /// Per-key last observed acceptor change versions, indexed by acceptor slot, for push watch long-polls.
-    watch_versions: Mutex<HashMap<Arc<str>, Vec<u64>>>,
+    watch_versions: Mutex<HashMap<Arc<str>, [u64; MAX_ACCEPTORS]>>,
     links: Vec<Mutex<Link>>,
     acquired: AtomicU64,
     held_by_other: AtomicU64,
@@ -146,8 +146,8 @@ struct Accepting {
     meta_waiting: Vec<(u64, MetaTo, MetaRep)>,
     /// Cached sorted keys for paginated `Holder::Node` scans at `core.held_gen()`.
     held_cache: Option<HeldCache>,
-    /// Active long-poll change watchers parked per key `(watch_id, reply_sink)`.
-    watchers: HashMap<Arc<str>, Vec<(u64, MetaTo)>>,
+    /// Active long-poll change watchers parked per key `(watch_id, reply_sink, timeout_abort)`.
+    watchers: HashMap<Arc<str>, Vec<(u64, MetaTo, tokio::task::AbortHandle)>>,
     watcher_count: usize,
     next_watch_id: u64,
 }
@@ -160,7 +160,8 @@ impl Accepting {
         if let Some(list) = self.watchers.remove(key) {
             let ver = self.core.key_version(key);
             self.watcher_count = self.watcher_count.saturating_sub(list.len());
-            for (_, to) in list {
+            for (_, to, abort) in list {
+                abort.abort();
                 out.push((to, ver));
             }
         }
@@ -778,7 +779,7 @@ impl Shared {
             return Ok(());
         }
         let cur_ver = acceptor.core.key_version(key);
-        if since_version != 0 && cur_ver != since_version {
+        if cur_ver != since_version {
             drop(acceptor);
             to.send(MetaRep::Watched(cur_ver));
             return Ok(());
@@ -796,22 +797,19 @@ impl Shared {
         let watch_id = acceptor.next_watch_id;
         acceptor.next_watch_id = watch_id.wrapping_add(1).max(1);
         let key_arc: Arc<str> = Arc::from(key);
-        acceptor.watchers.entry(key_arc.clone()).or_default().push((watch_id, to));
-        acceptor.watcher_count += 1;
-        drop(acceptor);
-
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        let key_timeout = key_arc.clone();
+        let timer = tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             let Some(this) = weak.upgrade() else { return };
             let Some(acc_lock) = this.acceptor.get() else { return };
             let (removed, ver) = {
                 let mut acc = acc_lock.lock();
-                let ver = acc.core.key_version(&key_arc);
+                let ver = acc.core.key_version(&key_timeout);
                 let mut found = None;
                 let mut empty = false;
-                if let Some(list) = acc.watchers.get_mut(&key_arc) {
-                    if let Some(pos) = list.iter().position(|(id, _)| *id == watch_id) {
+                if let Some(list) = acc.watchers.get_mut(&key_timeout) {
+                    if let Some(pos) = list.iter().position(|(id, _, _)| *id == watch_id) {
                         found = Some(list.swap_remove(pos).1);
                     }
                     empty = list.is_empty();
@@ -820,7 +818,7 @@ impl Shared {
                     acc.watcher_count = acc.watcher_count.saturating_sub(1);
                 }
                 if empty {
-                    acc.watchers.remove(&key_arc);
+                    acc.watchers.remove(&key_timeout);
                 }
                 (found, ver)
             };
@@ -828,6 +826,9 @@ impl Shared {
                 to.send(MetaRep::Watched(ver));
             }
         });
+        acceptor.watchers.entry(key_arc).or_default().push((watch_id, to, timer.abort_handle()));
+        acceptor.watcher_count += 1;
+        drop(acceptor);
         Ok(())
     }
 
@@ -1446,44 +1447,93 @@ impl Shared {
         }
     }
 
+    fn local_acceptor_index(&self) -> Option<usize> {
+        let local = self.local.get()?;
+        self.cfg.acceptors.iter().position(|a| a == local)
+    }
+
     async fn wait_change_quorum(
         self: &Arc<Self>,
         key: &str,
         last: Option<&LeaseSnapshot>,
         max_wait: Duration,
     ) -> Result<LeaseSnapshot, OwnershipError> {
+        let local_idx = self.local_acceptor_index();
         if last.is_none() {
             let (snap, _) = self.inspect_quorum(key).await?;
+            if let (Some(idx), Some(acc)) = (local_idx, self.acceptor.get()) {
+                let ver = acc.lock().core.key_version(key);
+                let mut map = self.watch_versions.lock();
+                if let Some(vs) = map.get_mut(key) {
+                    vs[idx] = vs[idx].max(ver);
+                } else {
+                    let mut arr = [0u64; MAX_ACCEPTORS];
+                    arr[idx] = ver;
+                    map.insert(Arc::from(key), arr);
+                }
+            }
             return Ok(snap);
         }
         let acceptors = self.cfg.acceptors.len();
-        let prev_versions: Vec<u64> = {
+        let prev_versions: [u64; MAX_ACCEPTORS] = {
             let mut map = self.watch_versions.lock();
-            map.entry(Arc::from(key)).or_insert_with(|| vec![0; acceptors]).clone()
+            if let Some(&vs) = map.get(key) {
+                vs
+            } else {
+                let arr = [0u64; MAX_ACCEPTORS];
+                map.insert(Arc::from(key), arr);
+                arr
+            }
         };
+        // Fast path: if this node is an acceptor and its local version already advanced,
+        // avoid spawning/sending remote META_WATCH RPCs and inspect quorum directly.
+        if let (Some(idx), Some(acc)) = (local_idx, self.acceptor.get()) {
+            let cur_ver = acc.lock().core.key_version(key);
+            if cur_ver != prev_versions[idx] {
+                if let Some(vs) = self.watch_versions.lock().get_mut(key) {
+                    vs[idx] = vs[idx].max(cur_ver);
+                }
+                let (snap, _) = self.inspect_quorum(key).await?;
+                return Ok(snap);
+            }
+        }
         let hold = max_wait.min(self.cfg.lease).min(Duration::from_secs(5));
         if !hold.is_zero() {
-            let mut set = JoinSet::new();
-            for (idx, &prev) in prev_versions.iter().enumerate() {
-                let (shared, k) = (self.clone(), key.to_owned());
-                set.spawn(async move { shared.watch_at_acceptor(idx, &k, prev, hold).await });
+            type WatchFuture<'a> = Pin<Box<dyn Future<Output = Option<(usize, u64)>> + Send + 'a>>;
+            let mut futs: [Option<WatchFuture<'_>>; MAX_ACCEPTORS] = [const { None }; MAX_ACCEPTORS];
+            for (idx, slot) in futs.iter_mut().enumerate().take(acceptors) {
+                *slot = Some(Box::pin(self.watch_at_acceptor(idx, key, prev_versions[idx], hold)));
             }
+            let mut remaining = acceptors;
             let deadline = tokio::time::Instant::now() + hold.saturating_add(Duration::from_millis(50));
-            while let Ok(Some(res)) = tokio::time::timeout_at(deadline, set.join_next()).await {
-                if let Ok(Some((idx, ver))) = res {
-                    let prev = prev_versions[idx];
-                    if ver != prev {
-                        if let Some(vs) = self.watch_versions.lock().get_mut(key)
-                            && idx < vs.len()
+            let mut timer = std::pin::pin!(tokio::time::sleep_until(deadline));
+            while remaining > 0 {
+                let ready = std::future::poll_fn(|cx| {
+                    for slot in &mut futs[..acceptors] {
+                        if let Some(fut) = slot.as_mut()
+                            && let Poll::Ready(res) = fut.as_mut().poll(cx)
                         {
-                            vs[idx] = ver;
+                            *slot = None;
+                            return Poll::Ready(Some(res));
                         }
-                        set.abort_all();
-                        break;
                     }
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await;
+                let Some(res) = ready else { break };
+                remaining -= 1;
+                if let Some((idx, ver)) = res
+                    && ver != prev_versions[idx]
+                {
+                    if let Some(vs) = self.watch_versions.lock().get_mut(key) {
+                        vs[idx] = vs[idx].max(ver);
+                    }
+                    break;
                 }
             }
-            set.abort_all();
         }
         let (snap, _) = self.inspect_quorum(key).await?;
         Ok(snap)

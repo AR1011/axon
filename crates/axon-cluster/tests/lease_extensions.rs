@@ -75,7 +75,11 @@ async fn paxos_watch_wakes_on_acquire_value_transfer_and_release() {
     let warmup = acquire_ready(&n0.cluster, "svc/warmup", LeaseOptions::default()).await;
     warmup.release().await.unwrap();
 
-    let mut watch = n2.cluster.leases().unwrap().watch(key);
+    let client = n2.cluster.leases().unwrap();
+    assert!(format!("{client:?}").contains("LeaseClient"));
+    let mut watch = client.watch(key).with_fallback_resync(Duration::from_millis(500));
+    assert_eq!(watch.key(), key);
+    assert!(format!("{watch:?}").contains("LeaseWatch"));
     assert!(watch.latest().is_none());
 
     // Initial snapshot before any holder.
@@ -86,6 +90,7 @@ async fn paxos_watch_wakes_on_acquire_value_transfer_and_release() {
     // Acquire on p-0 -> watch wakes promptly via acceptor push notification.
     let t0 = Instant::now();
     let guard0 = n0.cluster.leases().unwrap().acquire(key).await.unwrap();
+    assert!(format!("{guard0:?}").contains("LeaseGuard"));
     let snap = tokio::time::timeout(Duration::from_secs(2), watch.changed()).await.unwrap().unwrap();
     assert_eq!(snap.holder.as_deref(), Some("p-0"));
     assert_eq!(snap.epoch, guard0.epoch());

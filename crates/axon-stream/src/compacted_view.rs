@@ -1,10 +1,13 @@
 //! Materialized replicated key-value views and diffing publishers built on compacted streams.
 
 use std::any::Any;
+use std::borrow::Borrow;
 use std::cell::RefCell;
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -23,6 +26,17 @@ use crate::recovery::{CompactLimits, Cursor, Payload, RecoveryError, StreamKey, 
 /// Magic header for local cold-start snapshot files.
 const SNAPSHOT_MAGIC: &[u8; 8] = b"AXONSV01";
 const TLS_CACHE_SLOTS: usize = 8;
+/// Maximum consecutive queued batches folded into one published snapshot before yielding to readers.
+const MAX_COALESCE_BATCHES: usize = 64;
+
+/// Packed `freshness_state` bit layout:
+/// - bit 0: `caught_up`
+/// - bit 1: `from_snapshot_file`
+/// - bits 2..64: `degraded_since_us` (`0` when healthy; non-zero `unix_micros` when degraded)
+const FLAG_CAUGHT_UP: u64 = 1;
+const FLAG_FROM_SNAPSHOT_FILE: u64 = 2;
+const DEGRADED_SHIFT: u32 = 2;
+const MAX_DEGRADED_US: u64 = u64::MAX >> DEGRADED_SHIFT;
 
 static NEXT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -53,7 +67,7 @@ pub struct Freshness {
 /// Encoded values for live entries must be non-empty because compacted streams reserve empty
 /// payloads as deletion tombstones.
 pub trait EntryCodec<K, V>: Send + Sync + 'static {
-    type Error: std::fmt::Display;
+    type Error: fmt::Display;
 
     fn encode_key(&self, key: &K) -> Result<Vec<u8>, Self::Error>;
     fn decode_key(&self, bytes: &[u8]) -> Result<K, Self::Error>;
@@ -62,7 +76,7 @@ pub trait EntryCodec<K, V>: Send + Sync + 'static {
 }
 
 /// Configuration for [`CompactedView::follow`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompactedViewConfig {
     /// Grace window after origin loss or interruption before [`CompactedView::is_stale`] flips to
     /// `true`. `None` marks the view stale immediately on loss (fail-closed).
@@ -116,54 +130,86 @@ thread_local! {
 
 struct ViewInner<K, V> {
     id: u64,
+    key: StreamKey,
     version: AtomicU64,
-    current: Mutex<Arc<Table<K, V>>>,
-    caught_up: AtomicBool,
-    from_snapshot_file: AtomicBool,
-    /// `0` when healthy; non-zero `unix_micros` timestamp when degraded (`OriginLost` / interruption / reset).
-    degraded_since_us: AtomicU64,
+    /// Packed `caught_up`, `from_snapshot_file`, and `degraded_since_us` so hot reads need a single load.
+    freshness_state: AtomicU64,
     stale_after_us: u64,
+    current: Mutex<Arc<Table<K, V>>>,
     changes_tx: broadcast::Sender<TableChange<K>>,
     ready_notify: Notify,
 }
 
 impl<K, V> ViewInner<K, V> {
-    fn is_stale(&self) -> bool {
-        if !self.caught_up.load(Ordering::Acquire) {
+    #[inline]
+    fn is_caught_up(&self) -> bool {
+        (self.freshness_state.load(Ordering::Acquire) & FLAG_CAUGHT_UP) != 0
+    }
+
+    #[inline]
+    fn decode_stale(&self, raw: u64) -> bool {
+        if (raw & FLAG_CAUGHT_UP) == 0 {
             return true;
         }
-        let since = self.degraded_since_us.load(Ordering::Acquire);
+        let since = raw >> DEGRADED_SHIFT;
         if since == 0 {
             return false;
         }
         if self.stale_after_us == 0 {
             return true;
         }
-        let now = axon::trace::unix_micros();
-        now.saturating_sub(since) >= self.stale_after_us
+        axon::trace::unix_micros().saturating_sub(since) >= self.stale_after_us
     }
 
+    #[inline]
+    fn is_stale(&self) -> bool {
+        self.decode_stale(self.freshness_state.load(Ordering::Acquire))
+    }
+
+    #[inline]
     fn freshness(&self, cursor: Option<Cursor>) -> Freshness {
+        let raw = self.freshness_state.load(Ordering::Acquire);
         Freshness {
             cursor,
-            caught_up: self.caught_up.load(Ordering::Acquire),
-            stale: self.is_stale(),
-            from_snapshot_file: self.from_snapshot_file.load(Ordering::Acquire),
+            caught_up: (raw & FLAG_CAUGHT_UP) != 0,
+            stale: self.decode_stale(raw),
+            from_snapshot_file: (raw & FLAG_FROM_SNAPSHOT_FILE) != 0,
         }
     }
 
     fn publish_table(&self, table: Arc<Table<K, V>>) {
-        *self.current.lock() = table;
+        let mut guard = self.current.lock();
+        *guard = table;
         self.version.fetch_add(1, Ordering::Release);
     }
 
     fn mark_degraded(&self) {
-        let now = axon::trace::unix_micros().max(1);
-        let _ = self.degraded_since_us.compare_exchange(0, now, Ordering::AcqRel, Ordering::Acquire);
+        let now = axon::trace::unix_micros().clamp(1, MAX_DEGRADED_US);
+        let mut cur = self.freshness_state.load(Ordering::Acquire);
+        while (cur >> DEGRADED_SHIFT) == 0 {
+            let next = (cur & (FLAG_CAUGHT_UP | FLAG_FROM_SNAPSHOT_FILE)) | (now << DEGRADED_SHIFT);
+            match self.freshness_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
-    fn mark_healthy(&self) {
-        self.degraded_since_us.store(0, Ordering::Release);
+    fn mark_live_healthy(&self, set_caught_up: bool) {
+        let mut cur = self.freshness_state.load(Ordering::Acquire);
+        loop {
+            let mut next = cur & FLAG_CAUGHT_UP;
+            if set_caught_up {
+                next |= FLAG_CAUGHT_UP;
+            }
+            if next == cur {
+                return;
+            }
+            match self.freshness_state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 
@@ -189,7 +235,7 @@ impl Drop for TaskGuard {
 /// Lock-free materialized view of a compacted stream.
 ///
 /// Hot reads go through a versioned `Arc` snapshot cached per thread (RCU-style): steady-state reads
-/// perform one atomic version load with zero shared `RwLock` or `Arc` refcount contention.
+/// perform atomic loads with zero shared `RwLock` or `Arc` refcount contention.
 /// Dropping the last clone stops the background follower task.
 pub struct CompactedView<K, V> {
     inner: Arc<ViewInner<K, V>>,
@@ -199,6 +245,17 @@ pub struct CompactedView<K, V> {
 impl<K, V> Clone for CompactedView<K, V> {
     fn clone(&self) -> Self {
         Self { inner: self.inner.clone(), _guard: self._guard.clone() }
+    }
+}
+
+impl<K, V> fmt::Debug for CompactedView<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let freshness = self.inner.freshness(self.inner.current.lock().cursor);
+        f.debug_struct("CompactedView")
+            .field("key", &self.inner.key)
+            .field("version", &self.inner.version.load(Ordering::Relaxed))
+            .field("freshness", &freshness)
+            .finish()
     }
 }
 
@@ -225,19 +282,19 @@ where
             && let Some(raw_records) = load_snapshot_file(path)
         {
             for rec in &raw_records {
-                let _ = apply_record(&codec, &mut initial_entries, rec);
+                let _ = apply_record(&codec, &mut initial_entries, rec, false);
             }
             from_file = true;
         }
 
+        let initial_flags = if from_file { FLAG_FROM_SNAPSHOT_FILE } else { 0 };
         let inner = Arc::new(ViewInner {
             id,
+            key: key.clone(),
             version: AtomicU64::new(1),
-            current: Mutex::new(Arc::new(Table { entries: initial_entries, cursor: None })),
-            caught_up: AtomicBool::new(false),
-            from_snapshot_file: AtomicBool::new(from_file),
-            degraded_since_us: AtomicU64::new(0),
+            freshness_state: AtomicU64::new(initial_flags),
             stale_after_us,
+            current: Mutex::new(Arc::new(Table { entries: initial_entries, cursor: None })),
             changes_tx,
             ready_notify: Notify::new(),
         });
@@ -249,22 +306,41 @@ where
         Self { inner, _guard: guard }
     }
 
+    /// Returns the stream key followed by this view.
+    pub fn key(&self) -> &StreamKey {
+        &self.inner.key
+    }
+
     /// Reads the current materialized table and its [`Freshness`] without acquiring any shared lock
     /// on the hot path.
+    #[inline]
     pub fn read<R>(&self, f: impl FnOnce(&BTreeMap<K, V>, Freshness) -> R) -> R {
         let ver = self.inner.version.load(Ordering::Acquire);
         let slot_idx = (self.inner.id as usize) & (TLS_CACHE_SLOTS - 1);
         let mut f_opt = Some(f);
         let cached = RCU_CACHE.try_with(|cell| {
+            // Fast path: immutable TLS borrow on cache hit (also permits re-entrant reads).
+            if let Ok(slots) = cell.try_borrow() {
+                let slot = &slots[slot_idx];
+                if slot.0 == self.inner.id
+                    && slot.1 == ver
+                    && let Some(any_arc) = slot.2.as_ref()
+                    && let Some(table) = any_arc.downcast_ref::<Table<K, V>>()
+                {
+                    let freshness = self.inner.freshness(table.cursor);
+                    let cb = f_opt.take().expect("called once");
+                    return Some(cb(&table.entries, freshness));
+                }
+            }
+            // Slow path: refresh the TLS slot on version bump or slot collision.
             let Ok(mut slots) = cell.try_borrow_mut() else {
                 return None;
             };
-            let hit = slots[slot_idx].0 == self.inner.id && slots[slot_idx].1 == ver;
-            if !hit {
-                let arc: Arc<Table<K, V>> = self.inner.current.lock().clone();
-                let actual_ver = self.inner.version.load(Ordering::Acquire);
-                slots[slot_idx] = (self.inner.id, actual_ver, Some(arc));
-            }
+            let (actual_ver, arc): (u64, Arc<Table<K, V>>) = {
+                let guard = self.inner.current.lock();
+                (self.inner.version.load(Ordering::Acquire), guard.clone())
+            };
+            slots[slot_idx] = (self.inner.id, actual_ver, Some(arc));
             if let Some(any_arc) = slots[slot_idx].2.as_ref()
                 && let Some(table) = any_arc.downcast_ref::<Table<K, V>>()
             {
@@ -277,11 +353,35 @@ where
         if let Ok(Some(res)) = cached {
             return res;
         }
-        // Fallback for re-entrant reads or thread destruction.
+        // Fallback during thread destruction or nested borrow collision during refresh.
         let table = self.inner.current.lock().clone();
         let freshness = self.inner.freshness(table.cursor);
         let cb = f_opt.take().expect("fallback called once");
         cb(&table.entries, freshness)
+    }
+
+    /// Clones and returns the current value for `key`, if present.
+    pub fn get_cloned<Q>(&self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.read(|entries, _| entries.get(key).cloned())
+    }
+
+    /// Returns the number of live entries in the materialized table.
+    pub fn len(&self) -> usize {
+        self.read(|entries, _| entries.len())
+    }
+
+    /// Returns `true` if the materialized table currently has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.read(|entries, _| entries.is_empty())
+    }
+
+    /// Returns `true` once the view has caught up to live at least once.
+    pub fn is_ready(&self) -> bool {
+        self.inner.is_caught_up()
     }
 
     /// Subscribes to table change notifications. Lagged watchers collapse cleanly to
@@ -295,21 +395,20 @@ where
         self.inner.is_stale()
     }
 
-    /// Returns the current [`Freshness`] metadata.
+    /// Returns the current [`Freshness`] metadata without locking on the hot path.
     pub fn freshness(&self) -> Freshness {
-        let cursor = self.inner.current.lock().cursor;
-        self.inner.freshness(cursor)
+        self.read(|_, f| f)
     }
 
     /// Waits until the view has caught up to live at least once (`caught_up == true`).
     pub async fn wait_ready(&self) {
         loop {
-            if self.inner.caught_up.load(Ordering::Acquire) {
+            if self.inner.is_caught_up() {
                 return;
             }
             let mut notified = std::pin::pin!(self.inner.ready_notify.notified());
             notified.as_mut().enable();
-            if self.inner.caught_up.load(Ordering::Acquire) {
+            if self.inner.is_caught_up() {
                 return;
             }
             notified.await;
@@ -320,6 +419,12 @@ where
 /// Watcher stream returned by [`CompactedView::watch`].
 pub struct TableChanges<K> {
     rx: broadcast::Receiver<TableChange<K>>,
+}
+
+impl<K> fmt::Debug for TableChanges<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TableChanges").field("queued", &self.rx.len()).finish()
+    }
 }
 
 impl<K: Clone> TableChanges<K> {
@@ -334,20 +439,83 @@ impl<K: Clone> TableChanges<K> {
     }
 }
 
-fn apply_record<K, V, C>(codec: &C, map: &mut BTreeMap<K, V>, record: &Payload) -> Option<K>
+#[inline]
+fn split_keyed_slices(record: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&[hi, lo], rest) = record.split_first_chunk::<2>()?;
+    let len = u16::from_be_bytes([hi, lo]) as usize;
+    rest.split_at_checked(len)
+}
+
+#[inline]
+fn apply_record<K, V, C>(codec: &C, map: &mut BTreeMap<K, V>, record: &[u8], want_key: bool) -> Option<K>
 where
     K: Ord + Clone,
     C: EntryCodec<K, V>,
 {
-    let (raw_key, raw_val) = split_keyed(record)?;
-    let key = codec.decode_key(&raw_key).ok()?;
+    let (raw_key, raw_val) = split_keyed_slices(record)?;
+    let key = codec.decode_key(raw_key).ok()?;
     if raw_val.is_empty() {
         map.remove(&key);
+        want_key.then_some(key)
     } else {
-        let val = codec.decode_value(&raw_val).ok()?;
-        map.insert(key.clone(), val);
+        let val = codec.decode_value(raw_val).ok()?;
+        if want_key {
+            let out = key.clone();
+            map.insert(key, val);
+            Some(out)
+        } else {
+            map.insert(key, val);
+            None
+        }
     }
-    Some(key)
+}
+
+#[inline]
+fn apply_raw_record(raw_state: &mut BTreeMap<Bytes, Payload>, record: &Payload) {
+    if let Some((rk, rv)) = split_keyed(record) {
+        if rv.is_empty() {
+            raw_state.remove(&rk);
+        } else {
+            raw_state.insert(rk, record.clone());
+        }
+    }
+}
+
+struct SnapshotWriter {
+    path: PathBuf,
+    tmp: PathBuf,
+    buf: Vec<u8>,
+    parent_ready: bool,
+}
+
+impl SnapshotWriter {
+    fn new(path: PathBuf) -> Self {
+        let tmp = path.with_extension("tmp");
+        Self { path, tmp, buf: Vec::new(), parent_ready: false }
+    }
+
+    fn save<'a>(&mut self, records: impl ExactSizeIterator<Item = &'a Payload> + Clone) -> std::io::Result<()> {
+        if !self.parent_ready {
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            self.parent_ready = true;
+        }
+        let count = records.len();
+        let total: usize = 12 + records.clone().map(|r| 4 + r.len()).sum::<usize>();
+        self.buf.clear();
+        self.buf.reserve(total.saturating_sub(self.buf.capacity()));
+        self.buf.extend_from_slice(SNAPSHOT_MAGIC);
+        self.buf.extend_from_slice(&(count as u32).to_be_bytes());
+        for rec in records {
+            self.buf.extend_from_slice(&(rec.len() as u32).to_be_bytes());
+            self.buf.extend_from_slice(rec);
+        }
+        std::fs::write(&self.tmp, &self.buf)?;
+        std::fs::rename(&self.tmp, &self.path)
+    }
 }
 
 async fn run_view_follower<K, V, C>(
@@ -383,75 +551,121 @@ async fn run_view_follower<K, V, C>(
     };
 
     let mut working = BTreeMap::<K, V>::new();
-    let mut raw_state = BTreeMap::<Bytes, Payload>::new();
+    let mut raw_state = snapshot_file.as_ref().map(|_| BTreeMap::<Bytes, Payload>::new());
+    let mut snap_writer = snapshot_file.map(SnapshotWriter::new);
+    let mut snapshot_dirty = false;
     let mut awaiting_snapshot = true;
+    let mut pending_event: Option<StreamEvent> = None;
+    let mut batch_changes: Vec<Vec<K>> = Vec::new();
 
-    while let Some(event) = follower.next().await {
+    loop {
+        let event = match pending_event.take() {
+            Some(ev) => ev,
+            None => match follower.next().await {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         let Some(inner) = weak.upgrade() else { return };
         match event {
             StreamEvent::Snapshot(snapshot) => {
                 working.clear();
-                raw_state.clear();
+                if let Some(raw) = raw_state.as_mut() {
+                    raw.clear();
+                }
                 for rec in snapshot.records() {
-                    if let Some((rk, rv)) = split_keyed(rec) {
-                        if rv.is_empty() {
-                            raw_state.remove(&rk);
-                        } else {
-                            raw_state.insert(rk, rec.clone());
-                        }
+                    if let Some(raw) = raw_state.as_mut() {
+                        apply_raw_record(raw, rec);
                     }
-                    let _ = apply_record(&codec, &mut working, rec);
+                    let _ = apply_record(&codec, &mut working, rec, false);
                 }
                 let cursor = Some(snapshot.through());
                 awaiting_snapshot = false;
-                inner.from_snapshot_file.store(false, Ordering::Release);
-                inner.mark_healthy();
+                if let (Some(writer), Some(raw)) = (snap_writer.as_mut(), raw_state.as_ref()) {
+                    let _ = writer.save(raw.values());
+                    snapshot_dirty = false;
+                }
+                inner.mark_live_healthy(false);
                 inner.publish_table(Arc::new(Table { entries: working.clone(), cursor }));
                 let _ = inner.changes_tx.send(TableChange::Full);
-                if let Some(path) = snapshot_file.as_deref() {
-                    let records: Vec<Payload> = raw_state.values().cloned().collect();
-                    let _ = save_snapshot_file(path, &records);
-                }
             }
-            StreamEvent::Batch(batch) => {
+            StreamEvent::Batch(first_batch) => {
                 if awaiting_snapshot {
                     continue;
                 }
-                let mut changed_keys = Vec::with_capacity(batch.len());
-                for rec in batch.records() {
-                    if let Some((rk, rv)) = split_keyed(rec) {
-                        if rv.is_empty() {
-                            raw_state.remove(&rk);
-                        } else {
-                            raw_state.insert(rk, rec.clone());
+                let has_watchers = inner.changes_tx.receiver_count() > 0;
+                batch_changes.clear();
+
+                let mut apply_one = |batch: crate::recovery::SequencedBatch| {
+                    let mut changed_keys = if has_watchers { Vec::with_capacity(batch.len()) } else { Vec::new() };
+                    for rec in batch.records() {
+                        if let Some(raw) = raw_state.as_mut() {
+                            apply_raw_record(raw, rec);
+                        }
+                        if let Some(k) = apply_record(&codec, &mut working, rec, has_watchers) {
+                            changed_keys.push(k);
                         }
                     }
-                    if let Some(k) = apply_record(&codec, &mut working, rec) {
-                        changed_keys.push(k);
+                    if !changed_keys.is_empty() {
+                        batch_changes.push(changed_keys);
+                    }
+                    batch.cursor()
+                };
+
+                let mut last_cursor = apply_one(first_batch);
+                let mut drained = 1usize;
+                let mut queue_drained = false;
+                while drained < MAX_COALESCE_BATCHES {
+                    match follower.try_next() {
+                        Some(StreamEvent::Batch(next_batch)) => {
+                            last_cursor = apply_one(next_batch);
+                            drained += 1;
+                        }
+                        Some(other) => {
+                            pending_event = Some(other);
+                            queue_drained = true;
+                            break;
+                        }
+                        None => {
+                            queue_drained = true;
+                            break;
+                        }
                     }
                 }
-                let cursor = Some(batch.cursor());
-                inner.from_snapshot_file.store(false, Ordering::Release);
-                inner.mark_healthy();
-                inner.publish_table(Arc::new(Table { entries: working.clone(), cursor }));
-                if !changed_keys.is_empty() {
-                    let _ = inner.changes_tx.send(TableChange::Keys(changed_keys));
+                if snap_writer.is_some() {
+                    snapshot_dirty = true;
                 }
-                if let Some(path) = snapshot_file.as_deref() {
-                    let records: Vec<Payload> = raw_state.values().cloned().collect();
-                    let _ = save_snapshot_file(path, &records);
+                // Persist snapshot before publishing once the current queued burst has drained,
+                // guaranteeing linearizability with `view.read` while avoiding per-batch disk churn.
+                if snapshot_dirty
+                    && queue_drained
+                    && let (Some(writer), Some(raw)) = (snap_writer.as_mut(), raw_state.as_ref())
+                {
+                    let _ = writer.save(raw.values());
+                    snapshot_dirty = false;
+                }
+                inner.mark_live_healthy(false);
+                inner.publish_table(Arc::new(Table { entries: working.clone(), cursor: Some(last_cursor) }));
+                for keys in batch_changes.drain(..) {
+                    let _ = inner.changes_tx.send(TableChange::Keys(keys));
                 }
             }
             StreamEvent::CaughtUp { through } => {
                 let cursor = Some(through);
                 awaiting_snapshot = false;
-                inner.from_snapshot_file.store(false, Ordering::Release);
-                inner.mark_healthy();
+                if snapshot_dirty && let (Some(writer), Some(raw)) = (snap_writer.as_mut(), raw_state.as_ref()) {
+                    let _ = writer.save(raw.values());
+                    snapshot_dirty = false;
+                }
+                inner.mark_live_healthy(true);
                 inner.publish_table(Arc::new(Table { entries: working.clone(), cursor }));
-                inner.caught_up.store(true, Ordering::Release);
                 inner.ready_notify.notify_waiters();
             }
             StreamEvent::OriginLost | StreamEvent::UpstreamInterrupted(_) => {
+                if snapshot_dirty && let (Some(writer), Some(raw)) = (snap_writer.as_mut(), raw_state.as_ref()) {
+                    let _ = writer.save(raw.values());
+                    snapshot_dirty = false;
+                }
                 inner.mark_degraded();
             }
             StreamEvent::ResetRequired(_) => {
@@ -459,31 +673,15 @@ async fn run_view_follower<K, V, C>(
                 inner.mark_degraded();
             }
             StreamEvent::End(_) => {
+                if snapshot_dirty && let (Some(writer), Some(raw)) = (snap_writer.as_mut(), raw_state.as_ref()) {
+                    let _ = writer.save(raw.values());
+                }
                 inner.mark_degraded();
                 break;
             }
             StreamEvent::Ready { .. } | StreamEvent::Replacement { .. } => {}
         }
     }
-}
-
-fn save_snapshot_file(path: &Path, records: &[Payload]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let total: usize = 12 + records.iter().map(|r| 4 + r.len()).sum::<usize>();
-    let mut buf = Vec::with_capacity(total);
-    buf.extend_from_slice(SNAPSHOT_MAGIC);
-    buf.extend_from_slice(&(records.len() as u32).to_be_bytes());
-    for rec in records {
-        buf.extend_from_slice(&(rec.len() as u32).to_be_bytes());
-        buf.extend_from_slice(rec);
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, &buf)?;
-    std::fs::rename(&tmp, path)
 }
 
 fn load_snapshot_file(path: &Path) -> Option<Vec<Payload>> {
@@ -518,6 +716,19 @@ pub struct CompactedPublisher<K, V, C> {
     generation: u64,
     opened: bool,
     last: BTreeMap<K, V>,
+}
+
+impl<K, V, C> fmt::Debug for CompactedPublisher<K, V, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompactedPublisher")
+            .field("key", &self.key)
+            .field("generation", &self.generation)
+            .field("opened", &self.opened)
+            .field("entries", &self.last.len())
+            .field("max_batch_records", &self.max_batch_records)
+            .field("max_batch_bytes", &self.max_batch_bytes)
+            .finish()
+    }
 }
 
 impl<K, V, C> CompactedPublisher<K, V, C>
@@ -557,6 +768,16 @@ where
         self.generation
     }
 
+    /// Returns `true` if the underlying stream has been opened by this publisher.
+    pub fn is_opened(&self) -> bool {
+        self.opened
+    }
+
+    /// Returns the current cursor of the underlying stream on this node, if open.
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.node.cursor(&self.key)
+    }
+
     pub fn last(&self) -> &BTreeMap<K, V> {
         &self.last
     }
@@ -594,6 +815,68 @@ where
         Ok(out)
     }
 
+    /// Computes minimal encoded diffs between `self.last` and `desired` in a single O(N + M)
+    /// sorted merge walk, emitting tombstones before upserts so key swaps at `max_keys` never
+    /// transiently exceed table capacity, and validating each record against `max_batch_bytes`.
+    fn compute_diff(&self, desired: &BTreeMap<K, V>) -> Result<Vec<Payload>, StreamError> {
+        let mut tombstones = Vec::new();
+        let mut upserts = Vec::new();
+        let mut old_it = self.last.iter().peekable();
+        let mut new_it = desired.iter().peekable();
+        loop {
+            match (old_it.peek(), new_it.peek()) {
+                (Some(&(ok, ov)), Some(&(nk, nv))) => match ok.cmp(nk) {
+                    CmpOrdering::Less => {
+                        let rec = self.encode_tombstone(ok)?;
+                        if rec.len() > self.max_batch_bytes {
+                            return Err(StreamError::LimitExceeded);
+                        }
+                        tombstones.push(rec);
+                        old_it.next();
+                    }
+                    CmpOrdering::Greater => {
+                        let rec = self.encode_entry(nk, nv)?;
+                        if rec.len() > self.max_batch_bytes {
+                            return Err(StreamError::LimitExceeded);
+                        }
+                        upserts.push(rec);
+                        new_it.next();
+                    }
+                    CmpOrdering::Equal => {
+                        if ov != nv {
+                            let rec = self.encode_entry(nk, nv)?;
+                            if rec.len() > self.max_batch_bytes {
+                                return Err(StreamError::LimitExceeded);
+                            }
+                            upserts.push(rec);
+                        }
+                        old_it.next();
+                        new_it.next();
+                    }
+                },
+                (Some(&(ok, _)), None) => {
+                    let rec = self.encode_tombstone(ok)?;
+                    if rec.len() > self.max_batch_bytes {
+                        return Err(StreamError::LimitExceeded);
+                    }
+                    tombstones.push(rec);
+                    old_it.next();
+                }
+                (None, Some(&(nk, nv))) => {
+                    let rec = self.encode_entry(nk, nv)?;
+                    if rec.len() > self.max_batch_bytes {
+                        return Err(StreamError::LimitExceeded);
+                    }
+                    upserts.push(rec);
+                    new_it.next();
+                }
+                (None, None) => break,
+            }
+        }
+        tombstones.append(&mut upserts);
+        Ok(tombstones)
+    }
+
     /// Synchronizes the stream to `desired`.
     ///
     /// On the first call, opens the stream atomically with [`StreamNode::open_stream_seeded`].
@@ -606,34 +889,18 @@ where
             let cursor = self.replace_all(desired).await?;
             return Ok(Some(cursor));
         }
-        let mut diff = Vec::new();
-        for k in self.last.keys() {
-            if !desired.contains_key(k) {
-                diff.push(self.encode_tombstone(k)?);
-            }
-        }
-        for (k, v) in &desired {
-            if self.last.get(k) != Some(v) {
-                diff.push(self.encode_entry(k, v)?);
-            }
-        }
+        let diff = self.compute_diff(&desired)?;
         if diff.is_empty() {
             return Ok(None);
         }
-        // Validate each record fits before publishing anything.
-        for rec in &diff {
-            if rec.len() > self.max_batch_bytes {
-                return Err(StreamError::LimitExceeded);
-            }
-        }
         let mut cursor = None;
-        let mut chunk = Vec::new();
+        let mut chunk = Vec::with_capacity(self.max_batch_records.min(diff.len()));
         let mut chunk_bytes = 0usize;
         for rec in diff {
             if !chunk.is_empty()
                 && (chunk.len() >= self.max_batch_records || chunk_bytes + rec.len() > self.max_batch_bytes)
             {
-                let batch = std::mem::take(&mut chunk);
+                let batch = std::mem::replace(&mut chunk, Vec::with_capacity(self.max_batch_records));
                 chunk_bytes = 0;
                 match self.node.publish(&self.key, batch) {
                     Ok(c) => cursor = Some(c),
@@ -676,19 +943,21 @@ where
         let seed = self.encode_full(&desired)?;
         let generation = self.next_generation();
         if self.opened {
-            match self.node.restart_stream_seeded(&self.key, generation, seed.clone()) {
+            match self.node.restart_stream_seeded(&self.key, generation, seed) {
                 Ok(()) => {}
                 Err(StreamError::UnknownStream) => {
-                    self.node.open_stream_seeded(&self.key, generation, self.policy, seed).await?;
+                    let retry_seed = self.encode_full(&desired)?;
+                    self.node.open_stream_seeded(&self.key, generation, self.policy, retry_seed).await?;
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            match self.node.open_stream_seeded(&self.key, generation, self.policy, seed.clone()).await {
+            match self.node.open_stream_seeded(&self.key, generation, self.policy, seed).await {
                 Ok(()) => {}
                 Err(StreamError::AlreadyExists) => {
                     let higher = self.next_generation();
-                    self.node.restart_stream_seeded(&self.key, higher, seed)?;
+                    let retry_seed = self.encode_full(&desired)?;
+                    self.node.restart_stream_seeded(&self.key, higher, retry_seed)?;
                 }
                 Err(err) => return Err(err),
             }

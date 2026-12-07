@@ -321,6 +321,35 @@ impl From<FollowMode> for FollowPolicy {
 }
 
 impl FollowPolicy {
+    /// Creates a policy from `mode` with default retry backoff and interruption reporting off.
+    pub fn new(mode: FollowMode) -> Self {
+        Self::from(mode)
+    }
+
+    /// Overrides the recovery strategy used on [`ResetReason::GenerationChanged`].
+    pub fn with_on_generation_changed(mut self, on_reset: OnReset) -> Self {
+        self.on_generation_changed = on_reset;
+        self
+    }
+
+    /// Overrides the recovery strategy used on reset reasons other than `GenerationChanged`.
+    pub fn with_on_other_reset(mut self, on_reset: OnReset) -> Self {
+        self.on_other_reset = on_reset;
+        self
+    }
+
+    /// Overrides the bounded retry backoff used for transient subscribe errors.
+    pub fn with_retry_backoff(mut self, retry_backoff: axon::Backoff) -> Self {
+        self.retry_backoff = retry_backoff;
+        self
+    }
+
+    /// Enables or disables emitting [`StreamEvent::UpstreamInterrupted`] on transient upstream ends.
+    pub fn with_report_interruptions(mut self, report: bool) -> Self {
+        self.report_interruptions = report;
+        self
+    }
+
     #[cfg(feature = "cluster")]
     pub(crate) fn next_start_for_reset(&self, reason: ResetReason) -> StartPosition {
         match reason {

@@ -1505,6 +1505,12 @@ impl LeaseClient {
     }
 }
 
+impl std::fmt::Debug for LeaseClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseClient").field("node", &self.cluster.identity().node_id).finish()
+    }
+}
+
 /// Push/long-poll watcher for a lease key's ownership and committed metadata payload.
 pub struct LeaseWatch {
     client: LeaseClient,
@@ -1513,7 +1519,28 @@ pub struct LeaseWatch {
     fallback_resync: Duration,
 }
 
+impl std::fmt::Debug for LeaseWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseWatch")
+            .field("key", &self.key)
+            .field("latest", &self.latest)
+            .field("fallback_resync", &self.fallback_resync)
+            .finish()
+    }
+}
+
 impl LeaseWatch {
+    /// Returns the lease key watched by this handle.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Overrides the maximum interval between fallback quorum resyncs if no push notification arrives.
+    pub fn with_fallback_resync(mut self, interval: Duration) -> Self {
+        self.fallback_resync = interval;
+        self
+    }
+
     /// Returns the most recently observed [`LeaseSnapshot`], if any.
     pub fn latest(&self) -> Option<&LeaseSnapshot> {
         self.latest.as_ref()
@@ -1542,6 +1569,16 @@ pub struct LeaseGuard {
     fence: axon::Fence,
     loss: Arc<crate::spawn::LeaseLoss>,
     released: AtomicBool,
+}
+
+impl std::fmt::Debug for LeaseGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseGuard")
+            .field("key", &self.key)
+            .field("epoch", &self.epoch)
+            .field("valid", &self.is_valid())
+            .finish()
+    }
 }
 
 impl LeaseGuard {

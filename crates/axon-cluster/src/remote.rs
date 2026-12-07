@@ -434,13 +434,13 @@ impl<P: WireProtocol> KeyedRef<P> {
         within: Duration,
     ) -> Result<Option<P::Reply>, ClusterError> {
         let encoded = P::encode(message)?;
-        let deadline = Instant::now() + within.min(LONGEST);
+        let limit = within.min(LONGEST);
+        let deadline = Instant::now() + limit;
         // Fast path: try the cached RemoteRef first; on a Retry::Resolve failure (not delivered),
         // invalidate it and fall through to lookup-only `find_keyed`.
         let cached = self.0.current.lock().clone();
         if let Some(cached) = cached {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let call_within = left.min(cached.engine.cfg.request_timeout);
+            let call_within = limit.min(cached.engine.cfg.request_timeout);
             let res = match cached
                 .engine
                 .call_fast(&cached.target, &cached.cached, cached.local, REQUEST, encoded.clone(), Some(call_within))

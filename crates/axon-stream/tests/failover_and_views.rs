@@ -512,3 +512,127 @@ async fn compacted_view_and_publisher_diff_chunk_collapse_lag_and_track_stalenes
     publisher.replace_all(state.clone()).await.unwrap();
     eventually("view recovers from staleness", || async { !view.is_stale() && view.read(|m, _| m == &state) }).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wave2_stream_api_helpers_debug_and_mux_unsubscribe_invalidation() {
+    let discovery = MemoryDiscovery::new();
+    let origin = start_node("origin-api", "origin", &discovery, NamespaceLimits::default()).await;
+
+    // OpenContinuing & FollowPolicy builders
+    let oc = OpenContinuing::new(1, 2, 1, DeliveryPolicy::ReplayRequired).with_seed_batches(vec![]);
+    assert_eq!((oc.generation, oc.origin_epoch, oc.next_seq), (1, 2, 1));
+    let fp = FollowPolicy::new(FollowMode::FollowForever { on_reset: OnReset::Latest })
+        .with_on_generation_changed(OnReset::First)
+        .with_on_other_reset(OnReset::Latest)
+        .with_retry_backoff(axon_net::Backoff::default())
+        .with_report_interruptions(true);
+    assert!(fp.report_interruptions);
+    assert_eq!(fp.on_generation_changed, OnReset::First);
+
+    // ManagedOrigin Debug, is_open, publish_one
+    let mk = StreamKey::new("events", "managed-api");
+    let managed = ManagedOrigin::new(origin.stream.clone(), mk.clone(), DeliveryPolicy::ReplayRequired);
+    assert!(!managed.is_open());
+    assert!(format!("{managed:?}").contains("ManagedOrigin"));
+    let cur = managed.publish_one(Bytes::from_static(b"one")).await.unwrap();
+    assert!(managed.is_open());
+    assert_eq!(cur.sequence, 1);
+
+    // StreamMux batched buffer + immediate unsubscribe invalidation + Debug impls
+    let k1 = StreamKey::new("events", "mux-a");
+    let k2 = StreamKey::new("events", "mux-b");
+    origin.stream.open_stream(&k1, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    origin.stream.open_stream(&k2, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    let (handle, mut mux) = origin.stream.mux();
+    assert!(!handle.is_closed());
+    let id1 = handle
+        .follow(&k1, SubscribeOptions { start: StartPosition::First, ..SubscribeOptions::default() }, fp.clone())
+        .unwrap();
+    let _id2 = handle
+        .follow(&k2, SubscribeOptions { start: StartPosition::First, ..SubscribeOptions::default() }, fp.clone())
+        .unwrap();
+    assert!(format!("{handle:?}").contains("MuxHandle"));
+    assert!(format!("{mux:?}").contains("StreamMux"));
+
+    // Queue multiple batches on both streams, read one to populate private batch buffer,
+    // then unsubscribe k1 and confirm no further k1 events are emitted.
+    for i in 0..8u8 {
+        origin.stream.publish(&k1, vec![Bytes::from(vec![b'a', i])]).unwrap();
+        origin.stream.publish(&k2, vec![Bytes::from(vec![b'b', i])]).unwrap();
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(2), mux.next()).await.unwrap().unwrap();
+    assert!(handle.unsubscribe(id1));
+    let mut saw_k2 = 0usize;
+    while saw_k2 < 8 {
+        let (k, ev) = tokio::time::timeout(Duration::from_secs(2), mux.next()).await.unwrap().unwrap();
+        assert_ne!(k, k1, "unsubscribed handle must not deliver buffered events");
+        if let StreamEvent::Batch(b) = ev {
+            saw_k2 += b.len();
+        }
+    }
+    let mux_events = mux.into_events();
+    assert!(format!("{mux_events:?}").contains("MuxEvents"));
+    drop(mux_events);
+    assert!(handle.is_closed());
+
+    // Follower Debug + CompactedView / CompactedPublisher helpers & Debug
+    let follower = origin
+        .stream
+        .follow_with(&k2, SubscribeOptions { start: StartPosition::Live, ..SubscribeOptions::default() }, fp)
+        .unwrap();
+    assert!(format!("{follower:?}").contains("Follower"));
+
+    let ck = StreamKey::new("events", "compacted-api");
+    let mut publisher = CompactedPublisher::new(
+        origin.stream.clone(),
+        ck.clone(),
+        Utf8Codec,
+        CompactLimits { max_keys: 64, max_bytes: 16 * 1024 },
+    );
+    assert!(!publisher.is_opened());
+    assert!(publisher.cursor().is_none());
+    assert!(format!("{publisher:?}").contains("CompactedPublisher"));
+    let mut state = BTreeMap::new();
+    state.insert("alpha".to_string(), "1".to_string());
+    publisher.sync(state).await.unwrap();
+    assert!(publisher.is_opened());
+    assert!(publisher.cursor().is_some());
+
+    let view = CompactedView::follow(origin.stream.clone(), ck.clone(), Utf8Codec, CompactedViewConfig::new());
+    tokio::time::timeout(Duration::from_secs(3), view.wait_ready()).await.unwrap();
+    assert_eq!(view.key(), &ck);
+    assert!(view.is_ready());
+    assert_eq!(view.len(), 1);
+    assert!(!view.is_empty());
+    assert_eq!(view.get_cloned("alpha").as_deref(), Some("1"));
+    assert_eq!(view.get_cloned("missing"), None);
+    assert!(view.freshness().caught_up);
+    let changes = view.watch();
+    assert!(format!("{view:?}").contains("CompactedView"));
+    assert!(format!("{changes:?}").contains("TableChanges"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compacted_publisher_swaps_keys_at_exact_max_keys_capacity() {
+    let discovery = MemoryDiscovery::new();
+    let origin = start_node("origin-cap", "origin", &discovery, NamespaceLimits::default()).await;
+    let key = StreamKey::new("events", "exact-cap");
+    let limits = CompactLimits { max_keys: 2, max_bytes: 4096 };
+    let mut publisher = CompactedPublisher::new(origin.stream.clone(), key.clone(), Utf8Codec, limits);
+
+    // Fill to exact capacity with keys "m" and "z".
+    let mut state = BTreeMap::new();
+    state.insert("m".to_string(), "1".to_string());
+    state.insert("z".to_string(), "2".to_string());
+    publisher.sync(state.clone()).await.unwrap();
+
+    // Remove "z" (lexicographically greater) and insert "a" (lexicographically smaller) in one sync.
+    // Tombstones must be emitted before upserts so the compacted table never exceeds max_keys = 2.
+    state.remove("z");
+    state.insert("a".to_string(), "3".to_string());
+    publisher.sync(state.clone()).await.unwrap();
+
+    let view = CompactedView::follow(origin.stream.clone(), key, Utf8Codec, CompactedViewConfig::new());
+    tokio::time::timeout(Duration::from_secs(3), view.wait_ready()).await.unwrap();
+    assert_eq!(view.read(|m, _| m.clone()), state);
+}
