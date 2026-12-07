@@ -2,22 +2,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axon_cluster::{ClusterError, LeaseCasOutcome, LeaseSnapshot, OwnershipError, Reply};
-use axon_net::Lane;
-use tokio::sync::oneshot;
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::config::{ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
 use crate::core::{AppendHandleResult, AppendRespOutcome, SendPlan};
 use crate::election::{Stage1Outcome, Stage1Params, Stage2Params, run_stage1, run_stage2};
-use crate::rpc::{PrimaryPublication, send_peer_request};
+use crate::rpc::{PrimaryPublication, send_raw_peer_request};
+use crate::storage::{WalEntries, WalNotify};
 use crate::wire::{
     AppendReq, AppendResp, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse, SwitchoverReq,
-    SwitchoverResp, decode_voter_config, encode_response, encode_voter_config,
+    SwitchoverResp, decode_voter_config, encode_append_raw, encode_request, encode_response, encode_voter_config,
 };
 
 use super::{
-    Coordinator, InternalEvent, MAX_ENTRIES_PER_BATCH, PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
+    COLD_WAL_ENTRIES_PER_BATCH, Coordinator, InternalEvent, MAX_ENTRIES_PER_BATCH, MAX_EVENT_DRAIN, PendingPeerRpc,
+    PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
 };
+
+type SharedAppendCache = Option<(u64, u64, u64, u64, u64, u64, Bytes)>;
 
 impl<A: ReplicatedApp> Coordinator<A> {
     pub(super) fn begin_switchover(&mut self, target: Option<u32>, reply: oneshot::Sender<Result<u32, ReplError>>) {
@@ -26,11 +30,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             return;
         }
         let ReplRole::Primary { epoch } = self.core.role() else {
-            let hint = match self.core.role() {
-                ReplRole::Follower { primary, .. } => primary,
-                _ => None,
-            };
-            let _ = reply.send(Err(ReplError::NotPrimary { hint }));
+            let _ = reply.send(Err(ReplError::NotPrimary { hint: self.core.role().primary_hint() }));
             return;
         };
         let target = match self.core.pick_switchover_target(target) {
@@ -51,8 +51,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
             deadline,
             reply,
         });
-        self.drive_peer(target_id, true);
         self.maybe_progress_switchover();
+        if self.pending_switchover.as_ref().is_some_and(|sw| matches!(sw.stage, SwitchoverStage::CatchingUp)) {
+            self.drive_peer(target_id, true);
+        }
     }
 
     pub(super) fn maybe_progress_switchover(&mut self) {
@@ -71,20 +73,22 @@ impl<A: ReplicatedApp> Coordinator<A> {
         let last_seq = sw.target_seq;
         let grace = self.cfg.grace;
         let cluster = self.cluster.clone();
-        let group = self.cfg.group.clone();
+        let endpoint = self.peer_endpoint.clone();
         let self_id = self.cfg.node_id;
         let evt_tx = self.evt_tx.clone();
 
+        self.in_flight_rpcs.clear();
         if let Some(pub_ref) = self.primary_pub.take() {
             pub_ref.unpublish();
         }
-        let pending = std::mem::take(&mut self.pending_proposals);
-        for (_, p) in pending {
-            let _ = p.reply.send(Err(ReplError::NotPrimary { hint: Some(target.node_id) }));
+        while let Some((_, p)) = self.pending_proposals.pop_front() {
+            p.reply.send_err(ReplError::NotPrimary { hint: Some(target.node_id) });
         }
         let _ = self.core.step_down(None, Some(target.node_id));
+        self.sync_epoch_atomic();
         self.publish_role();
         self.reset_election_deadline();
+        self.entry_ring.trim_up_to(self.core.applied_index());
 
         let guard = self.lease_guard.take();
         tokio::spawn(async move {
@@ -102,7 +106,8 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     target_id: target.node_id,
                     last_seq,
                 });
-                let _ = send_peer_request(&cluster, &target.node_name, &group, &req, grace).await;
+                let body = encode_request(&req);
+                let _ = send_raw_peer_request(&cluster, &target.node_name, &endpoint, body, grace).await;
             }
             let _ = evt_tx.send(InternalEvent::TransferSent { result: res }).await;
         });
@@ -128,11 +133,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             return;
         }
         if !self.core.role().is_primary() {
-            let hint = match self.core.role() {
-                ReplRole::Follower { primary, .. } => primary,
-                _ => None,
-            };
-            let _ = reply.send(Err(ReplError::NotPrimary { hint }));
+            let _ = reply.send(Err(ReplError::NotPrimary { hint: self.core.role().primary_hint() }));
             return;
         }
         if !self.core.is_voter(old) {
@@ -160,8 +161,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
             deadline,
             reply,
         });
-        self.drive_peer(new_id, true);
         self.maybe_progress_replace();
+        if self.pending_replace.as_ref().is_some_and(|r| matches!(r.stage, ReplaceStage::CatchingUp)) {
+            self.drive_peer(new_id, true);
+        }
     }
 
     pub(super) fn maybe_progress_replace(&mut self) {
@@ -192,10 +195,14 @@ impl<A: ReplicatedApp> Coordinator<A> {
     }
 
     pub(super) fn start_election(&mut self, directed: bool) {
-        if self.election_in_flight || self.core.role().is_primary() || !self.core.is_voter(self.cfg.node_id) {
+        if self.core.role().is_primary() || !self.core.is_voter(self.cfg.node_id) {
+            return;
+        }
+        if self.election_in_flight && (!directed || self.election_directed) {
             return;
         }
         self.election_in_flight = true;
+        self.election_directed = directed;
         self.election_attempts += 1;
         self.active_election += 1;
         let attempt = self.active_election;
@@ -222,71 +229,91 @@ impl<A: ReplicatedApp> Coordinator<A> {
         });
     }
 
-    pub(super) async fn handle_event(&mut self, evt: InternalEvent) {
-        match evt {
-            InternalEvent::Rpc { req, reply } => self.handle_rpc(req, reply).await,
-            InternalEvent::LeaseChanged(snap) => self.handle_lease_changed(snap),
-            InternalEvent::ElectionStage1 { attempt, outcome } => self.handle_election_stage1(attempt, outcome),
-            InternalEvent::VotesCollected { epoch, won, max_epoch } => {
-                self.handle_votes_collected(epoch, won, max_epoch).await;
-            }
-            InternalEvent::PrimaryWalDurable { epoch, up_to_seq } => {
-                if self.core.role() == (ReplRole::Primary { epoch }) {
-                    if self.core.on_primary_durable(up_to_seq).is_some() {
+    pub(super) async fn handle_event_batch(
+        &mut self,
+        first: InternalEvent,
+        evt_rx: &mut mpsc::Receiver<InternalEvent>,
+    ) {
+        let mut need_apply = false;
+        let mut need_drive_all = false;
+        let mut need_progress_ops = false;
+
+        let mut next_evt = Some(first);
+        let mut drained = 0usize;
+
+        while let Some(evt) = next_evt {
+            match evt {
+                InternalEvent::PrimaryWalDurable { epoch, up_to_seq } => {
+                    if self.core.role() == (ReplRole::Primary { epoch }) {
+                        if self.core.on_primary_durable(up_to_seq).is_some() {
+                            need_apply = true;
+                        }
+                        need_drive_all = true;
+                        need_progress_ops = true;
+                    }
+                }
+                InternalEvent::FollowerWalDurable { epoch, match_seq, leader_commit } => {
+                    if self.core.current_epoch() == epoch
+                        && self.core.on_follower_durable(match_seq, leader_commit).is_some()
+                    {
+                        need_apply = true;
+                    }
+                }
+                InternalEvent::Rpc { req, reply } => {
+                    if need_apply && matches!(req, PeerRequest::InstallSnapshot(_)) {
                         self.apply_newly_committed().await;
+                        need_apply = false;
                     }
-                    self.drive_all_peers(false);
-                    self.maybe_progress_switchover();
-                    self.maybe_progress_replace();
+                    self.handle_rpc(req, reply, &mut need_apply).await;
                 }
-            }
-            InternalEvent::FollowerWalDurable { epoch, match_seq, leader_commit, reply } => {
-                if self.core.current_epoch() == epoch {
-                    if self.core.on_follower_durable(match_seq, leader_commit).is_some() {
+                InternalEvent::LeaseChanged(snap) => self.handle_lease_changed(snap),
+                InternalEvent::ElectionStage1 { attempt, outcome } => self.handle_election_stage1(attempt, outcome),
+                InternalEvent::VotesCollected { epoch, won, max_epoch } => {
+                    if need_apply {
                         self.apply_newly_committed().await;
+                        need_apply = false;
                     }
-                    if let Some(r) = reply {
-                        let resp = PeerResponse::Append(AppendResp {
-                            follower_id: self.cfg.node_id,
-                            epoch,
-                            success: true,
-                            match_seq,
-                            conflict_seq: 0,
-                            conflict_epoch: 0,
-                            need_snapshot: false,
-                        });
-                        let _ = r.send(encode_response(&resp));
-                    }
-                } else if let Some(r) = reply {
-                    let resp = PeerResponse::Append(AppendResp {
-                        follower_id: self.cfg.node_id,
-                        epoch: self.core.current_epoch(),
-                        success: false,
-                        match_seq: 0,
-                        conflict_seq: 0,
-                        conflict_epoch: 0,
-                        need_snapshot: false,
-                    });
-                    let _ = r.send(encode_response(&resp));
+                    self.handle_votes_collected(epoch, won, max_epoch).await;
                 }
-            }
-            InternalEvent::PeerAppendDone { peer_id, req_id, result } => {
-                self.handle_peer_append_done(peer_id, req_id, result).await;
-            }
-            InternalEvent::TransferSent { result } => {
-                if result.is_err()
-                    && let Some(sw) = self.pending_switchover.take()
-                {
-                    let _ = sw.reply.send(Err(ReplError::QuorumUnavailable));
-                    if let Some(lv) = self.pending_leave.take() {
-                        self.shutdown_cleanup();
-                        let _ = lv.send(Ok(None));
+                InternalEvent::TransferSent { result } => {
+                    if result.is_err()
+                        && let Some(sw) = self.pending_switchover.take()
+                    {
+                        let _ = sw.reply.send(Err(ReplError::QuorumUnavailable));
+                        if let Some(lv) = self.pending_leave.take() {
+                            self.shutdown_cleanup();
+                            let _ = lv.send(Ok(None));
+                        }
                     }
                 }
+                InternalEvent::VoterCasDone { epoch, next_voters, old_id, result } => {
+                    if need_apply {
+                        self.apply_newly_committed().await;
+                        need_apply = false;
+                    }
+                    self.handle_voter_cas_done(epoch, next_voters, old_id, result).await;
+                }
             }
-            InternalEvent::VoterCasDone { epoch, next_voters, old_id, result } => {
-                self.handle_voter_cas_done(epoch, next_voters, old_id, result).await;
+
+            if self.stopping {
+                return;
             }
+            drained += 1;
+            if drained >= MAX_EVENT_DRAIN {
+                break;
+            }
+            next_evt = evt_rx.try_recv().ok();
+        }
+
+        if need_apply {
+            self.apply_newly_committed().await;
+        }
+        if need_drive_all && self.core.role().is_primary() {
+            self.drive_all_peers(false);
+        }
+        if need_progress_ops {
+            self.maybe_progress_switchover();
+            self.maybe_progress_replace();
         }
     }
 
@@ -325,9 +352,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 let _ = self.core.apply_voter_config(voters.clone());
                 match self.core.begin_candidate(epoch) {
                     Ok(hard) => {
+                        self.sync_epoch_atomic();
                         self.publish_role();
                         self.lease_guard = Some(Arc::new(guard));
-                        let wal_sync = self.wal.enqueue(Some(hard), None, Vec::new());
+                        let wal_sync = self.wal.enqueue_sync(Some(hard), None, WalEntries::Empty);
                         let evt_tx = self.evt_tx.clone();
                         let params = Stage2Params {
                             cluster: self.cluster.clone(),
@@ -348,6 +376,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     }
                     Err(_) => {
                         self.election_in_flight = false;
+                        self.election_directed = false;
                         tokio::spawn(async move {
                             let _ = guard.release().await;
                         });
@@ -357,6 +386,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
             Stage1Outcome::Held { holder } => {
                 self.election_in_flight = false;
+                self.election_directed = false;
                 if let Some(name) = holder
                     && let Some(v) = self.core.voters().voter_by_name(&name)
                 {
@@ -367,20 +397,24 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
             Stage1Outcome::HigherEpoch(e) => {
                 self.election_in_flight = false;
+                self.election_directed = false;
                 if let Some(hard) = self.core.observe_epoch(e) {
-                    let _ = self.wal.enqueue(Some(hard), None, Vec::new());
+                    self.sync_epoch_atomic();
+                    let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
                 }
                 self.publish_role();
                 self.reset_election_deadline();
             }
             Stage1Outcome::NotVoter(vc) => {
                 self.election_in_flight = false;
+                self.election_directed = false;
                 let _ = self.core.apply_voter_config(vc);
                 self.publish_role();
                 self.reset_election_deadline();
             }
             Stage1Outcome::Failed => {
                 self.election_in_flight = false;
+                self.election_directed = false;
                 self.reset_election_deadline();
             }
         }
@@ -388,12 +422,14 @@ impl<A: ReplicatedApp> Coordinator<A> {
 
     async fn handle_votes_collected(&mut self, epoch: u64, won: bool, max_epoch: u64) {
         self.election_in_flight = false;
+        self.election_directed = false;
         let valid_lease = self.lease_guard.as_ref().is_some_and(|g| g.is_valid() && g.epoch() == epoch);
         if !won || !valid_lease || self.core.role() != (ReplRole::Candidate { epoch }) {
             self.clear_primary_resources(ReplError::Fenced);
             let higher = (max_epoch > self.core.current_epoch()).then_some(max_epoch);
             if let Some(hard) = self.core.step_down(higher, None) {
-                let _ = self.wal.enqueue(Some(hard), None, Vec::new());
+                self.sync_epoch_atomic();
+                let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
             }
             self.publish_role();
             self.reset_election_deadline();
@@ -403,7 +439,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
         match self.core.become_primary(epoch) {
             Ok(barrier) => {
                 let barrier_seq = barrier.seq;
-                self.entry_cache.insert(barrier_seq, barrier.clone());
+                self.entry_ring.push(barrier.clone());
                 self.primary_pub = PrimaryPublication::publish(
                     &self.cluster,
                     &self.cfg.group,
@@ -416,27 +452,26 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 self.publish_role();
                 self.election_attempts = 0;
 
-                if let Ok(rx) = self.wal.enqueue(None, None, vec![barrier]) {
-                    let evt_tx = self.evt_tx.clone();
-                    tokio::spawn(async move {
-                        if rx.wait_durable().await.is_ok() {
-                            let _ =
-                                evt_tx.send(InternalEvent::PrimaryWalDurable { epoch, up_to_seq: barrier_seq }).await;
-                        }
-                    });
-                }
-                self.drive_all_peers(true);
+                // Persist EpochStart barrier and replicate it to followers in parallel.
+                let _ = self.wal.enqueue_notify(
+                    None,
+                    None,
+                    WalEntries::Entries(vec![barrier]),
+                    WalNotify::Primary { epoch, seq: barrier_seq },
+                );
+                self.drive_all_peers(false);
             }
             Err(_) => {
                 self.clear_primary_resources(ReplError::Fenced);
                 let _ = self.core.step_down(None, None);
+                self.sync_epoch_atomic();
                 self.publish_role();
                 self.reset_election_deadline();
             }
         }
     }
 
-    async fn handle_rpc(&mut self, req: PeerRequest, reply: Option<Reply>) {
+    async fn handle_rpc(&mut self, req: PeerRequest, reply: Option<Reply>, need_apply: &mut bool) {
         match req {
             PeerRequest::PreVote(pv) => {
                 let allow_disrupt =
@@ -448,6 +483,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
             PeerRequest::Vote(v) => {
                 let res = self.core.handle_vote(&v);
+                self.sync_epoch_atomic();
                 if res.stepped_down {
                     self.clear_primary_resources(ReplError::Fenced);
                 }
@@ -457,15 +493,12 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
                 let resp_bytes = encode_response(&PeerResponse::Vote(res.resp));
                 if let Some(hard) = res.write_meta {
-                    if let Ok(rx) = self.wal.enqueue(Some(hard), None, Vec::new()) {
-                        tokio::spawn(async move {
-                            if rx.wait_durable().await.is_ok()
-                                && let Some(r) = reply
-                            {
-                                let _ = r.send(resp_bytes);
-                            }
-                        });
-                    }
+                    let _ = self.wal.enqueue_notify(
+                        Some(hard),
+                        None,
+                        WalEntries::Empty,
+                        WalNotify::ReplyBytes { reply, bytes: resp_bytes },
+                    );
                 } else if let Some(r) = reply {
                     let _ = r.send(resp_bytes);
                 }
@@ -473,8 +506,9 @@ impl<A: ReplicatedApp> Coordinator<A> {
             PeerRequest::Append(append_req) => {
                 let primary_id = append_req.primary_id;
                 let req_epoch = append_req.epoch;
-                match self.core.handle_append(&append_req) {
+                match self.core.handle_append(append_req) {
                     AppendHandleResult::Reject { resp, stepped_down, write_meta } => {
+                        self.sync_epoch_atomic();
                         if stepped_down {
                             self.clear_primary_resources(ReplError::Fenced);
                         }
@@ -486,15 +520,12 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         self.publish_role();
                         let resp_bytes = encode_response(&PeerResponse::Append(resp));
                         if let Some(hard) = write_meta {
-                            if let Ok(rx) = self.wal.enqueue(Some(hard), None, Vec::new()) {
-                                tokio::spawn(async move {
-                                    if rx.wait_durable().await.is_ok()
-                                        && let Some(r) = reply
-                                    {
-                                        let _ = r.send(resp_bytes);
-                                    }
-                                });
-                            }
+                            let _ = self.wal.enqueue_notify(
+                                Some(hard),
+                                None,
+                                WalEntries::Empty,
+                                WalNotify::ReplyBytes { reply, bytes: resp_bytes },
+                            );
                         } else if let Some(r) = reply {
                             let _ = r.send(resp_bytes);
                         }
@@ -508,6 +539,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         match_seq,
                         leader_commit,
                     } => {
+                        self.sync_epoch_atomic();
                         if stepped_down {
                             self.clear_primary_resources(ReplError::Fenced);
                         }
@@ -517,10 +549,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         self.complete_switchover(primary_id, epoch);
 
                         if let Some(keep) = truncate_after {
-                            self.entry_cache.retain(|&s, _| s <= keep);
+                            self.entry_ring.truncate_after(keep);
                         }
                         for entry in &append {
-                            self.entry_cache.insert(entry.seq, entry.clone());
+                            self.entry_ring.push(entry.clone());
                         }
 
                         if write_meta.is_none()
@@ -529,7 +561,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                             && self.core.local_durable_seq() >= match_seq
                         {
                             if self.core.on_follower_durable(match_seq, leader_commit).is_some() {
-                                self.apply_newly_committed().await;
+                                *need_apply = true;
                             }
                             if let Some(r) = reply {
                                 let resp = PeerResponse::Append(AppendResp {
@@ -543,20 +575,21 @@ impl<A: ReplicatedApp> Coordinator<A> {
                                 });
                                 let _ = r.send(encode_response(&resp));
                             }
-                        } else if let Ok(rx) = self.wal.enqueue(write_meta, truncate_after, append) {
-                            let evt_tx = self.evt_tx.clone();
-                            tokio::spawn(async move {
-                                if rx.wait_durable().await.is_ok() {
-                                    let _ = evt_tx
-                                        .send(InternalEvent::FollowerWalDurable {
-                                            epoch,
-                                            match_seq,
-                                            leader_commit,
-                                            reply,
-                                        })
-                                        .await;
-                                }
-                            });
+                        } else {
+                            let wal_entries =
+                                if append.is_empty() { WalEntries::Empty } else { WalEntries::Entries(append) };
+                            let _ = self.wal.enqueue_notify(
+                                write_meta,
+                                truncate_after,
+                                wal_entries,
+                                WalNotify::Follower {
+                                    follower_id: self.cfg.node_id,
+                                    epoch,
+                                    match_seq,
+                                    leader_commit,
+                                    reply,
+                                },
+                            );
                         }
                     }
                 }
@@ -591,6 +624,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 if snap.epoch > self.core.current_epoch() {
                     self.clear_primary_resources(ReplError::Fenced);
                     let _ = self.core.step_down(Some(snap.epoch), Some(snap.primary_id));
+                    self.sync_epoch_atomic();
                     self.publish_role();
                 }
                 self.last_primary_contact = Instant::now();
@@ -599,11 +633,11 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 let (ok, installed_seq) = match res {
                     Ok(seq) if seq > 0 => {
                         if let Some(hard) = self.core.install_snapshot(seq, snap.snapshot_epoch)
-                            && let Ok(sync) = self.wal.enqueue(Some(hard), None, Vec::new())
+                            && let Ok(sync) = self.wal.enqueue_sync(Some(hard), None, WalEntries::Empty)
                         {
                             let _ = sync.wait_durable().await;
                         }
-                        self.entry_cache.retain(|&s, _| s > seq);
+                        self.entry_ring.trim_up_to(seq);
                         let _ = self.commit_tx.send_if_modified(|cur| {
                             if *cur < seq {
                                 *cur = seq;
@@ -630,83 +664,173 @@ impl<A: ReplicatedApp> Coordinator<A> {
     }
 
     pub(super) fn drive_all_peers(&mut self, force_heartbeat: bool) {
-        for peer_id in self.core.peer_ids() {
-            self.drive_peer(peer_id, force_heartbeat);
+        let mut peer_ids = [0u32; 16];
+        let peers = self.core.peers_slice();
+        let mut shared_append: SharedAppendCache = None;
+        if peers.len() <= peer_ids.len() {
+            let n = peers.len();
+            for (i, p) in peers.iter().enumerate() {
+                peer_ids[i] = p.voter.node_id;
+            }
+            for &peer_id in &peer_ids[..n] {
+                self.drive_peer_with_cache(peer_id, force_heartbeat, &mut shared_append);
+            }
+        } else {
+            for peer_id in self.core.peer_ids() {
+                self.drive_peer_with_cache(peer_id, force_heartbeat, &mut shared_append);
+            }
         }
     }
 
     fn drive_peer(&mut self, peer_id: u32, force_heartbeat: bool) {
+        let mut shared_append: SharedAppendCache = None;
+        self.drive_peer_with_cache(peer_id, force_heartbeat, &mut shared_append);
+    }
+
+    fn drive_peer_with_cache(&mut self, peer_id: u32, force_heartbeat: bool, shared_append: &mut SharedAppendCache) {
         let mut forced = force_heartbeat;
-        while let Some(plan) = self.core.plan_peer_send(peer_id, forced, MAX_ENTRIES_PER_BATCH) {
+        loop {
+            let (next_seq, last_seq) = {
+                let Some(peer) = self.core.peer(peer_id) else { break };
+                (peer.next_seq, self.core.last_seq())
+            };
+            let ring_plan = if next_seq <= last_seq {
+                self.entry_ring.batch_count_and_bytes(next_seq, last_seq, MAX_ENTRIES_PER_BATCH, self.max_batch_bytes)
+            } else {
+                None
+            };
+
+            let plan = if let Some((cnt, _)) = ring_plan {
+                self.core.plan_peer_send_pipelined(peer_id, forced, cnt, self.entry_ring.end_seq())
+            } else {
+                self.core.plan_peer_send(peer_id, forced, COLD_WAL_ENTRIES_PER_BATCH)
+            };
+            let Some(plan) = plan else { break };
             forced = false;
-            let Some(peer) = self.core.peer(peer_id) else { break };
-            let peer_name = peer.voter.node_name.clone();
+
+            let peer_name_raw = match self.core.peer(peer_id) {
+                Some(p) => p.voter.node_name.as_str(),
+                None => break,
+            };
+            let peer_name_owned;
+            let peer_name: Arc<str> = if let Some((_, cached)) =
+                self.peer_names.iter().find(|(id, name)| *id == peer_id && name.as_ref() == peer_name_raw)
+            {
+                cached.clone()
+            } else {
+                peer_name_owned = peer_name_raw.to_owned();
+                self.cached_peer_name(peer_id, &peer_name_owned)
+            };
+
             let cluster = self.cluster.clone();
-            let group = self.cfg.group.clone();
-            let primary_id = self.cfg.node_id;
-            let primary_incarnation = self.cfg.incarnation;
-            let max_batch_bytes =
-                self.cfg.max_batch_bytes.min(cluster.max_frame(Lane::Live).saturating_sub(256).max(1024));
-            let rpc_timeout = self.cfg.election_silence.max(Duration::from_millis(400));
-            let wal = self.wal.clone();
-            let evt_tx = self.evt_tx.clone();
+            let endpoint = self.peer_endpoint.clone();
+            let rpc_timeout = self.rpc_timeout;
 
             match plan {
                 SendPlan::Append { req_id, epoch, prev_seq, prev_epoch, start_seq, end_seq, leader_commit } => {
-                    tokio::spawn(async move {
-                        let entries = match wal.read_entries(start_seq, end_seq, max_batch_bytes).await {
-                            Ok(entries) => entries,
-                            Err(_) => {
-                                let _ = evt_tx
-                                    .send(InternalEvent::PeerAppendDone {
-                                        peer_id,
-                                        req_id,
-                                        result: Err(ClusterError::Closed),
-                                    })
-                                    .await;
-                                return;
+                    if let Some((cnt, entry_wire_bytes)) = ring_plan
+                        && (end_seq - start_seq + 1) as usize == cnt
+                        && self.entry_ring.has_range(start_seq, end_seq)
+                    {
+                        let key = (epoch, prev_seq, prev_epoch, start_seq, end_seq, leader_commit);
+                        let body = match shared_append {
+                            Some((e, ps, pe, ss, es, lc, cached)) if (*e, *ps, *pe, *ss, *es, *lc) == key => {
+                                cached.clone()
+                            }
+                            _ => {
+                                let encoded = encode_append_raw(
+                                    epoch,
+                                    self.cfg.node_id,
+                                    self.cfg.incarnation,
+                                    prev_seq,
+                                    prev_epoch,
+                                    leader_commit,
+                                    cnt,
+                                    entry_wire_bytes,
+                                    self.entry_ring.range_iter(start_seq, end_seq),
+                                );
+                                *shared_append = Some((
+                                    epoch,
+                                    prev_seq,
+                                    prev_epoch,
+                                    start_seq,
+                                    end_seq,
+                                    leader_commit,
+                                    encoded.clone(),
+                                ));
+                                encoded
                             }
                         };
-                        let req = PeerRequest::Append(AppendReq {
-                            epoch,
-                            primary_id,
-                            primary_incarnation,
-                            prev_seq,
-                            prev_epoch,
-                            leader_commit,
-                            entries,
+                        self.in_flight_rpcs.push(PendingPeerRpc {
+                            peer_id,
+                            req_id,
+                            fut: Box::pin(async move {
+                                send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                            }),
                         });
-                        let result = send_peer_request(&cluster, &peer_name, &group, &req, rpc_timeout).await;
-                        let _ = evt_tx.send(InternalEvent::PeerAppendDone { peer_id, req_id, result }).await;
-                    });
+                    } else {
+                        let wal = self.wal.clone();
+                        let primary_id = self.cfg.node_id;
+                        let primary_incarnation = self.cfg.incarnation;
+                        let max_batch_bytes = self.max_batch_bytes;
+                        self.in_flight_rpcs.push(PendingPeerRpc {
+                            peer_id,
+                            req_id,
+                            fut: Box::pin(async move {
+                                let entries = wal
+                                    .read_entries(start_seq, end_seq, max_batch_bytes)
+                                    .await
+                                    .map_err(|_| ClusterError::Closed)?;
+                                let req = PeerRequest::Append(AppendReq {
+                                    epoch,
+                                    primary_id,
+                                    primary_incarnation,
+                                    prev_seq,
+                                    prev_epoch,
+                                    leader_commit,
+                                    entries,
+                                });
+                                let body = encode_request(&req);
+                                send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                            }),
+                        });
+                    }
                 }
                 SendPlan::Heartbeat { req_id, epoch, prev_seq, prev_epoch, leader_commit } => {
-                    tokio::spawn(async move {
-                        let req = PeerRequest::Append(AppendReq {
-                            epoch,
-                            primary_id,
-                            primary_incarnation,
-                            prev_seq,
-                            prev_epoch,
-                            leader_commit,
-                            entries: Vec::new(),
-                        });
-                        let result = send_peer_request(&cluster, &peer_name, &group, &req, rpc_timeout).await;
-                        let _ = evt_tx.send(InternalEvent::PeerAppendDone { peer_id, req_id, result }).await;
+                    let body = encode_append_raw(
+                        epoch,
+                        self.cfg.node_id,
+                        self.cfg.incarnation,
+                        prev_seq,
+                        prev_epoch,
+                        leader_commit,
+                        0,
+                        0,
+                        std::iter::empty(),
+                    );
+                    self.in_flight_rpcs.push(PendingPeerRpc {
+                        peer_id,
+                        req_id,
+                        fut: Box::pin(async move {
+                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                        }),
                     });
                 }
                 SendPlan::NeedSnapshot { epoch, snapshot_seq, snapshot_epoch } => {
-                    let primary_name = self.cluster.identity().node_id.clone();
-                    tokio::spawn(async move {
-                        let req = PeerRequest::InstallSnapshot(InstallSnapshotReq {
-                            epoch,
-                            primary_id,
-                            primary_name,
-                            snapshot_seq,
-                            snapshot_epoch,
-                        });
-                        let result = send_peer_request(&cluster, &peer_name, &group, &req, rpc_timeout).await;
-                        let _ = evt_tx.send(InternalEvent::PeerAppendDone { peer_id, req_id: 0, result }).await;
+                    let req = PeerRequest::InstallSnapshot(InstallSnapshotReq {
+                        epoch,
+                        primary_id: self.cfg.node_id,
+                        primary_name: self.cluster.identity().node_id.clone(),
+                        snapshot_seq,
+                        snapshot_epoch,
+                    });
+                    let body = encode_request(&req);
+                    self.in_flight_rpcs.push(PendingPeerRpc {
+                        peer_id,
+                        req_id: 0,
+                        fut: Box::pin(async move {
+                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                        }),
                     });
                     break;
                 }
@@ -714,48 +838,95 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
     }
 
-    async fn handle_peer_append_done(&mut self, peer_id: u32, req_id: u64, result: Result<PeerResponse, ClusterError>) {
-        match result {
-            Ok(PeerResponse::Append(resp)) => match self.core.on_append_resp(peer_id, req_id, &resp) {
-                AppendRespOutcome::StepDown { new_epoch: _, hard } => {
-                    self.clear_primary_resources(ReplError::Fenced);
-                    let _ = self.wal.enqueue(Some(hard), None, Vec::new());
-                    self.publish_role();
-                    self.reset_election_deadline();
-                }
-                AppendRespOutcome::Acked { match_seq: _, committed } => {
-                    if committed.is_some() {
-                        self.apply_newly_committed().await;
-                        self.drive_all_peers(false);
-                    } else {
-                        self.drive_peer(peer_id, false);
+    pub(super) async fn handle_ready_peer_rpcs(
+        &mut self,
+        ready: &mut Vec<(u32, u64, Result<PeerResponse, ClusterError>)>,
+    ) {
+        let mut need_apply = false;
+        let mut need_drive_all = false;
+        let mut drive_peers = [0u32; 16];
+        let mut drive_count = 0usize;
+
+        for (peer_id, req_id, result) in ready.drain(..) {
+            match result {
+                Ok(PeerResponse::Append(resp)) => match self.core.on_append_resp(peer_id, req_id, &resp) {
+                    AppendRespOutcome::StepDown { new_epoch: _, hard } => {
+                        self.sync_epoch_atomic();
+                        self.clear_primary_resources(ReplError::Fenced);
+                        let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
+                        self.publish_role();
+                        self.reset_election_deadline();
                     }
-                    self.maybe_progress_switchover();
-                    self.maybe_progress_replace();
-                }
-                AppendRespOutcome::Backtracked { .. } => {
-                    self.drive_peer(peer_id, false);
-                }
-                AppendRespOutcome::Ignored => {}
-            },
-            Ok(PeerResponse::InstallSnapshot(resp)) => {
-                if resp.epoch > self.core.current_epoch() {
-                    self.clear_primary_resources(ReplError::Fenced);
-                    if let Some(hard) = self.core.observe_epoch(resp.epoch) {
-                        let _ = self.wal.enqueue(Some(hard), None, Vec::new());
+                    AppendRespOutcome::Acked { match_seq: _, committed } => {
+                        if committed.is_some() {
+                            need_apply = true;
+                            need_drive_all = true;
+                        } else if !need_drive_all && !drive_peers[..drive_count].contains(&peer_id) {
+                            if drive_count < drive_peers.len() {
+                                drive_peers[drive_count] = peer_id;
+                                drive_count += 1;
+                            } else {
+                                need_drive_all = true;
+                            }
+                        }
                     }
-                    self.publish_role();
-                    self.reset_election_deadline();
-                } else if resp.ok && resp.installed_seq > 0 {
-                    if self.core.on_snapshot_installed(peer_id, resp.installed_seq).is_some() {
-                        self.apply_newly_committed().await;
+                    AppendRespOutcome::Backtracked { .. } => {
+                        if !need_drive_all && !drive_peers[..drive_count].contains(&peer_id) {
+                            if drive_count < drive_peers.len() {
+                                drive_peers[drive_count] = peer_id;
+                                drive_count += 1;
+                            } else {
+                                need_drive_all = true;
+                            }
+                        }
                     }
-                    self.drive_peer(peer_id, false);
+                    AppendRespOutcome::Ignored => {}
+                },
+                Ok(PeerResponse::InstallSnapshot(resp)) => {
+                    if resp.epoch > self.core.current_epoch() {
+                        self.clear_primary_resources(ReplError::Fenced);
+                        if let Some(hard) = self.core.observe_epoch(resp.epoch) {
+                            self.sync_epoch_atomic();
+                            let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
+                        }
+                        self.publish_role();
+                        self.reset_election_deadline();
+                    } else if resp.ok && resp.installed_seq > 0 {
+                        if self.core.on_snapshot_installed(peer_id, resp.installed_seq).is_some() {
+                            need_apply = true;
+                        }
+                        if !need_drive_all && !drive_peers[..drive_count].contains(&peer_id) {
+                            if drive_count < drive_peers.len() {
+                                drive_peers[drive_count] = peer_id;
+                                drive_count += 1;
+                            } else {
+                                need_drive_all = true;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    self.core.on_peer_rpc_error(peer_id, req_id);
                 }
             }
-            _ => {
-                self.core.on_peer_rpc_error(peer_id, req_id);
+        }
+
+        if need_apply {
+            self.apply_newly_committed().await;
+        } else if self.core.role().is_primary() {
+            self.trim_entry_ring();
+        }
+        if self.core.role().is_primary() {
+            if need_drive_all {
+                self.drive_all_peers(false);
+            } else if drive_count > 0 {
+                let mut shared_append: SharedAppendCache = None;
+                for &pid in &drive_peers[..drive_count] {
+                    self.drive_peer_with_cache(pid, false, &mut shared_append);
+                }
             }
+            self.maybe_progress_switchover();
+            self.maybe_progress_replace();
         }
     }
 

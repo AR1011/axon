@@ -1,15 +1,19 @@
 mod handlers;
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use axon::files::{Files, LogReader};
 use axon_cluster::{
     Cluster, ClusterError, LeaseCasOutcome, LeaseClient, LeaseGuard, LeaseSnapshot, OwnershipError, Rejection, Reply,
 };
-use bytes::Bytes;
+use axon_net::Lane;
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
@@ -17,38 +21,61 @@ use crate::config::{CommitReceipt, ReplConfig, ReplError, ReplRole, ReplicatedAp
 use crate::core::Core;
 use crate::election::Stage1Outcome;
 use crate::rpc::{PrimaryPublication, lease_key, peer_endpoint_name};
-use crate::storage::{WalHandle, open_wal};
+use crate::storage::{WalEntries, WalHandle, WalNotify, open_wal};
 use crate::wire::{
     EntryKind, LogEntry, PeerRequest, PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_request, decode_voter_config,
 };
 
-const CMD_CHANNEL_CAP: usize = 256;
-const EVENT_CHANNEL_CAP: usize = 512;
-const MAX_ENTRIES_PER_BATCH: usize = 64;
+const CMD_CHANNEL_CAP: usize = 512;
+const EVENT_CHANNEL_CAP: usize = 1024;
+const MAX_PROPOSE_BATCH: usize = 64;
+const MAX_EVENT_DRAIN: usize = 64;
+const MAX_ENTRIES_PER_BATCH: usize = 512;
+const COLD_WAL_ENTRIES_PER_BATCH: usize = 128;
+const ENTRY_RING_MAX_BYTES: usize = 8 << 20;
+const ENTRY_RING_MAX_LEN: usize = 16_384;
 
 pub(crate) enum NodeCmd {
     Propose { epoch: u64, payload: Bytes, reply: oneshot::Sender<Result<CommitReceipt, ReplError>> },
+    ProposeBatch { epoch: u64, payloads: Vec<Bytes>, reply: oneshot::Sender<Result<Vec<CommitReceipt>, ReplError>> },
     Switchover { target: Option<u32>, reply: oneshot::Sender<Result<u32, ReplError>> },
     ReplaceVoter { old: u32, new: Voter, reply: oneshot::Sender<Result<(), ReplError>> },
     Leave { reply: oneshot::Sender<Result<Option<u32>, ReplError>> },
     Voters { reply: oneshot::Sender<Vec<Voter>> },
 }
 
-enum InternalEvent {
+pub(crate) enum InternalEvent {
     Rpc { req: PeerRequest, reply: Option<Reply> },
     LeaseChanged(LeaseSnapshot),
     ElectionStage1 { attempt: u64, outcome: Stage1Outcome },
     VotesCollected { epoch: u64, won: bool, max_epoch: u64 },
     PrimaryWalDurable { epoch: u64, up_to_seq: u64 },
-    FollowerWalDurable { epoch: u64, match_seq: u64, leader_commit: u64, reply: Option<Reply> },
-    PeerAppendDone { peer_id: u32, req_id: u64, result: Result<PeerResponse, ClusterError> },
+    FollowerWalDurable { epoch: u64, match_seq: u64, leader_commit: u64 },
     TransferSent { result: Result<(), String> },
     VoterCasDone { epoch: u64, next_voters: VoterConfig, old_id: u32, result: Result<LeaseCasOutcome, OwnershipError> },
 }
 
+enum ProposalReply {
+    Single(oneshot::Sender<Result<CommitReceipt, ReplError>>),
+    Batch { start_seq: u64, count: usize, reply: oneshot::Sender<Result<Vec<CommitReceipt>, ReplError>> },
+}
+
+impl ProposalReply {
+    fn send_err(self, err: ReplError) {
+        match self {
+            Self::Single(tx) => {
+                let _ = tx.send(Err(err));
+            }
+            Self::Batch { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
 struct PendingProposal {
     epoch: u64,
-    reply: oneshot::Sender<Result<CommitReceipt, ReplError>>,
+    reply: ProposalReply,
 }
 
 enum SwitchoverStage {
@@ -79,10 +106,155 @@ struct PendingReplace {
     reply: oneshot::Sender<Result<(), ReplError>>,
 }
 
+struct PendingPeerRpc {
+    peer_id: u32,
+    req_id: u64,
+    fut: Pin<Box<dyn Future<Output = Result<PeerResponse, ClusterError>> + Send>>,
+}
+
+/// Bounded O(1)-indexed contiguous cache of recent log entries avoiding BTreeMap node allocations
+/// and redundant WAL reads during steady-state replication and catch-up.
+struct EntryRing {
+    base_seq: u64,
+    entries: VecDeque<LogEntry>,
+    total_bytes: usize,
+}
+
+impl EntryRing {
+    fn new() -> Self {
+        Self { base_seq: 1, entries: VecDeque::new(), total_bytes: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.base_seq = 1;
+    }
+
+    #[inline]
+    fn end_seq(&self) -> u64 {
+        if self.entries.is_empty() { 0 } else { self.base_seq + self.entries.len() as u64 - 1 }
+    }
+
+    fn push(&mut self, entry: LogEntry) {
+        let seq = entry.seq;
+        let len = entry.payload.len();
+        if self.entries.is_empty() {
+            self.base_seq = seq;
+            self.total_bytes = len;
+            self.entries.push_back(entry);
+            return;
+        }
+        let next = self.base_seq + self.entries.len() as u64;
+        if seq == next {
+            self.total_bytes += len;
+            self.entries.push_back(entry);
+        } else if seq >= self.base_seq && seq < next {
+            let idx = (seq - self.base_seq) as usize;
+            self.total_bytes = self.total_bytes.saturating_sub(self.entries[idx].payload.len()) + len;
+            self.entries[idx] = entry;
+        } else {
+            self.entries.clear();
+            self.base_seq = seq;
+            self.total_bytes = len;
+            self.entries.push_back(entry);
+        }
+    }
+
+    #[inline]
+    fn get(&self, seq: u64) -> Option<&LogEntry> {
+        if self.entries.is_empty() || seq < self.base_seq {
+            return None;
+        }
+        self.entries.get((seq - self.base_seq) as usize)
+    }
+
+    #[inline]
+    fn has_range(&self, start_seq: u64, end_seq: u64) -> bool {
+        !self.entries.is_empty() && start_seq >= self.base_seq && end_seq <= self.end_seq()
+    }
+
+    fn range_iter(&self, start_seq: u64, end_seq: u64) -> std::collections::vec_deque::Iter<'_, LogEntry> {
+        let start_idx = (start_seq - self.base_seq) as usize;
+        let count = (end_seq - start_seq + 1) as usize;
+        self.entries.range(start_idx..start_idx + count)
+    }
+
+    /// Computes how many contiguous entries from `start_seq..=max_seq` are cached in the ring
+    /// and fit within `max_batch_bytes` on the wire (including the 49-byte append header).
+    fn batch_count_and_bytes(
+        &self,
+        start_seq: u64,
+        max_seq: u64,
+        max_entries: usize,
+        max_batch_bytes: usize,
+    ) -> Option<(usize, usize)> {
+        if self.entries.is_empty() || start_seq < self.base_seq || start_seq > self.end_seq() || start_seq > max_seq {
+            return None;
+        }
+        let start_idx = (start_seq - self.base_seq) as usize;
+        let available = (self.end_seq().min(max_seq) - start_seq + 1) as usize;
+        let limit = available.min(max_entries.max(1));
+        let budget = max_batch_bytes.saturating_sub(49);
+        let mut count = 0usize;
+        let mut wire_bytes = 0usize;
+        for entry in self.entries.range(start_idx..start_idx + limit) {
+            let entry_wire = 21 + entry.payload.len();
+            if count > 0 && wire_bytes + entry_wire > budget {
+                break;
+            }
+            wire_bytes += entry_wire;
+            count += 1;
+        }
+        (count > 0).then_some((count, wire_bytes))
+    }
+
+    fn truncate_after(&mut self, keep_seq: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if keep_seq < self.base_seq {
+            self.clear();
+            return;
+        }
+        let keep_len = (keep_seq - self.base_seq + 1) as usize;
+        while self.entries.len() > keep_len {
+            if let Some(e) = self.entries.pop_back() {
+                self.total_bytes = self.total_bytes.saturating_sub(e.payload.len());
+            }
+        }
+    }
+
+    fn trim_up_to(&mut self, drop_through_seq: u64) {
+        while let Some(front) = self.entries.front() {
+            if front.seq > drop_through_seq {
+                break;
+            }
+            let e = self.entries.pop_front().expect("checked");
+            self.total_bytes = self.total_bytes.saturating_sub(e.payload.len());
+            self.base_seq += 1;
+        }
+    }
+
+    fn enforce_budget(&mut self, applied_index: u64) {
+        while (self.entries.len() > ENTRY_RING_MAX_LEN || self.total_bytes > ENTRY_RING_MAX_BYTES)
+            && let Some(front) = self.entries.front()
+        {
+            if front.seq > applied_index && self.total_bytes <= ENTRY_RING_MAX_BYTES * 2 {
+                break;
+            }
+            let e = self.entries.pop_front().expect("checked");
+            self.total_bytes = self.total_bytes.saturating_sub(e.payload.len());
+            self.base_seq += 1;
+        }
+    }
+}
+
 pub(crate) struct StartedNode {
     pub cmd_tx: mpsc::Sender<NodeCmd>,
     pub role_rx: watch::Receiver<ReplRole>,
     pub commit_rx: watch::Receiver<u64>,
+    pub commit_atomic: Arc<AtomicU64>,
     pub reader: LogReader,
     pub endpoint_id: u64,
     pub task: tokio::task::JoinHandle<()>,
@@ -99,7 +271,11 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
 ) -> Result<StartedNode, ReplError> {
     cfg.validate()?;
 
-    let recovered = open_wal(files, &cfg).await?;
+    let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+    let (evt_tx, evt_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
+    let current_epoch_atomic = Arc::new(AtomicU64::new(0));
+
+    let recovered = open_wal(files, &cfg, evt_tx.clone(), current_epoch_atomic.clone()).await?;
     let reader = recovered.handle.reader();
 
     let mut initial_vc = match &cfg.initial_voters {
@@ -123,14 +299,14 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         initial_vc,
         recovered.entry_epochs,
     );
+    current_epoch_atomic.store(core.current_epoch(), Ordering::Release);
 
-    let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
-    let (evt_tx, evt_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
     let (role_tx, role_rx) = watch::channel(core.role());
     let (commit_tx, commit_rx) = watch::channel(core.commit_index());
 
     let rpc_tx = evt_tx.clone();
     let endpoint_name = peer_endpoint_name(&cfg.group);
+    let peer_endpoint: Arc<str> = Arc::from(endpoint_name.as_str());
     let endpoint_id = cluster
         .endpoint(&endpoint_name, REPL_PROTOCOL, REPL_SCHEMA)
         .protocol_name("axon-repl")
@@ -162,6 +338,8 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         }
     });
 
+    let max_batch_bytes = cfg.max_batch_bytes.min(cluster.max_frame(Lane::Live).saturating_sub(256).max(1024));
+    let rpc_timeout = cfg.election_silence.max(Duration::from_millis(400));
     let commit_atomic = Arc::new(AtomicU64::new(core.commit_index()));
     let coordinator = Coordinator {
         cfg,
@@ -172,18 +350,25 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         app,
         role_tx,
         commit_tx,
-        commit_atomic,
+        commit_atomic: commit_atomic.clone(),
+        current_epoch_atomic,
         evt_tx,
+        peer_endpoint,
+        max_batch_bytes,
+        rpc_timeout,
+        peer_names: Vec::new(),
+        in_flight_rpcs: Vec::new(),
         lease_guard: None,
         primary_pub: None,
         liveness: Arc::new(AtomicU64::new(1)),
-        entry_cache: BTreeMap::new(),
-        pending_proposals: BTreeMap::new(),
+        entry_ring: EntryRing::new(),
+        pending_proposals: VecDeque::new(),
         pending_switchover: None,
         pending_replace: None,
         pending_leave: None,
         active_election: 0,
         election_in_flight: false,
+        election_directed: false,
         election_attempts: 0,
         last_primary_contact: Instant::now(),
         election_deadline: Instant::now(),
@@ -196,12 +381,32 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         cmd_tx,
         role_rx,
         commit_rx,
+        commit_atomic,
         reader,
         endpoint_id,
         task,
         watch_task,
         writer_task: recovered.writer_task,
     })
+}
+
+async fn wait_ready_peer_rpcs(
+    rpcs: &mut Vec<PendingPeerRpc>,
+    ready: &mut Vec<(u32, u64, Result<PeerResponse, ClusterError>)>,
+) {
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < rpcs.len() {
+            if let Poll::Ready(res) = rpcs[i].fut.as_mut().poll(cx) {
+                let done = rpcs.swap_remove(i);
+                ready.push((done.peer_id, done.req_id, res));
+            } else {
+                i += 1;
+            }
+        }
+        if ready.is_empty() { Poll::Pending } else { Poll::Ready(()) }
+    })
+    .await
 }
 
 struct Coordinator<A: ReplicatedApp> {
@@ -214,17 +419,24 @@ struct Coordinator<A: ReplicatedApp> {
     role_tx: watch::Sender<ReplRole>,
     commit_tx: watch::Sender<u64>,
     commit_atomic: Arc<AtomicU64>,
+    current_epoch_atomic: Arc<AtomicU64>,
     evt_tx: mpsc::Sender<InternalEvent>,
+    peer_endpoint: Arc<str>,
+    max_batch_bytes: usize,
+    rpc_timeout: Duration,
+    peer_names: Vec<(u32, Arc<str>)>,
+    in_flight_rpcs: Vec<PendingPeerRpc>,
     lease_guard: Option<Arc<LeaseGuard>>,
     primary_pub: Option<PrimaryPublication>,
     liveness: Arc<AtomicU64>,
-    entry_cache: BTreeMap<u64, LogEntry>,
-    pending_proposals: BTreeMap<u64, PendingProposal>,
+    entry_ring: EntryRing,
+    pending_proposals: VecDeque<(u64, PendingProposal)>,
     pending_switchover: Option<PendingSwitchover>,
     pending_replace: Option<PendingReplace>,
     pending_leave: Option<oneshot::Sender<Result<Option<u32>, ReplError>>>,
     active_election: u64,
     election_in_flight: bool,
+    election_directed: bool,
     election_attempts: u64,
     last_primary_contact: Instant,
     election_deadline: Instant,
@@ -232,6 +444,25 @@ struct Coordinator<A: ReplicatedApp> {
 }
 
 impl<A: ReplicatedApp> Coordinator<A> {
+    #[inline]
+    fn sync_epoch_atomic(&self) {
+        self.current_epoch_atomic.store(self.core.current_epoch(), Ordering::Release);
+    }
+
+    fn cached_peer_name(&mut self, peer_id: u32, raw_name: &str) -> Arc<str> {
+        if let Some((_, cached)) = self.peer_names.iter().find(|(id, name)| *id == peer_id && name.as_ref() == raw_name)
+        {
+            return cached.clone();
+        }
+        let arc: Arc<str> = Arc::from(raw_name);
+        if let Some(entry) = self.peer_names.iter_mut().find(|(id, _)| *id == peer_id) {
+            entry.1 = arc.clone();
+        } else {
+            self.peer_names.push((peer_id, arc.clone()));
+        }
+        arc
+    }
+
     fn stagger_delay(&self, base: Duration) -> Duration {
         let mut h = u64::from(self.cfg.node_id).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ self.cfg.incarnation.wrapping_mul(0xbf58_476d_1ce4_e5b9)
@@ -259,6 +490,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
     }
 
     fn clear_primary_resources(&mut self, fail_err: ReplError) {
+        self.in_flight_rpcs.clear();
         if let Some(pub_ref) = self.primary_pub.take() {
             pub_ref.unpublish();
         }
@@ -269,12 +501,23 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
             });
         }
-        let pending = std::mem::take(&mut self.pending_proposals);
-        for (_, p) in pending {
-            let _ = p.reply.send(Err(fail_err.clone()));
+        while let Some((_, p)) = self.pending_proposals.pop_front() {
+            p.reply.send_err(fail_err.clone());
         }
         if let Some(rep) = self.pending_replace.take() {
             let _ = rep.reply.send(Err(fail_err));
+        }
+        self.entry_ring.trim_up_to(self.core.applied_index());
+    }
+
+    fn trim_entry_ring(&mut self) {
+        let applied = self.core.applied_index();
+        if self.core.role().is_primary() {
+            let safe_drop = applied.min(self.core.min_peer_match_seq());
+            self.entry_ring.trim_up_to(safe_drop);
+            self.entry_ring.enforce_budget(applied);
+        } else {
+            self.entry_ring.trim_up_to(applied);
         }
     }
 
@@ -286,7 +529,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
         let mut next_seq = applied + 1;
         while next_seq <= commit {
-            if let Some(entry) = self.entry_cache.remove(&next_seq) {
+            if let Some(entry) = self.entry_ring.get(next_seq) {
                 if entry.kind == EntryKind::Data {
                     self.app.apply_committed(entry.epoch, entry.seq, &entry.payload);
                 }
@@ -321,16 +564,30 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
         });
 
-        let ready_keys: Vec<u64> = self.pending_proposals.range(..=final_applied).map(|(&k, _)| k).collect();
-        for seq in ready_keys {
-            if let Some(prop) = self.pending_proposals.remove(&seq) {
-                if self.core.epoch_at(seq) == Some(prop.epoch) {
-                    let _ = prop.reply.send(Ok(CommitReceipt { epoch: prop.epoch, seq }));
-                } else {
-                    let _ = prop.reply.send(Err(ReplError::Fenced));
+        while let Some(&(seq, _)) = self.pending_proposals.front() {
+            if seq > final_applied {
+                break;
+            }
+            let (_, prop) = self.pending_proposals.pop_front().expect("checked");
+            if self.core.epoch_at(seq) == Some(prop.epoch) {
+                match prop.reply {
+                    ProposalReply::Single(tx) => {
+                        let _ = tx.send(Ok(CommitReceipt { epoch: prop.epoch, seq }));
+                    }
+                    ProposalReply::Batch { start_seq, count, reply } => {
+                        let mut receipts = Vec::with_capacity(count);
+                        for s in start_seq..start_seq + count as u64 {
+                            receipts.push(CommitReceipt { epoch: prop.epoch, seq: s });
+                        }
+                        let _ = reply.send(Ok(receipts));
+                    }
                 }
+            } else {
+                prop.reply.send_err(ReplError::Fenced);
             }
         }
+
+        self.trim_entry_ring();
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<NodeCmd>, mut evt_rx: mpsc::Receiver<InternalEvent>) {
@@ -340,14 +597,20 @@ impl<A: ReplicatedApp> Coordinator<A> {
             Duration::from_millis(40 + u64::from(self.cfg.node_id % 7) * 45)
         };
         self.election_deadline = Instant::now() + initial_delay;
+        let mut election_sleep_at = self.election_deadline;
+        let election_sleep = tokio::time::sleep_until(election_sleep_at);
+        tokio::pin!(election_sleep);
 
         let mut heartbeat_interval = tokio::time::interval(self.cfg.heartbeat);
         heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut ready_rpcs: Vec<(u32, u64, Result<PeerResponse, ClusterError>)> = Vec::with_capacity(32);
+
         enum LoopAction {
             LeaseLost,
-            Cmd(Option<NodeCmd>),
+            PeerRpcsReady,
             Evt(Option<InternalEvent>),
+            Cmd(Option<NodeCmd>),
             Tick,
             Election,
         }
@@ -357,9 +620,14 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 && !self.election_in_flight
                 && self.core.is_voter(self.cfg.node_id);
 
+            if waiting_election && self.election_deadline != election_sleep_at {
+                election_sleep.as_mut().reset(self.election_deadline);
+                election_sleep_at = self.election_deadline;
+            }
+
             let action = {
                 let lease_guard = self.lease_guard.as_ref();
-                let election_sleep = tokio::time::sleep_until(self.election_deadline);
+                let has_rpcs = !self.in_flight_rpcs.is_empty();
                 tokio::select! {
                     biased;
 
@@ -370,25 +638,36 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         }
                     }, if lease_guard.is_some() => LoopAction::LeaseLost,
 
-                    maybe_cmd = cmd_rx.recv() => LoopAction::Cmd(maybe_cmd),
+                    () = wait_ready_peer_rpcs(&mut self.in_flight_rpcs, &mut ready_rpcs), if has_rpcs => {
+                        LoopAction::PeerRpcsReady
+                    }
 
                     maybe_evt = evt_rx.recv() => LoopAction::Evt(maybe_evt),
 
+                    maybe_cmd = cmd_rx.recv() => LoopAction::Cmd(maybe_cmd),
+
                     _ = heartbeat_interval.tick() => LoopAction::Tick,
 
-                    () = election_sleep, if waiting_election => LoopAction::Election,
+                    () = &mut election_sleep, if waiting_election => LoopAction::Election,
                 }
             };
 
             match action {
                 LoopAction::LeaseLost => self.handle_lease_lost(),
-                LoopAction::Cmd(Some(cmd)) => self.handle_cmd(cmd).await,
+                LoopAction::PeerRpcsReady => {
+                    self.handle_ready_peer_rpcs(&mut ready_rpcs).await;
+                }
+                LoopAction::Evt(Some(first)) => {
+                    self.handle_event_batch(first, &mut evt_rx).await;
+                }
+                LoopAction::Evt(None) => break,
+                LoopAction::Cmd(Some(first)) => {
+                    self.handle_cmd_batch(first, &mut cmd_rx).await;
+                }
                 LoopAction::Cmd(None) => {
                     self.shutdown_cleanup();
                     break;
                 }
-                LoopAction::Evt(Some(evt)) => self.handle_event(evt).await,
-                LoopAction::Evt(None) => break,
                 LoopAction::Tick => self.handle_tick().await,
                 LoopAction::Election => self.start_election(false),
             }
@@ -412,6 +691,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
         self.clear_primary_resources(ReplError::Fenced);
         let _ = self.core.step_down(None, None);
+        self.sync_epoch_atomic();
         self.publish_role();
         self.reset_election_deadline();
     }
@@ -453,45 +733,210 @@ impl<A: ReplicatedApp> Coordinator<A> {
         self.maybe_progress_replace();
     }
 
-    async fn handle_cmd(&mut self, cmd: NodeCmd) {
-        match cmd {
-            NodeCmd::Propose { epoch, payload, reply } => {
-                if self.pending_switchover.is_some() {
-                    let hint = self.pending_switchover.as_ref().map(|s| s.target.node_id);
-                    let _ = reply.send(Err(ReplError::NotPrimary { hint }));
-                    return;
+    fn check_propose_ready(&mut self) -> Result<(), ReplError> {
+        if let Some(sw) = &self.pending_switchover {
+            return Err(ReplError::NotPrimary { hint: Some(sw.target.node_id) });
+        }
+        if self.core.role().is_primary() && self.lease_guard.as_ref().is_none_or(|g| !g.is_valid()) {
+            self.handle_lease_lost();
+            return Err(ReplError::Fenced);
+        }
+        Ok(())
+    }
+
+    fn flush_propose_wal(
+        &mut self,
+        batch_epoch: u64,
+        batch_start_seq: u64,
+        batch_last_seq: u64,
+        batch_wire_bytes: usize,
+        pending_count: &mut usize,
+    ) {
+        if batch_last_seq < batch_start_seq || batch_start_seq == 0 {
+            return;
+        }
+        let added = *pending_count;
+        *pending_count = 0;
+        let entry_count = (batch_last_seq - batch_start_seq + 1) as usize;
+        let mut data = BytesMut::with_capacity(batch_wire_bytes);
+        let mut lens = Vec::with_capacity(entry_count);
+        for entry in self.entry_ring.range_iter(batch_start_seq, batch_last_seq) {
+            data.put_u64_le(entry.epoch);
+            data.put_u8(entry.kind as u8);
+            data.put_slice(&entry.payload);
+            lens.push((9 + entry.payload.len()) as u32);
+        }
+        let entries = WalEntries::PreEncoded { start_seq: batch_start_seq, lens, data: data.freeze() };
+        match self.wal.enqueue_notify(
+            None,
+            None,
+            entries,
+            WalNotify::Primary { epoch: batch_epoch, seq: batch_last_seq },
+        ) {
+            Ok(()) => {
+                // Replicate to followers in parallel with local WAL durability.
+                self.drive_all_peers(false);
+            }
+            Err(err) => {
+                self.core.rollback_unpersisted(batch_start_seq - 1);
+                self.entry_ring.truncate_after(batch_start_seq - 1);
+                for _ in 0..added {
+                    if let Some((_, p)) = self.pending_proposals.pop_back() {
+                        p.reply.send_err(err.clone());
+                    }
                 }
-                if self.core.role().is_primary() && self.lease_guard.as_ref().is_none_or(|g| !g.is_valid()) {
-                    self.handle_lease_lost();
-                    let _ = reply.send(Err(ReplError::Fenced));
-                    return;
-                }
-                match self.core.propose_local(epoch, payload) {
-                    Ok(entry) => {
-                        let seq = entry.seq;
-                        self.entry_cache.insert(seq, entry.clone());
-                        match self.wal.enqueue(None, None, vec![entry]) {
-                            Ok(rx) => {
-                                self.pending_proposals.insert(seq, PendingProposal { epoch, reply });
-                                let evt_tx = self.evt_tx.clone();
-                                tokio::spawn(async move {
-                                    if rx.wait_durable().await.is_ok() {
-                                        let _ = evt_tx
-                                            .send(InternalEvent::PrimaryWalDurable { epoch, up_to_seq: seq })
-                                            .await;
-                                    }
-                                });
+            }
+        }
+    }
+
+    async fn handle_cmd_batch(&mut self, first: NodeCmd, cmd_rx: &mut mpsc::Receiver<NodeCmd>) {
+        let mut batch_epoch: u64 = 0;
+        let mut batch_start_seq: u64 = 0;
+        let mut batch_last_seq: u64 = 0;
+        let mut batch_wire_bytes: usize = 0;
+        let mut batch_entries: usize = 0;
+        let mut pending_added: usize = 0;
+
+        let mut next_cmd = Some(first);
+        let mut drained = 0usize;
+
+        while let Some(cmd) = next_cmd {
+            match cmd {
+                NodeCmd::Propose { epoch, payload, reply } => {
+                    if batch_entries > 0 && epoch != batch_epoch {
+                        self.flush_propose_wal(
+                            batch_epoch,
+                            batch_start_seq,
+                            batch_last_seq,
+                            batch_wire_bytes,
+                            &mut pending_added,
+                        );
+                        batch_entries = 0;
+                        batch_start_seq = 0;
+                        batch_last_seq = 0;
+                        batch_wire_bytes = 0;
+                    }
+                    if let Err(err) = self.check_propose_ready() {
+                        let _ = reply.send(Err(err));
+                    } else {
+                        match self.core.propose_local(epoch, payload) {
+                            Ok(entry) => {
+                                let seq = entry.seq;
+                                let rec_len = 9 + entry.payload.len();
+                                // Store solely in EntryRing (no Bytes::clone promotion).
+                                self.entry_ring.push(entry);
+                                if batch_entries == 0 {
+                                    batch_epoch = epoch;
+                                    batch_start_seq = seq;
+                                }
+                                batch_last_seq = seq;
+                                batch_wire_bytes += rec_len;
+                                batch_entries += 1;
+                                self.pending_proposals
+                                    .push_back((seq, PendingProposal { epoch, reply: ProposalReply::Single(reply) }));
+                                pending_added += 1;
                             }
                             Err(err) => {
                                 let _ = reply.send(Err(err));
                             }
                         }
                     }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
+                }
+                NodeCmd::ProposeBatch { epoch, payloads, reply } => {
+                    if payloads.is_empty() {
+                        let _ = reply.send(Ok(Vec::new()));
+                    } else {
+                        if batch_entries > 0 && epoch != batch_epoch {
+                            self.flush_propose_wal(
+                                batch_epoch,
+                                batch_start_seq,
+                                batch_last_seq,
+                                batch_wire_bytes,
+                                &mut pending_added,
+                            );
+                            batch_entries = 0;
+                            batch_start_seq = 0;
+                            batch_last_seq = 0;
+                            batch_wire_bytes = 0;
+                        }
+                        if let Err(err) = self.check_propose_ready() {
+                            let _ = reply.send(Err(err));
+                        } else {
+                            let count = payloads.len();
+                            let mut start_seq = 0u64;
+                            let mut end_seq = 0u64;
+                            let mut failed: Option<ReplError> = None;
+                            for (i, payload) in payloads.into_iter().enumerate() {
+                                match self.core.propose_local(epoch, payload) {
+                                    Ok(entry) => {
+                                        if i == 0 {
+                                            start_seq = entry.seq;
+                                        }
+                                        end_seq = entry.seq;
+                                        let rec_len = 9 + entry.payload.len();
+                                        self.entry_ring.push(entry);
+                                        if batch_entries == 0 {
+                                            batch_epoch = epoch;
+                                            batch_start_seq = start_seq;
+                                        }
+                                        batch_last_seq = end_seq;
+                                        batch_wire_bytes += rec_len;
+                                        batch_entries += 1;
+                                    }
+                                    Err(err) => {
+                                        failed = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = failed {
+                                let _ = reply.send(Err(err));
+                            } else {
+                                self.pending_proposals.push_back((
+                                    end_seq,
+                                    PendingProposal { epoch, reply: ProposalReply::Batch { start_seq, count, reply } },
+                                ));
+                                pending_added += 1;
+                            }
+                        }
                     }
                 }
+                other => {
+                    if batch_entries > 0 {
+                        self.flush_propose_wal(
+                            batch_epoch,
+                            batch_start_seq,
+                            batch_last_seq,
+                            batch_wire_bytes,
+                            &mut pending_added,
+                        );
+                        batch_entries = 0;
+                        batch_start_seq = 0;
+                        batch_last_seq = 0;
+                        batch_wire_bytes = 0;
+                    }
+                    self.handle_non_propose_cmd(other);
+                    if self.stopping {
+                        return;
+                    }
+                    break;
+                }
             }
+
+            drained += 1;
+            if drained >= MAX_PROPOSE_BATCH || batch_entries >= MAX_PROPOSE_BATCH {
+                break;
+            }
+            next_cmd = cmd_rx.try_recv().ok();
+        }
+
+        if batch_entries > 0 {
+            self.flush_propose_wal(batch_epoch, batch_start_seq, batch_last_seq, batch_wire_bytes, &mut pending_added);
+        }
+    }
+
+    fn handle_non_propose_cmd(&mut self, cmd: NodeCmd) {
+        match cmd {
             NodeCmd::Switchover { target, reply } => self.begin_switchover(target, reply),
             NodeCmd::ReplaceVoter { old, new, reply } => self.begin_replace_voter(old, new, reply),
             NodeCmd::Leave { reply } => {
@@ -513,10 +958,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         }
                     }
                 } else {
-                    let hint = match self.core.role() {
-                        ReplRole::Follower { primary, .. } => primary,
-                        _ => None,
-                    };
+                    let hint = self.core.role().primary_hint();
                     self.shutdown_cleanup();
                     let _ = reply.send(Ok(hint));
                 }
@@ -524,6 +966,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             NodeCmd::Voters { reply } => {
                 let _ = reply.send(self.core.voters().voters.clone());
             }
+            NodeCmd::Propose { .. } | NodeCmd::ProposeBatch { .. } => unreachable!(),
         }
     }
 }

@@ -224,7 +224,7 @@ fn follower_truncates_divergent_suffix_and_fast_backtracks() {
         vec![1, 2, 2, 2],
     );
     // Leader at epoch 4 probes at prev_seq=3, prev_epoch=3 -> conflict at epoch 2 starting at seq 2.
-    let res = follower.handle_append(&AppendReq {
+    let res = follower.handle_append(AppendReq {
         epoch: 4,
         primary_id: 1,
         primary_incarnation: 1,
@@ -244,7 +244,7 @@ fn follower_truncates_divergent_suffix_and_fast_backtracks() {
     }
 
     // Leader now sends prev_seq=1, prev_epoch=1 with new entries at seq 2, 3 from epoch 4.
-    let res2 = follower.handle_append(&AppendReq {
+    let res2 = follower.handle_append(AppendReq {
         epoch: 4,
         primary_id: 1,
         primary_incarnation: 1,
@@ -355,4 +355,54 @@ fn learner_does_not_count_for_quorum_until_promoted_by_voter_config() {
     let next_cfg = VoterConfig::normalized(2, vec![Voter::new(1, 1, "n1"), Voter::new(2, 1, "n2"), learner]);
     assert_eq!(c.apply_voter_config(next_cfg), Some(1));
     assert_eq!(c.commit_index(), 1);
+}
+
+#[test]
+fn non_contiguous_append_rejects_without_mutating_log() {
+    let mut follower = Core::new(
+        2,
+        1,
+        8,
+        HardState { current_epoch: 2, voted_for: None, incarnation: 1, snapshot_seq: 0, snapshot_epoch: 0 },
+        voters(3),
+        vec![1, 2, 2],
+    );
+    // Entry 2 conflicts (would truncate seq 2..=3) while entry 3 has a gap (seq 5 instead of 3).
+    // Core must reject cleanly without partially truncating or appending.
+    let res = follower.handle_append(AppendReq {
+        epoch: 4,
+        primary_id: 1,
+        primary_incarnation: 1,
+        prev_seq: 1,
+        prev_epoch: 1,
+        leader_commit: 1,
+        entries: vec![
+            LogEntry { seq: 2, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"a") },
+            LogEntry { seq: 5, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"gap") },
+        ],
+    });
+    assert!(matches!(res, AppendHandleResult::Reject { .. }));
+    assert_eq!(follower.last_seq(), 3);
+    assert_eq!(follower.epoch_at(2), Some(2));
+    assert_eq!(follower.epoch_at(3), Some(2));
+}
+
+#[test]
+fn rollback_unpersisted_truncates_only_above_local_durable_seq() {
+    let mut c = make_core(1, 3, 8);
+    c.begin_candidate(5).unwrap();
+    let barrier = c.become_primary(5).unwrap();
+    assert_eq!(barrier.seq, 1);
+    c.on_primary_durable(1);
+
+    let e2 = c.propose_local(5, Bytes::from_static(b"two")).unwrap();
+    let e3 = c.propose_local(5, Bytes::from_static(b"three")).unwrap();
+    assert_eq!((e2.seq, e3.seq), (2, 3));
+    assert_eq!(c.last_seq(), 3);
+
+    // Rolling back to 0 must stop at local_durable_seq (1), removing only unpersisted seqs 2..=3.
+    c.rollback_unpersisted(0);
+    assert_eq!(c.last_seq(), 1);
+    assert_eq!(c.epoch_at(1), Some(5));
+    assert_eq!(c.epoch_at(2), None);
 }

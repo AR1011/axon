@@ -1195,7 +1195,10 @@ impl Cluster {
         schema: u16,
         body: Bytes,
     ) -> Result<Bytes, ClusterError> {
-        let target = self.0.route_on(&node.into(), name, protocol, schema).await?;
+        let target = match self.0.route_cached_epoch(node, name, protocol, schema) {
+            Some(res) => res?.0,
+            None => self.0.route_on(&node.into(), name, protocol, schema).await?,
+        };
         Ok(self.0.engine.call(&target, REQUEST, body).await?.ok_or(crate::CallError::NoReply)?)
     }
 
@@ -1937,7 +1940,7 @@ impl Inner {
 
     pub(crate) fn route_cached_epoch(
         &self,
-        node: &Arc<str>,
+        node: &str,
         name: &str,
         protocol: u64,
         schema: u16,
@@ -1946,10 +1949,10 @@ impl Inner {
         {
             let routes = self.routes.read();
             if routes.stale_mark == mark {
-                let cached =
-                    routes.by_node.get(node.as_ref())?.get(name).filter(|(expires, _)| *expires > Instant::now());
+                let (node_key, by_name) = routes.by_node.get_key_value(node)?;
+                let cached = by_name.get(name).filter(|(expires, _)| *expires > Instant::now());
                 return match cached
-                    .map(|(_, route)| route.target(node.clone(), protocol, schema).map(|t| (t, route.epoch)))
+                    .map(|(_, route)| route.target(node_key.clone(), protocol, schema).map(|t| (t, route.epoch)))
                 {
                     None | Some(Err(ClusterError::SchemaMismatch { .. })) => None,
                     Some(target) => {

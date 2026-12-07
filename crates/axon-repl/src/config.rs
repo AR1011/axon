@@ -28,8 +28,15 @@ pub struct Voter {
 }
 
 impl Voter {
+    /// Creates a voter entry with the given numeric `node_id`, boot `incarnation`, and cluster `node_name`.
     pub fn new(node_id: u32, incarnation: u64, node_name: impl Into<String>) -> Self {
         Self { node_id, incarnation, node_name: node_name.into() }
+    }
+}
+
+impl fmt::Display for Voter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "node {} ({}, inc={})", self.node_id, self.node_name, self.incarnation)
     }
 }
 
@@ -41,26 +48,66 @@ pub struct VoterConfig {
 }
 
 impl VoterConfig {
+    /// Builds a canonically sorted, deduplicated voter configuration for `version`.
     pub fn normalized(version: u64, mut voters: Vec<Voter>) -> Self {
         voters.sort_by_key(|v| v.node_id);
         voters.dedup_by_key(|v| v.node_id);
         Self { version, voters }
     }
 
+    /// Strict majority quorum size (`voters.len() / 2 + 1`).
+    #[inline]
     pub fn majority(&self) -> usize {
         self.voters.len() / 2 + 1
     }
 
+    /// Number of voting members.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.voters.len()
+    }
+
+    /// Returns `true` when no voters are configured.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.voters.is_empty()
+    }
+
+    /// Iterates over voters in canonical `node_id` order.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, Voter> {
+        self.voters.iter()
+    }
+
+    /// Returns `true` if `node_id` is a voting member.
+    #[inline]
     pub fn contains(&self, node_id: u32) -> bool {
         self.voters.iter().any(|v| v.node_id == node_id)
     }
 
+    /// Looks up a voter by numeric `node_id`.
+    #[inline]
     pub fn voter(&self, node_id: u32) -> Option<&Voter> {
         self.voters.iter().find(|v| v.node_id == node_id)
     }
 
+    /// Looks up a voter by cluster `node_name`.
+    #[inline]
     pub fn voter_by_name(&self, name: &str) -> Option<&Voter> {
         self.voters.iter().find(|v| v.node_name == name)
+    }
+}
+
+impl fmt::Display for VoterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{} [", self.version)?;
+        for (i, v) in self.voters.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{}:{}", v.node_id, v.node_name)?;
+        }
+        f.write_str("]")
     }
 }
 
@@ -96,31 +143,43 @@ impl ReplConfig {
         }
     }
 
+    /// Sets the initial voter seed list used to bootstrap a brand-new group.
     pub fn with_initial_voters(mut self, voters: Vec<Voter>) -> Self {
         self.initial_voters = Some(voters);
         self
     }
 
+    /// Appends a single voter to the initial voter list.
+    pub fn with_voter(mut self, voter: Voter) -> Self {
+        self.initial_voters.get_or_insert_with(Vec::new).push(voter);
+        self
+    }
+
+    /// Sets the maximum number of pipelined append requests in flight per peer.
     pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self {
         self.max_in_flight = max_in_flight;
         self
     }
 
+    /// Sets the primary heartbeat interval.
     pub fn with_heartbeat(mut self, heartbeat: Duration) -> Self {
         self.heartbeat = heartbeat;
         self
     }
 
+    /// Sets the follower silence threshold before starting a pre-vote election.
     pub fn with_election_silence(mut self, election_silence: Duration) -> Self {
         self.election_silence = election_silence;
         self
     }
 
+    /// Sets the liveness and switchover transfer grace window.
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
         self
     }
 
+    /// Sets the maximum wire payload bytes per follower append batch.
     pub fn with_max_batch_bytes(mut self, max_batch_bytes: usize) -> Self {
         self.max_batch_bytes = max_batch_bytes;
         self
@@ -184,22 +243,64 @@ pub enum ReplRole {
 }
 
 impl ReplRole {
+    /// Current consensus epoch observed in this role.
+    #[inline]
     pub fn epoch(self) -> u64 {
         match self {
             Self::Follower { epoch, .. } | Self::Candidate { epoch } | Self::Primary { epoch } => epoch,
         }
     }
 
+    /// Returns `true` when this replica is the active primary.
+    #[inline]
     pub fn is_primary(self) -> bool {
         matches!(self, Self::Primary { .. })
+    }
+
+    /// Returns `true` when this replica is a follower.
+    #[inline]
+    pub fn is_follower(self) -> bool {
+        matches!(self, Self::Follower { .. })
+    }
+
+    /// Returns `true` when this replica is running an election as a candidate.
+    #[inline]
+    pub fn is_candidate(self) -> bool {
+        matches!(self, Self::Candidate { .. })
+    }
+
+    /// Returns the known primary `node_id` hint when following, or `None` otherwise.
+    #[inline]
+    pub fn primary_hint(self) -> Option<u32> {
+        match self {
+            Self::Follower { primary, .. } => primary,
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ReplRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Primary { epoch } => write!(f, "Primary(epoch={epoch})"),
+            Self::Candidate { epoch } => write!(f, "Candidate(epoch={epoch})"),
+            Self::Follower { primary: Some(id), epoch } => write!(f, "Follower(epoch={epoch}, primary={id})"),
+            Self::Follower { primary: None, epoch } => write!(f, "Follower(epoch={epoch})"),
+        }
     }
 }
 
 /// Receipt returned once a proposed payload is durably committed by a quorum and applied locally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitReceipt {
     pub epoch: u64,
     pub seq: u64,
+}
+
+impl fmt::Display for CommitReceipt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "epoch={} seq={}", self.epoch, self.seq)
+    }
 }
 
 /// Errors returned by [`crate::ReplGroup`] operations.
@@ -213,6 +314,23 @@ pub enum ReplError {
     Storage(String),
     Cluster(String),
     Closed,
+}
+
+impl ReplError {
+    /// Returns `true` for transient leadership or quorum errors that callers can retry after routing to the current primary.
+    #[inline]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::NotPrimary { .. } | Self::Fenced | Self::QuorumUnavailable)
+    }
+
+    /// Returns the hinted primary `node_id` when the error is [`ReplError::NotPrimary`].
+    #[inline]
+    pub fn primary_hint(&self) -> Option<u32> {
+        match self {
+            Self::NotPrimary { hint } => *hint,
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ReplError {

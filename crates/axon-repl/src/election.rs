@@ -1,13 +1,36 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::task::Poll;
 use std::time::Duration;
 
-use crate::storage::WalSyncFuture;
-use axon_cluster::{Cluster, LeaseCasOutcome, LeaseClient, LeaseGuard, LeaseOptions, OwnershipError};
+use axon_cluster::{Cluster, ClusterError, LeaseCasOutcome, LeaseClient, LeaseGuard, LeaseOptions, OwnershipError};
 
 use crate::config::{ReplError, VoterConfig};
-use crate::rpc::{lease_key, send_peer_request};
-use crate::wire::{PeerRequest, PeerResponse, PreVoteReq, VoteReq, decode_voter_config, encode_voter_config};
+use crate::rpc::{lease_key, peer_endpoint_name, send_raw_peer_request};
+use crate::storage::WalSyncFuture;
+use crate::wire::{
+    PeerRequest, PeerResponse, PreVoteReq, VoteReq, decode_voter_config, encode_request, encode_voter_config,
+};
+
+type PeerRpcFuture<'a> = Pin<Box<dyn Future<Output = Result<PeerResponse, ClusterError>> + Send + 'a>>;
+
+async fn next_completed<'a>(futs: &mut Vec<PeerRpcFuture<'a>>) -> Option<Result<PeerResponse, ClusterError>> {
+    if futs.is_empty() {
+        return None;
+    }
+    std::future::poll_fn(|cx| {
+        for i in 0..futs.len() {
+            if let Poll::Ready(res) = futs[i].as_mut().poll(cx) {
+                drop(futs.swap_remove(i));
+                return Poll::Ready(Some(res));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
 
 pub(crate) enum Stage1Outcome {
     LeaseAcquired { guard: LeaseGuard, voters: VoterConfig },
@@ -43,32 +66,44 @@ pub(crate) async fn run_stage1(p: Stage1Params) -> Stage1Outcome {
             last_log_epoch: p.last_log_epoch,
             last_log_seq: p.last_log_seq,
         });
-        let mut futs = Vec::new();
+        let endpoint = peer_endpoint_name(&p.group);
+        let body = encode_request(&req);
+        let majority = p.voters.majority();
+        let mut futs: Vec<PeerRpcFuture<'_>> = Vec::with_capacity(p.voters.voters.len().saturating_sub(1));
         for v in &p.voters.voters {
             if v.node_id == p.node_id {
                 continue;
             }
-            let c = p.cluster.clone();
-            let name = v.node_name.clone();
-            let g = p.group.clone();
-            let r = req.clone();
+            let c = &p.cluster;
+            let name = v.node_name.as_str();
+            let ep = endpoint.as_str();
+            let b = body.clone();
             let timeout = p.rpc_timeout;
-            futs.push(tokio::spawn(async move { send_peer_request(&c, &name, &g, &r, timeout).await }));
+            futs.push(Box::pin(async move { send_raw_peer_request(c, name, ep, b, timeout).await }));
         }
         let mut grants = 1usize;
         let mut highest_seen = 0u64;
-        for fut in futs {
-            if let Ok(Ok(PeerResponse::PreVote(resp))) = fut.await {
+        while let Some(res) = next_completed(&mut futs).await {
+            if let Ok(PeerResponse::PreVote(resp)) = res {
                 highest_seen = highest_seen.max(resp.current_epoch);
+                if highest_seen > p.epoch_hint {
+                    return Stage1Outcome::HigherEpoch(highest_seen);
+                }
                 if resp.granted {
                     grants += 1;
+                    if grants >= majority {
+                        break;
+                    }
                 }
+            }
+            if grants + futs.len() < majority {
+                return Stage1Outcome::Failed;
             }
         }
         if highest_seen > p.epoch_hint {
             return Stage1Outcome::HigherEpoch(highest_seen);
         }
-        if grants < p.voters.majority() {
+        if grants < majority {
             return Stage1Outcome::Failed;
         }
     }
@@ -139,28 +174,40 @@ pub(crate) async fn run_stage2(p: Stage2Params) -> (bool, u64) {
         last_log_epoch: p.last_log_epoch,
         last_log_seq: p.last_log_seq,
     });
-    let mut futs = Vec::new();
+    let endpoint = peer_endpoint_name(&p.group);
+    let body = encode_request(&req);
+    let majority = p.voters.majority();
+    let mut futs: Vec<PeerRpcFuture<'_>> = Vec::with_capacity(p.voters.voters.len().saturating_sub(1));
     for v in &p.voters.voters {
         if v.node_id == p.node_id {
             continue;
         }
-        let c = p.cluster.clone();
-        let name = v.node_name.clone();
-        let g = p.group.clone();
-        let r = req.clone();
+        let c = &p.cluster;
+        let name = v.node_name.as_str();
+        let ep = endpoint.as_str();
+        let b = body.clone();
         let timeout = p.rpc_timeout;
-        futs.push(tokio::spawn(async move { send_peer_request(&c, &name, &g, &r, timeout).await }));
+        futs.push(Box::pin(async move { send_raw_peer_request(c, name, ep, b, timeout).await }));
     }
     let mut grants = 1usize;
     let mut max_epoch = p.epoch;
-    for fut in futs {
-        if let Ok(Ok(PeerResponse::Vote(resp))) = fut.await {
+    while let Some(res) = next_completed(&mut futs).await {
+        if let Ok(PeerResponse::Vote(resp)) = res {
             max_epoch = max_epoch.max(resp.epoch);
+            if max_epoch > p.epoch {
+                return (false, max_epoch);
+            }
             if resp.granted && resp.epoch == p.epoch {
                 grants += 1;
+                if grants >= majority {
+                    return (true, max_epoch);
+                }
             }
         }
+        if grants + futs.len() < majority {
+            return (false, max_epoch);
+        }
     }
-    let won = max_epoch == p.epoch && grants >= p.voters.majority();
+    let won = max_epoch == p.epoch && grants >= majority;
     (won, max_epoch)
 }

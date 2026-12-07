@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use axon_cluster::{ActorProtocol, CallError, Cluster, ClusterError, Rejection, R
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::config::ReplError;
-use crate::wire::{PeerRequest, PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_response, encode_request};
+use crate::wire::{PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_response};
 
 pub fn peer_endpoint_name(group: &str) -> String {
     format!("axon-repl/{group}/peer")
@@ -31,8 +32,15 @@ pub struct PrimaryStatus {
     pub commit_index: u64,
 }
 
+impl fmt::Display for PrimaryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "node={} epoch={} commit={}", self.node_id, self.epoch, self.commit_index)
+    }
+}
+
 /// Lightweight protocol published by the active primary via [`Cluster::publish_epoch`] so cluster
 /// callers deterministically resolve the highest-epoch primary during failover overlaps.
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PrimaryProtocol;
 
 pub struct PrimaryQueryMsg {
@@ -131,16 +139,15 @@ impl PrimaryPublication {
     }
 }
 
-pub async fn send_peer_request(
+/// Sends a pre-encoded peer request body to `peer_name` using a precomputed `endpoint` name.
+pub async fn send_raw_peer_request(
     cluster: &Cluster,
     peer_name: &str,
-    group: &str,
-    req: &PeerRequest,
+    endpoint: &str,
+    body: Bytes,
     timeout: Duration,
 ) -> Result<PeerResponse, ClusterError> {
-    let endpoint = peer_endpoint_name(group);
-    let body = encode_request(req);
-    let raw = tokio::time::timeout(timeout, cluster.request(peer_name, &endpoint, REPL_PROTOCOL, REPL_SCHEMA, body))
+    let raw = tokio::time::timeout(timeout, cluster.request(peer_name, endpoint, REPL_PROTOCOL, REPL_SCHEMA, body))
         .await
         .map_err(|_| ClusterError::Call(CallError::Timeout))??;
     decode_response(raw).ok_or_else(|| ClusterError::Call(CallError::Codec("invalid repl peer response".into())))

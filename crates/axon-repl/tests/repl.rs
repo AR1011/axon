@@ -731,3 +731,68 @@ async fn abrupt_primary_crash_failover_preserves_committed_prefix() {
         let _ = slot.leave().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn propose_batch_and_ergonomic_accessors_commit_contiguously() {
+    let (_disc, nodes) = start_cluster_nodes(&["b1", "b2", "b3"], Duration::from_secs(2)).await;
+    let voters = make_voters(&nodes);
+    let mut apps = Vec::new();
+    let mut groups = Vec::new();
+    for n in &nodes {
+        let app = LogApp::default();
+        let mut cfg = test_repl_cfg("batch-3", n.node_id, 1, None);
+        for v in &voters {
+            cfg = cfg.with_voter(v.clone());
+        }
+        let leases = n.cluster.leases().unwrap();
+        let g = ReplGroup::start(&n.cluster, &leases, Arc::new(MemoryFiles::new()), cfg, app.clone()).await.unwrap();
+        apps.push(app);
+        groups.push(g);
+    }
+
+    let (p_idx, epoch) = wait_for_primary(&groups).await;
+    let primary = &groups[p_idx];
+    assert!(primary.is_primary());
+    assert_eq!(primary.current_epoch(), epoch);
+    assert!(format!("{primary:?}").contains("batch-3"));
+    assert!(format!("{}", primary.current_role()).contains("Primary"));
+
+    // Empty batch returns immediately without writing a log entry.
+    let empty = primary.propose_batch(epoch, Vec::new()).await.unwrap();
+    assert!(empty.is_empty());
+
+    // Single slice convenience helper + contiguous multi-entry batch.
+    let first = primary.propose_slice(epoch, b"slice-0").await.unwrap();
+    assert_eq!(first.epoch, epoch);
+    assert!(format!("{first}").contains(&format!("seq={}", first.seq)));
+
+    let payloads: Vec<Bytes> = (0..16u32).map(|i| Bytes::from(format!("batch-{i:02}"))).collect();
+    let receipts = primary.propose_batch(epoch, payloads).await.unwrap();
+    assert_eq!(receipts.len(), 16);
+    for (i, r) in receipts.iter().enumerate() {
+        assert_eq!(r.epoch, epoch);
+        assert_eq!(r.seq, first.seq + 1 + i as u64);
+    }
+    let last_seq = receipts.last().unwrap().seq;
+    assert!(primary.current_commit_index() >= last_seq);
+
+    // Wrong-epoch batch fails cleanly and retryability/hint helpers report accurate status.
+    let follower_idx = (p_idx + 1) % 3;
+    let not_primary = groups[follower_idx].propose_batch(epoch, vec![Bytes::from_static(b"nope")]).await.unwrap_err();
+    assert!(not_primary.is_retryable());
+    assert_eq!(not_primary.primary_hint(), Some(nodes[p_idx].node_id));
+
+    for g in &groups {
+        wait_commit(g, last_seq).await;
+        assert!(g.current_commit_index() >= last_seq);
+    }
+    let expected = apps[p_idx].snapshot();
+    assert_eq!(expected.len(), 17);
+    for app in &apps {
+        assert_eq!(app.snapshot(), expected);
+    }
+
+    for g in groups {
+        let _ = g.leave().await;
+    }
+}

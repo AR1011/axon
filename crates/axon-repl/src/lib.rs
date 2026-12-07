@@ -13,7 +13,9 @@ mod rpc;
 mod storage;
 mod wire;
 
+use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axon::files::{Files, LogReader};
 use axon_cluster::{Cluster, LeaseClient};
@@ -34,11 +36,24 @@ pub struct ReplGroup {
     cmd_tx: mpsc::Sender<NodeCmd>,
     role_rx: watch::Receiver<ReplRole>,
     commit_rx: watch::Receiver<u64>,
+    commit_atomic: Arc<AtomicU64>,
     reader: LogReader,
     task: Option<tokio::task::JoinHandle<()>>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
     writer_task: Option<tokio::task::JoinHandle<()>>,
     left: bool,
+}
+
+impl fmt::Debug for ReplGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplGroup")
+            .field("group", &self.group)
+            .field("node_id", &self.node_id)
+            .field("role", &self.current_role())
+            .field("commit_index", &self.current_commit_index())
+            .field("left", &self.left)
+            .finish()
+    }
 }
 
 impl ReplGroup {
@@ -61,6 +76,7 @@ impl ReplGroup {
             cmd_tx: started.cmd_tx,
             role_rx: started.role_rx,
             commit_rx: started.commit_rx,
+            commit_atomic: started.commit_atomic,
             reader: started.reader,
             task: Some(started.task),
             watch_task: Some(started.watch_task),
@@ -70,13 +86,39 @@ impl ReplGroup {
     }
 
     /// Name of the replication group.
+    #[inline]
     pub fn group(&self) -> &str {
         &self.group
     }
 
     /// Local voter node id.
+    #[inline]
     pub fn node_id(&self) -> u32 {
         self.node_id
+    }
+
+    /// Returns the replica's current [`ReplRole`] without cloning a watch receiver.
+    #[inline]
+    pub fn current_role(&self) -> ReplRole {
+        *self.role_rx.borrow()
+    }
+
+    /// Returns the highest durably committed and applied log sequence number via a lock-free atomic load.
+    #[inline]
+    pub fn current_commit_index(&self) -> u64 {
+        self.commit_atomic.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when this replica currently holds primary leadership.
+    #[inline]
+    pub fn is_primary(&self) -> bool {
+        self.current_role().is_primary()
+    }
+
+    /// Returns the current consensus epoch observed by this replica.
+    #[inline]
+    pub fn current_epoch(&self) -> u64 {
+        self.current_role().epoch()
     }
 
     /// Proposes `payload` under the caller's expected primary `epoch`, resolving once durably
@@ -84,6 +126,27 @@ impl ReplGroup {
     pub async fn propose(&self, epoch: u64, payload: Bytes) -> Result<CommitReceipt, ReplError> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx.send(NodeCmd::Propose { epoch, payload, reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)?
+    }
+
+    /// Convenience helper that copies `payload` into [`Bytes`] and proposes it under `epoch`.
+    pub async fn propose_slice(&self, epoch: u64, payload: &[u8]) -> Result<CommitReceipt, ReplError> {
+        self.propose(epoch, Bytes::copy_from_slice(payload)).await
+    }
+
+    /// Proposes a contiguous batch of `payloads` under `epoch` in a single coordinator and WAL
+    /// round-trip, returning their [`CommitReceipt`]s in submission order once committed and applied.
+    pub async fn propose_batch(
+        &self,
+        epoch: u64,
+        payloads: impl IntoIterator<Item = Bytes>,
+    ) -> Result<Vec<CommitReceipt>, ReplError> {
+        let payloads: Vec<Bytes> = payloads.into_iter().collect();
+        if payloads.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::ProposeBatch { epoch, payloads, reply }).await.map_err(|_| ReplError::Closed)?;
         rx.await.map_err(|_| ReplError::Closed)?
     }
 
