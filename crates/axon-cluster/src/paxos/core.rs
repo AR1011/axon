@@ -2204,6 +2204,18 @@ impl Proposer {
         self.entries[slot].as_ref()?.state.held.as_ref().filter(|h| now < h.until).map(|h| h.epoch)
     }
 
+    /// Current Paxos renewal ballot epoch for a locally held lease at `epoch`.
+    pub fn holds_ballot(&self, key: &str, epoch: u64, now: Duration) -> Option<u64> {
+        let &slot = self.index.get(key)?;
+        self.entries[slot]
+            .as_ref()?
+            .state
+            .held
+            .as_ref()
+            .filter(|h| now < h.until && h.epoch == epoch)
+            .map(|h| h.ballot_epoch)
+    }
+
     /// Process ballot identifier (`node/incarnation`) used by this proposer.
     pub fn ballot_node(&self) -> Arc<str> {
         self.node.clone()

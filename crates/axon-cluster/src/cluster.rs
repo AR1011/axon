@@ -815,6 +815,11 @@ impl Cluster {
         Ok(Self(inner))
     }
 
+    /// Returns the owning [`ActorSystem`], if it is still running.
+    pub fn system(&self) -> Option<ActorSystem> {
+        self.0.system.upgrade()
+    }
+
     pub fn downgrade(&self) -> WeakCluster {
         WeakCluster(Arc::downgrade(&self.0))
     }

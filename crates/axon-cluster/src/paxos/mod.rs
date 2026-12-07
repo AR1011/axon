@@ -277,8 +277,11 @@ impl PaxosLeases {
     /// Acquires `key` and reads its latest committed metadata payload from a quorum.
     pub async fn acquire_with_value(&self, key: &str) -> Result<(u64, Option<Bytes>), OwnershipError> {
         let epoch = self.acquire(key).await?;
-        let (snap, max_promise) = self.0.inspect_quorum(key).await?;
-        if max_promise > epoch || self.0.holds_local(key) != Some(epoch) {
+        let (snap, _max_promise) = self.0.inspect_quorum(key).await?;
+        let Some(ballot_epoch) = self.0.holds_ballot_local(key, epoch) else {
+            return Err(OwnershipError::Lost);
+        };
+        if snap.epoch > ballot_epoch {
             return Err(OwnershipError::Lost);
         }
         Ok((epoch, snap.value))
@@ -918,6 +921,10 @@ impl Shared {
         self.proposer.lock().as_ref()?.holds(key, self.now())
     }
 
+    fn holds_ballot_local(&self, key: &str, epoch: u64) -> Option<u64> {
+        self.proposer.lock().as_ref()?.holds_ballot(key, epoch, self.now())
+    }
+
     fn ballot_node(&self) -> Result<Arc<str>, OwnershipError> {
         self.proposer
             .lock()
@@ -1110,6 +1117,7 @@ impl Shared {
     async fn put_value_quorum(
         self: &Arc<Self>,
         key: &str,
+        lease_epoch: u64,
         epoch: u64,
         node: &str,
         seq: u64,
@@ -1136,12 +1144,7 @@ impl Shared {
                         done += 1;
                         match rep {
                             MetaRep::Accepted => accepted += 1,
-                            MetaRep::Refused(promised) => {
-                                refused += 1;
-                                if promised > epoch {
-                                    return Err(OwnershipError::Lost);
-                                }
-                            }
+                            MetaRep::Refused(_) => refused += 1,
                             MetaRep::Warming => warming += 1,
                             MetaRep::Full => full += 1,
                             _ => {}
@@ -1168,7 +1171,7 @@ impl Shared {
             futs_len += 1;
         }
         if accepted >= majority {
-            return if self.holds_local(key) == Some(epoch) { Ok(()) } else { Err(OwnershipError::Lost) };
+            return if self.holds_local(key) == Some(lease_epoch) { Ok(()) } else { Err(OwnershipError::Lost) };
         }
         let mut remaining = futs_len;
         while remaining > 0 && accepted + (acceptors - done) >= majority {
@@ -1190,18 +1193,13 @@ impl Shared {
                 Some(MetaRep::Accepted) => {
                     accepted += 1;
                     if accepted >= majority {
-                        if self.holds_local(key) == Some(epoch) {
+                        if self.holds_local(key) == Some(lease_epoch) {
                             return Ok(());
                         }
                         return Err(OwnershipError::Lost);
                     }
                 }
-                Some(MetaRep::Refused(promised)) => {
-                    refused += 1;
-                    if promised > epoch {
-                        return Err(OwnershipError::Lost);
-                    }
-                }
+                Some(MetaRep::Refused(_)) => refused += 1,
                 Some(MetaRep::Warming) => warming += 1,
                 Some(MetaRep::Full) => full += 1,
                 _ => {}
@@ -1237,11 +1235,9 @@ impl Shared {
             return Err(OwnershipError::Lost);
         }
         let _guard = self.meta_lock(key).lock().await;
-        if self.holds_local(key) != Some(epoch) {
-            return Err(OwnershipError::Lost);
-        }
-        let seq = self.next_meta_seq(key, epoch, 0);
-        self.put_value_quorum(key, epoch, &node, seq, value).await?;
+        let ballot_epoch = self.holds_ballot_local(key, epoch).ok_or(OwnershipError::Lost)?;
+        let seq = self.next_meta_seq(key, ballot_epoch, 0);
+        self.put_value_quorum(key, epoch, ballot_epoch, &node, seq, value).await?;
         Ok(seq)
     }
 
@@ -1266,16 +1262,17 @@ impl Shared {
         if self.holds_local(key) != Some(epoch) {
             return Err(OwnershipError::Lost);
         }
-        let (snap, max_promise) = self.inspect_quorum(key).await?;
-        if max_promise > epoch || self.holds_local(key) != Some(epoch) {
+        let (snap, _max_promise) = self.inspect_quorum(key).await?;
+        let ballot_epoch = self.holds_ballot_local(key, epoch).ok_or(OwnershipError::Lost)?;
+        if snap.epoch > ballot_epoch {
             return Err(OwnershipError::Lost);
         }
         if snap.value != expected {
             return Ok(LeaseCasOutcome::Mismatch(snap));
         }
-        let floor_seq = if snap.value_epoch == epoch { snap.value_seq } else { 0 };
-        let seq = self.next_meta_seq(key, epoch, floor_seq);
-        self.put_value_quorum(key, epoch, &node, seq, value).await?;
+        let floor_seq = if snap.value_epoch == ballot_epoch { snap.value_seq } else { 0 };
+        let seq = self.next_meta_seq(key, ballot_epoch, floor_seq);
+        self.put_value_quorum(key, epoch, ballot_epoch, &node, seq, value).await?;
         Ok(LeaseCasOutcome::Updated { epoch, seq })
     }
 
@@ -1298,10 +1295,8 @@ impl Shared {
         }
         let node = self.ballot_node()?;
         let _guard = self.meta_lock(key).lock().await;
-        if self.holds_local(key) != Some(epoch) {
-            return Err(OwnershipError::Lost);
-        }
-        let value_update = value.map(|bytes| (self.next_meta_seq(key, epoch, 0), bytes));
+        let ballot_epoch = self.holds_ballot_local(key, epoch).ok_or(OwnershipError::Lost)?;
+        let value_update = value.map(|bytes| (self.next_meta_seq(key, ballot_epoch, 0), bytes));
         let clamped_grace = grace.min(self.cfg.lease).min(MAX_LEASE);
 
         // Stop believing/renewing locally before releasing at acceptors.
@@ -1319,7 +1314,7 @@ impl Shared {
         let body = if acceptors > 1 || local != Some(&self.cfg.acceptors[0]) {
             Some(encode_meta_transfer(
                 key,
-                epoch,
+                ballot_epoch,
                 &node,
                 target_node,
                 clamped_grace,
@@ -1331,17 +1326,19 @@ impl Shared {
         let mut local_waiter: Option<MetaFuture<'_>> = None;
         for acceptor in 0..acceptors {
             if local == Some(&self.cfg.acceptors[acceptor]) {
-                match self.transfer_local_inline(key, epoch, &node, target_node, value_update.clone(), clamped_grace) {
+                match self.transfer_local_inline(
+                    key,
+                    ballot_epoch,
+                    &node,
+                    target_node,
+                    value_update.clone(),
+                    clamped_grace,
+                ) {
                     Ok(Ok(rep)) => {
                         done += 1;
                         match rep {
                             MetaRep::Accepted => accepted += 1,
-                            MetaRep::Refused(promised) => {
-                                refused += 1;
-                                if promised > epoch {
-                                    return Err(OwnershipError::Lost);
-                                }
-                            }
+                            MetaRep::Refused(_) => refused += 1,
                             MetaRep::Warming => warming += 1,
                             MetaRep::Full => full += 1,
                             _ => {}
@@ -1392,12 +1389,7 @@ impl Shared {
                         return Ok(());
                     }
                 }
-                Some(MetaRep::Refused(promised)) => {
-                    refused += 1;
-                    if promised > epoch {
-                        return Err(OwnershipError::Lost);
-                    }
-                }
+                Some(MetaRep::Refused(_)) => refused += 1,
                 Some(MetaRep::Warming) => warming += 1,
                 Some(MetaRep::Full) => full += 1,
                 _ => {}
