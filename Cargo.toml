@@ -6,6 +6,7 @@ members = [
     "crates/axon-cluster",
     "crates/axon-obs",
     "crates/axon-stream",
+    "crates/axon-repl",
     "crates/axon-testkit",
     "fuzz",
     "examples/rig",
@@ -28,6 +29,7 @@ axon-cluster = { path = "crates/axon-cluster", version = "0.1.1" }
 axon-net = { path = "crates/axon-net", version = "0.1.1" }
 axon-obs = { path = "crates/axon-obs", version = "0.1.1" }
 axon-stream = { path = "crates/axon-stream", version = "0.1.1" }
+axon-repl = { path = "crates/axon-repl", version = "0.1.1" }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
@@ -55,4 +57,7 @@ opt-level = 2
 # The simulations in axon-cluster's tests (the quota sim runs 50 nodes for a minute of virtual time) take minutes a seed
 # unoptimised; optimised, its whole suite runs faster than it did without the quota sim.
 [profile.test.package.axon-cluster]
+opt-level = 2
+
+[profile.test.package.axon-repl]
 opt-level = 2

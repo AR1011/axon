@@ -1,0 +1,167 @@
+//! Optional lease-fenced, pipelined quorum replication crate for Axon.
+//!
+//! Builds directly atop [`axon::files::Log`], [`axon_cluster::Cluster`], and [`axon_cluster::LeaseClient`]
+//! to provide a reusable replicated log and state machine ([`ReplGroup`]) supporting 1-node, 3-node (2-of-3),
+//! and 5-node (3-of-5) voter sets, pipelined sliding-window follower replication, safe failover, 1-RTT planned
+//! switchover, and single-member voter replacement.
+
+mod config;
+mod core;
+mod election;
+mod node;
+mod rpc;
+mod storage;
+mod wire;
+
+use std::sync::Arc;
+
+use axon::files::{Files, LogReader};
+use axon_cluster::{Cluster, LeaseClient};
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot, watch};
+
+pub use config::{BoxFuture, CommitReceipt, ReplConfig, ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
+pub use rpc::{PrimaryProtocol, PrimaryStatus, primary_endpoint_name};
+
+use node::{NodeCmd, start_node};
+
+/// Handle to a running replica in a lease-fenced quorum replication group.
+pub struct ReplGroup {
+    group: String,
+    node_id: u32,
+    cluster: Cluster,
+    endpoint_id: u64,
+    cmd_tx: mpsc::Sender<NodeCmd>,
+    role_rx: watch::Receiver<ReplRole>,
+    commit_rx: watch::Receiver<u64>,
+    reader: LogReader,
+    task: Option<tokio::task::JoinHandle<()>>,
+    watch_task: Option<tokio::task::JoinHandle<()>>,
+    writer_task: Option<tokio::task::JoinHandle<()>>,
+    left: bool,
+}
+
+impl ReplGroup {
+    /// Starts a replica for `cfg.group`, recovering local WAL state and joining the replication group.
+    pub async fn start<A: ReplicatedApp>(
+        cluster: &Cluster,
+        leases: &LeaseClient,
+        files: Arc<dyn Files>,
+        cfg: ReplConfig,
+        app: A,
+    ) -> Result<Self, ReplError> {
+        let group = cfg.group.clone();
+        let node_id = cfg.node_id;
+        let started = start_node(cluster, leases, files, cfg, app).await?;
+        Ok(Self {
+            group,
+            node_id,
+            cluster: cluster.clone(),
+            endpoint_id: started.endpoint_id,
+            cmd_tx: started.cmd_tx,
+            role_rx: started.role_rx,
+            commit_rx: started.commit_rx,
+            reader: started.reader,
+            task: Some(started.task),
+            watch_task: Some(started.watch_task),
+            writer_task: Some(started.writer_task),
+            left: false,
+        })
+    }
+
+    /// Name of the replication group.
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// Local voter node id.
+    pub fn node_id(&self) -> u32 {
+        self.node_id
+    }
+
+    /// Proposes `payload` under the caller's expected primary `epoch`, resolving once durably
+    /// committed by a voter quorum and applied locally via [`ReplicatedApp::apply_committed`].
+    pub async fn propose(&self, epoch: u64, payload: Bytes) -> Result<CommitReceipt, ReplError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::Propose { epoch, payload, reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)?
+    }
+
+    /// Watch receiver reporting the replica's current [`ReplRole`].
+    pub fn role(&self) -> watch::Receiver<ReplRole> {
+        self.role_rx.clone()
+    }
+
+    /// Watch receiver reporting the highest durably committed and applied log sequence number.
+    pub fn commit_index(&self) -> watch::Receiver<u64> {
+        self.commit_rx.clone()
+    }
+
+    /// Concurrent durable [`LogReader`] backed by this replica's WAL.
+    pub fn log_reader(&self) -> LogReader {
+        self.reader.clone()
+    }
+
+    /// Returns the current consensus-committed voter list observed by this replica.
+    pub async fn voters(&self) -> Result<Vec<Voter>, ReplError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::Voters { reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)
+    }
+
+    /// Performs a planned 1-RTT switchover to `target` (or the most caught-up reachable voter when `None`),
+    /// returning the new primary's `node_id`.
+    pub async fn switchover(&self, target: Option<u32>) -> Result<u32, ReplError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::Switchover { target, reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)?
+    }
+
+    /// Catches up `new` as a non-voting learner and then atomically swaps `old` for `new` via
+    /// lease compare-and-set.
+    pub async fn replace_voter(&self, old: u32, new: Voter) -> Result<(), ReplError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::ReplaceVoter { old, new, reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)?
+    }
+
+    /// Cleanly hands off leadership (if primary and another voter is reachable) and shuts down this replica,
+    /// returning the successor primary's `node_id` if known.
+    pub async fn leave(mut self) -> Result<Option<u32>, ReplError> {
+        self.left = true;
+        let (reply, rx) = oneshot::channel();
+        let res = if self.cmd_tx.send(NodeCmd::Leave { reply }).await.is_ok() {
+            rx.await.unwrap_or(Ok(None))
+        } else {
+            Ok(None)
+        };
+        self.cluster.unserve(self.endpoint_id);
+        if let Some(t) = self.watch_task.take() {
+            t.abort();
+        }
+        if let Some(t) = self.task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.writer_task.take() {
+            let _ = t.await;
+        }
+        res
+    }
+}
+
+impl Drop for ReplGroup {
+    fn drop(&mut self) {
+        if !self.left {
+            self.cluster.unserve(self.endpoint_id);
+            if let Some(t) = self.watch_task.take() {
+                t.abort();
+            }
+            if let Some(t) = self.task.take() {
+                t.abort();
+            }
+            if let Some(t) = self.writer_task.take() {
+                t.abort();
+            }
+        }
+    }
+}

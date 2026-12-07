@@ -1,0 +1,31 @@
+[package]
+name = "axon-repl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# Its tests need axon-testkit by path, which crates.io strips, so they cannot build from the package.
+exclude = ["tests/"]
+description = "Optional lease-fenced pipelined quorum replication crate for axon"
+keywords = ["replication", "consensus", "raft", "distributed", "axon"]
+categories = ["concurrency", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+axon = { workspace = true, features = ["system"] }
+axon-cluster = { workspace = true }
+axon-net = { workspace = true }
+bytes = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axon-testkit = { path = "../axon-testkit" }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util", "net", "io-util"] }
+
+[lints]
+workspace = true

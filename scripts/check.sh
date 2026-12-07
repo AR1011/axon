@@ -58,13 +58,13 @@ no_test_util() {
     # testkit needs tokio's test-util, and a --workspace build unifies it into every crate; the graph of every other
     # published crate must not pull it in.
     local tree
-    tree=$(cargo tree -p axon-actors -p axon-net -p axon-cluster -p axon-stream -p axon-obs --all-features -e normal,features -i tokio)
+    tree=$(cargo tree -p axon-actors -p axon-net -p axon-cluster -p axon-stream -p axon-repl -p axon-obs --all-features -e normal,features -i tokio)
     ! grep test-util <<<"$tree"
 }
 
 cores() {
     # The relay, seed, lease and quota state machines have no clock or runtime of their own; the simulations drive them.
-    ! grep -n 'Instant::now\|SystemTime::now\|tokio::' crates/axon-stream/src/core.rs crates/axon-cluster/src/seed/core.rs crates/axon-cluster/src/paxos/core.rs crates/axon-cluster/src/quota/core.rs
+    ! grep -n 'Instant::now\|SystemTime::now\|tokio::' crates/axon-stream/src/core.rs crates/axon-cluster/src/seed/core.rs crates/axon-cluster/src/paxos/core.rs crates/axon-cluster/src/quota/core.rs crates/axon-repl/src/core.rs
 }
 
 faults() {
@@ -101,7 +101,7 @@ timing() {
     local pairs fields structs
     pairs=$(awk '/^pub struct ([A-Za-z]*(Config|Timings)|Backoff)[ <{]/ { s = $3; sub(/[<{].*/, "", s); next } /^}/ { s = "" }
         s && /^    pub [a-z_]+: (Option<Duration>|Duration|Backoff),/ { sub(/^    pub /, ""); sub(/:.*/, ""); print s, $0 }' \
-        $(find crates/axon/src crates/axon-net/src crates/axon-cluster/src crates/axon-stream/src crates/axon-obs/src -name '*.rs'))
+        $(find crates/axon/src crates/axon-net/src crates/axon-cluster/src crates/axon-stream/src crates/axon-repl/src crates/axon-obs/src -name '*.rs'))
     fields=$(echo "$pairs" | cut -d' ' -f2 | sort -u | paste -sd'|' -)
     # A bare Config literal is an app's own; axon-net's is taken only by its path, as in a `..Config::new(..)` update.
     structs=$( (echo "$pairs" | cut -d' ' -f1 | grep -vx Config; echo '(axon_)?net::Config') | sort -u | paste -sd'|' -)
