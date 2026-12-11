@@ -74,6 +74,7 @@ axon
     log.append(key, epoch, body)? -> Appended { lsn, at: Address { epoch, seq } } | append_at(key, at, body)? (Gap { have } unless the next) ; never waits, durable once log.durable() reaches lsn
     log.fence(key, epoch)? -> (Lsn, epochs)   refuses Fenced { fence } at or below the key's fence, so one epoch fences once ; append refuses an epoch below it
     log.checkpoint(key, through, state)? | trim(key, through)? | remove(key)?   records at or before through go ; segments with nothing live are removed, a mostly dead old one copied forward
+    log.skip_to(key, through)?   a trim that may pass the last record, or start a key: the next of through.epoch is through.seq + 1 ; a replica that took a snapshot
     log.take_write(now_ms) -> Option<FileFuture<()>>   in on_turn_end: one write out at a time, of everything queued, run in cx.submit_future under catch_panic ; log.written(result) -> Lsn the new durable ; a failed one sets failing() and goes again
     log.read(key, from, max_bytes) -> FileFuture<Vec<Entry::{Checkpoint, Record}>> durable only ; key(k) keys(from, limit) -> KeyInfo ; pinning(n) the keys holding the oldest segments ; writing_since() ; stats() -> LogStats
     LogError::{TooLarge, Behind (max_unwritten_bytes), Full (max_bytes), Keys, Fenced { fence }, Gap { have }}   a refusal changes nothing

@@ -62,6 +62,7 @@ log.append(key, epoch, body) -> Result<Appended { lsn, at: Address { epoch, seq 
 log.append_at(key, at, body) -> Result<Lsn, LogError>          a replica's write: Gap { have } unless at.seq is the next
 log.fence(key, epoch) -> Result<(Lsn, Vec<(epoch, length)>), LogError>
 log.checkpoint(key, through, state) / trim(key, through) / remove(key) -> Result<Lsn, LogError>
+log.skip_to(key, through) -> Result<Lsn, LogError>             a trim frame past the last record: a replica's snapshot
 log.take_write(now_ms) -> Option<FileFuture<()>> ; log.written(io::Result<()>) -> Lsn (the new durable())
 log.durable() ; failing() ; writing_since() ; key(key) ; keys(from, limit) ; read(key, from, max_bytes) ; pinning(limit)
 log.stats() -> LogStats

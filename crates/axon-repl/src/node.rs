@@ -21,9 +21,10 @@ use crate::config::{CommitReceipt, ReplConfig, ReplError, ReplRole, ReplicatedAp
 use crate::core::Core;
 use crate::election::Stage1Outcome;
 use crate::rpc::{PrimaryPublication, lease_key, peer_endpoint_name};
-use crate::storage::{WalEntries, WalHandle, WalNotify, open_wal};
+use crate::storage::{WalEntries, WalHandle, WalNotify, WalSyncFuture, open_wal};
 use crate::wire::{
-    EntryKind, LogEntry, PeerRequest, PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_request, decode_voter_config,
+    ENTRY_BODY_HEADER, EntryKind, LogEntry, PeerRequest, PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_request,
+    decode_voter_config,
 };
 
 const CMD_CHANNEL_CAP: usize = 512;
@@ -42,6 +43,27 @@ pub(crate) enum NodeCmd {
     ReplaceVoter { old: u32, new: Voter, reply: oneshot::Sender<Result<(), ReplError>> },
     Leave { reply: oneshot::Sender<Result<Option<u32>, ReplError>> },
     Voters { reply: oneshot::Sender<Vec<Voter>> },
+    CompactLog { through_seq: u64, reply: oneshot::Sender<Result<u64, ReplError>> },
+}
+
+/// Raises a published value to `v`, the atomic before the watch, so a woken watcher reads it; returns the new value.
+fn raise(atomic: &AtomicU64, tx: &watch::Sender<u64>, v: u64) -> u64 {
+    let v = atomic.fetch_max(v, Ordering::AcqRel).max(v);
+    tx.send_if_modified(|cur| {
+        let raised = *cur < v;
+        if raised {
+            *cur = v;
+        }
+        raised
+    });
+    v
+}
+
+/// Who waits for a log floor to be durable.
+pub(crate) enum FloorReply {
+    Caller(oneshot::Sender<Result<u64, ReplError>>),
+    /// A primary's `InstallSnapshot`, answered with the floor.
+    Peer(Option<Reply>),
 }
 
 pub(crate) enum InternalEvent {
@@ -53,6 +75,7 @@ pub(crate) enum InternalEvent {
     FollowerWalDurable { epoch: u64, match_seq: u64, leader_commit: u64 },
     TransferSent { result: Result<(), String> },
     VoterCasDone { epoch: u64, next_voters: VoterConfig, old_id: u32, result: Result<LeaseCasOutcome, OwnershipError> },
+    FloorDurable { floor: u64, result: Result<(), ReplError>, reply: FloorReply },
 }
 
 enum ProposalReply {
@@ -255,6 +278,8 @@ pub(crate) struct StartedNode {
     pub role_rx: watch::Receiver<ReplRole>,
     pub commit_rx: watch::Receiver<u64>,
     pub commit_atomic: Arc<AtomicU64>,
+    pub log_floor_rx: watch::Receiver<u64>,
+    pub log_floor_atomic: Arc<AtomicU64>,
     pub reader: LogReader,
     pub endpoint_id: u64,
     pub task: tokio::task::JoinHandle<()>,
@@ -303,6 +328,8 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
 
     let (role_tx, role_rx) = watch::channel(core.role());
     let (commit_tx, commit_rx) = watch::channel(core.commit_index());
+    let (log_floor_tx, log_floor_rx) = watch::channel(core.log_floor());
+    let log_floor_atomic = Arc::new(AtomicU64::new(core.log_floor()));
 
     let rpc_tx = evt_tx.clone();
     let endpoint_name = peer_endpoint_name(&cfg.group);
@@ -351,6 +378,8 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         role_tx,
         commit_tx,
         commit_atomic: commit_atomic.clone(),
+        log_floor_tx,
+        log_floor_atomic: log_floor_atomic.clone(),
         current_epoch_atomic,
         evt_tx,
         peer_endpoint,
@@ -382,6 +411,8 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         role_rx,
         commit_rx,
         commit_atomic,
+        log_floor_rx,
+        log_floor_atomic,
         reader,
         endpoint_id,
         task,
@@ -419,6 +450,9 @@ struct Coordinator<A: ReplicatedApp> {
     role_tx: watch::Sender<ReplRole>,
     commit_tx: watch::Sender<u64>,
     commit_atomic: Arc<AtomicU64>,
+    log_floor_tx: watch::Sender<u64>,
+    /// The log floor durable in the WAL; the core's may be ahead while its write is out.
+    log_floor_atomic: Arc<AtomicU64>,
     current_epoch_atomic: Arc<AtomicU64>,
     evt_tx: mpsc::Sender<InternalEvent>,
     peer_endpoint: Arc<str>,
@@ -553,16 +587,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
             }
         }
-        let final_applied = self.core.applied_index();
-        self.commit_atomic.store(final_applied, Ordering::Release);
-        let _ = self.commit_tx.send_if_modified(|cur| {
-            if *cur < final_applied {
-                *cur = final_applied;
-                true
-            } else {
-                false
-            }
-        });
+        let final_applied = self.publish_applied();
 
         while let Some(&(seq, _)) = self.pending_proposals.front() {
             if seq > final_applied {
@@ -588,6 +613,50 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
 
         self.trim_entry_ring();
+    }
+
+    /// Publishes the applied index as the commit index, and returns it.
+    fn publish_applied(&self) -> u64 {
+        raise(&self.commit_atomic, &self.commit_tx, self.core.applied_index())
+    }
+
+    /// Compacts the log through `through_seq`, answering once the new floor is durable.
+    async fn compact_log(&mut self, through_seq: u64, reply: oneshot::Sender<Result<u64, ReplError>>) {
+        self.apply_newly_committed().await;
+        let durable = self.log_floor_atomic.load(Ordering::Acquire);
+        if through_seq <= durable {
+            let _ = reply.send(Ok(durable));
+            return;
+        }
+        let mut permits = match self.wal.reserve(1) {
+            Ok(permits) => permits,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        let hard = match self.core.compact_to(through_seq) {
+            Ok(Some(hard)) => hard,
+            // At or below a floor whose write failed or is still out: write it again.
+            Ok(None) => self.core.hard_state(),
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return;
+            }
+        };
+        let sync = permits.floor(hard);
+        self.entry_ring.trim_up_to(hard.snapshot_seq);
+        self.await_floor(sync, hard.snapshot_seq, FloorReply::Caller(reply));
+    }
+
+    /// Hands the floor's write to a task that reports it as [`InternalEvent::FloorDurable`]: the coordinator does not
+    /// wait on the WAL writer, which may be waiting on the coordinator's event queue.
+    fn await_floor(&self, sync: WalSyncFuture, floor: u64, reply: FloorReply) {
+        let evt_tx = self.evt_tx.clone();
+        tokio::spawn(async move {
+            let result = sync.wait_durable().await.map(drop);
+            let _ = evt_tx.send(InternalEvent::FloorDurable { floor, result, reply }).await;
+        });
     }
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<NodeCmd>, mut evt_rx: mpsc::Receiver<InternalEvent>) {
@@ -744,6 +813,15 @@ impl<A: ReplicatedApp> Coordinator<A> {
         Ok(())
     }
 
+    /// Refuses a payload larger than a WAL record takes, which the log would refuse and leave a gap.
+    fn check_payload(&self, len: usize) -> Result<(), ReplError> {
+        let max = self.wal.max_payload();
+        if len > max {
+            return Err(ReplError::Storage(format!("payload of {len} bytes over the WAL's largest, {max}")));
+        }
+        Ok(())
+    }
+
     fn flush_propose_wal(
         &mut self,
         batch_epoch: u64,
@@ -764,15 +842,16 @@ impl<A: ReplicatedApp> Coordinator<A> {
             data.put_u64_le(entry.epoch);
             data.put_u8(entry.kind as u8);
             data.put_slice(&entry.payload);
-            lens.push((9 + entry.payload.len()) as u32);
+            lens.push((ENTRY_BODY_HEADER + entry.payload.len()) as u32);
         }
-        let entries = WalEntries::PreEncoded { start_seq: batch_start_seq, lens, data: data.freeze() };
-        match self.wal.enqueue_notify(
-            None,
-            None,
-            entries,
-            WalNotify::Primary { epoch: batch_epoch, seq: batch_last_seq },
-        ) {
+        // Refused here, not by the log: no peer has the entries yet, so they can still go.
+        let enqueued = if self.wal.has_room(entry_count, data.len()) {
+            let entries = WalEntries::PreEncoded { start_seq: batch_start_seq, lens, data: data.freeze() };
+            self.wal.enqueue_notify(None, None, entries, WalNotify::Primary { epoch: batch_epoch, seq: batch_last_seq })
+        } else {
+            Err(ReplError::Storage(format!("WAL over wal_max_bytes ({}): compact the log", self.cfg.wal_max_bytes)))
+        };
+        match enqueued {
             Ok(()) => {
                 // Replicate to followers in parallel with local WAL durability.
                 self.drive_all_peers(false);
@@ -816,13 +895,13 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         batch_last_seq = 0;
                         batch_wire_bytes = 0;
                     }
-                    if let Err(err) = self.check_propose_ready() {
+                    if let Err(err) = self.check_propose_ready().and_then(|()| self.check_payload(payload.len())) {
                         let _ = reply.send(Err(err));
                     } else {
                         match self.core.propose_local(epoch, payload) {
                             Ok(entry) => {
                                 let seq = entry.seq;
-                                let rec_len = 9 + entry.payload.len();
+                                let rec_len = ENTRY_BODY_HEADER + entry.payload.len();
                                 // Store solely in EntryRing (no Bytes::clone promotion).
                                 self.entry_ring.push(entry);
                                 if batch_entries == 0 {
@@ -859,7 +938,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                             batch_last_seq = 0;
                             batch_wire_bytes = 0;
                         }
-                        if let Err(err) = self.check_propose_ready() {
+                        let ready = self
+                            .check_propose_ready()
+                            .and_then(|()| payloads.iter().try_for_each(|payload| self.check_payload(payload.len())));
+                        if let Err(err) = ready {
                             let _ = reply.send(Err(err));
                         } else {
                             let count = payloads.len();
@@ -873,7 +955,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                                             start_seq = entry.seq;
                                         }
                                         end_seq = entry.seq;
-                                        let rec_len = 9 + entry.payload.len();
+                                        let rec_len = ENTRY_BODY_HEADER + entry.payload.len();
                                         self.entry_ring.push(entry);
                                         if batch_entries == 0 {
                                             batch_epoch = epoch;
@@ -915,7 +997,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         batch_last_seq = 0;
                         batch_wire_bytes = 0;
                     }
-                    self.handle_non_propose_cmd(other);
+                    self.handle_non_propose_cmd(other).await;
                     if self.stopping {
                         return;
                     }
@@ -935,7 +1017,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
     }
 
-    fn handle_non_propose_cmd(&mut self, cmd: NodeCmd) {
+    async fn handle_non_propose_cmd(&mut self, cmd: NodeCmd) {
         match cmd {
             NodeCmd::Switchover { target, reply } => self.begin_switchover(target, reply),
             NodeCmd::ReplaceVoter { old, new, reply } => self.begin_replace_voter(old, new, reply),
@@ -966,6 +1048,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
             NodeCmd::Voters { reply } => {
                 let _ = reply.send(self.core.voters().voters.clone());
             }
+            NodeCmd::CompactLog { through_seq, reply } => self.compact_log(through_seq, reply).await,
             NodeCmd::Propose { .. } | NodeCmd::ProposeBatch { .. } => unreachable!(),
         }
     }

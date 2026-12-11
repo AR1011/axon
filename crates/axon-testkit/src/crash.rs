@@ -1,9 +1,40 @@
 //! What a crash inside a write can leave on disk, every case of it, for a store's tests over `MemoryFiles`: write,
 //! crash at each point, open what is left, and check that what the store confirmed before reads back.
 
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use axon::files::{FileFuture, FileOp, Files, MemoryFiles};
+
+/// Memory files that keep every op applied to them: [`take`](Self::take) the ops of a write to crash inside it.
+#[derive(Clone, Default)]
+pub struct RecordingFiles {
+    pub inner: MemoryFiles,
+    ops: Arc<Mutex<Vec<FileOp>>>,
+}
+
+impl RecordingFiles {
+    /// The ops applied since the last take.
+    pub fn take(&self) -> Vec<FileOp> {
+        std::mem::take(&mut *self.ops.lock().expect("ops"))
+    }
+}
+
+impl Files for RecordingFiles {
+    fn list(&self) -> FileFuture<Vec<(String, u64)>> {
+        self.inner.list()
+    }
+    fn read(&self, name: &str) -> FileFuture<Vec<u8>> {
+        self.inner.read(name)
+    }
+    fn read_range(&self, name: &str, offset: u64, len: usize) -> FileFuture<Vec<u8>> {
+        self.inner.read_range(name, offset, len)
+    }
+    fn apply(&self, ops: Vec<FileOp>) -> FileFuture<()> {
+        self.ops.lock().expect("ops").extend(ops.iter().cloned());
+        self.inner.apply(ops)
+    }
+}
 
 /// How many ends [`crashed`] tells apart for a write of `ops`, one for each `n` below it (saturating at `u64::MAX`,
 /// where a test draws `n` rather than going through them).

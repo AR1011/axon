@@ -22,7 +22,9 @@ use axon_cluster::{Cluster, LeaseClient};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 
-pub use config::{BoxFuture, CommitReceipt, ReplConfig, ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
+pub use config::{
+    BoxFuture, CommitReceipt, MIN_WAL_SEGMENT_BYTES, ReplConfig, ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig,
+};
 pub use rpc::{PrimaryProtocol, PrimaryStatus, primary_endpoint_name};
 
 use node::{NodeCmd, start_node};
@@ -37,6 +39,8 @@ pub struct ReplGroup {
     role_rx: watch::Receiver<ReplRole>,
     commit_rx: watch::Receiver<u64>,
     commit_atomic: Arc<AtomicU64>,
+    log_floor_rx: watch::Receiver<u64>,
+    log_floor_atomic: Arc<AtomicU64>,
     reader: LogReader,
     task: Option<tokio::task::JoinHandle<()>>,
     watch_task: Option<tokio::task::JoinHandle<()>>,
@@ -77,6 +81,8 @@ impl ReplGroup {
             role_rx: started.role_rx,
             commit_rx: started.commit_rx,
             commit_atomic: started.commit_atomic,
+            log_floor_rx: started.log_floor_rx,
+            log_floor_atomic: started.log_floor_atomic,
             reader: started.reader,
             task: Some(started.task),
             watch_task: Some(started.watch_task),
@@ -107,6 +113,13 @@ impl ReplGroup {
     #[inline]
     pub fn current_commit_index(&self) -> u64 {
         self.commit_atomic.load(Ordering::Acquire)
+    }
+
+    /// Returns the durable log floor via a lock-free atomic load: the WAL holds the entries after it, and a restart
+    /// applies those again.
+    #[inline]
+    pub fn current_log_floor(&self) -> u64 {
+        self.log_floor_atomic.load(Ordering::Acquire)
     }
 
     /// Returns `true` when this replica currently holds primary leadership.
@@ -158,6 +171,24 @@ impl ReplGroup {
     /// Watch receiver reporting the highest durably committed and applied log sequence number.
     pub fn commit_index(&self) -> watch::Receiver<u64> {
         self.commit_rx.clone()
+    }
+
+    /// Watch receiver reporting the durable log floor.
+    pub fn log_floor(&self) -> watch::Receiver<u64> {
+        self.log_floor_rx.clone()
+    }
+
+    /// Compacts this replica's log through `through_seq`, once the application has durably persisted its state through
+    /// there: the entries up to it leave the WAL, and a restart applies only those after it. Works on a primary and a
+    /// follower alike, each for its own log.
+    ///
+    /// Returns the durable floor, at least `through_seq`; at or below the floor it changes nothing.
+    /// [`ReplError::NotApplied`] past the entries applied here. A follower that needs compacted entries is sent an
+    /// `InstallSnapshot`, which [`ReplicatedApp::bootstrap_snapshot`] serves.
+    pub async fn compact_log(&self, through_seq: u64) -> Result<u64, ReplError> {
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx.send(NodeCmd::CompactLog { through_seq, reply }).await.map_err(|_| ReplError::Closed)?;
+        rx.await.map_err(|_| ReplError::Closed)?
     }
 
     /// Concurrent durable [`LogReader`] backed by this replica's WAL.

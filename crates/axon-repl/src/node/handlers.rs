@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axon_cluster::{ClusterError, LeaseCasOutcome, LeaseSnapshot, OwnershipError, Reply};
@@ -7,18 +8,19 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::config::{ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
-use crate::core::{AppendHandleResult, AppendRespOutcome, SendPlan};
+use crate::core::{AppendHandleResult, AppendRespOutcome, InstalledSnapshot, SendPlan};
 use crate::election::{Stage1Outcome, Stage1Params, Stage2Params, run_stage1, run_stage2};
 use crate::rpc::{PrimaryPublication, send_raw_peer_request};
 use crate::storage::{WalEntries, WalNotify};
 use crate::wire::{
-    AppendReq, AppendResp, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse, SwitchoverReq,
-    SwitchoverResp, decode_voter_config, encode_append_raw, encode_request, encode_response, encode_voter_config,
+    AppendReq, AppendResp, ENTRY_BODY_HEADER, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse,
+    SwitchoverReq, SwitchoverResp, decode_voter_config, encode_append_raw, encode_request, encode_response,
+    encode_voter_config,
 };
 
 use super::{
-    COLD_WAL_ENTRIES_PER_BATCH, Coordinator, InternalEvent, MAX_ENTRIES_PER_BATCH, MAX_EVENT_DRAIN, PendingPeerRpc,
-    PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
+    COLD_WAL_ENTRIES_PER_BATCH, Coordinator, FloorReply, InternalEvent, MAX_ENTRIES_PER_BATCH, MAX_EVENT_DRAIN,
+    PendingPeerRpc, PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
 };
 
 type SharedAppendCache = Option<(u64, u64, u64, u64, u64, u64, Bytes)>;
@@ -293,6 +295,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     }
                     self.handle_voter_cas_done(epoch, next_voters, old_id, result).await;
                 }
+                InternalEvent::FloorDurable { floor, result, reply } => self.handle_floor_durable(floor, result, reply),
             }
 
             if self.stopping {
@@ -503,7 +506,17 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     let _ = r.send(resp_bytes);
                 }
             }
-            PeerRequest::Append(append_req) => {
+            PeerRequest::Append(mut append_req) => {
+                // Entries the WAL has no room for are not taken, nor answered: the log would refuse them and leave a
+                // gap. The primary sends them again on a heartbeat, and the other voters go on.
+                let body_bytes = append_req.entries.iter().map(|e| ENTRY_BODY_HEADER + e.payload.len()).sum::<usize>();
+                let reply = if append_req.entries.is_empty() || self.wal.has_room(append_req.entries.len(), body_bytes)
+                {
+                    reply
+                } else {
+                    append_req.entries.clear();
+                    None
+                };
                 let primary_id = append_req.primary_id;
                 let req_epoch = append_req.epoch;
                 match self.core.handle_append(append_req) {
@@ -610,56 +623,87 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
             PeerRequest::InstallSnapshot(snap) => {
                 if snap.epoch < self.core.current_epoch() {
-                    if let Some(r) = reply {
-                        let resp = PeerResponse::InstallSnapshot(InstallSnapshotResp {
-                            follower_id: self.cfg.node_id,
-                            epoch: self.core.current_epoch(),
-                            installed_seq: 0,
-                            ok: false,
-                        });
-                        let _ = r.send(encode_response(&resp));
-                    }
+                    self.reply_install(reply, None);
                     return;
                 }
                 if snap.epoch > self.core.current_epoch() {
                     self.clear_primary_resources(ReplError::Fenced);
-                    let _ = self.core.step_down(Some(snap.epoch), Some(snap.primary_id));
+                    if let Some(hard) = self.core.step_down(Some(snap.epoch), Some(snap.primary_id)) {
+                        let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
+                    }
                     self.sync_epoch_atomic();
                     self.publish_role();
                 }
+                self.install_snapshot(&snap, reply).await;
+                // A bootstrap may take longer than the election silence.
                 self.last_primary_contact = Instant::now();
                 self.reset_election_deadline();
-                let res = self.app.bootstrap_snapshot(&snap.primary_name).await;
-                let (ok, installed_seq) = match res {
-                    Ok(seq) if seq > 0 => {
-                        if let Some(hard) = self.core.install_snapshot(seq, snap.snapshot_epoch)
-                            && let Ok(sync) = self.wal.enqueue_sync(Some(hard), None, WalEntries::Empty)
-                        {
-                            let _ = sync.wait_durable().await;
-                        }
-                        self.entry_ring.trim_up_to(seq);
-                        let _ = self.commit_tx.send_if_modified(|cur| {
-                            if *cur < seq {
-                                *cur = seq;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                        (true, seq)
-                    }
-                    _ => (false, 0),
-                };
-                if let Some(r) = reply {
-                    let resp = PeerResponse::InstallSnapshot(InstallSnapshotResp {
-                        follower_id: self.cfg.node_id,
-                        epoch: self.core.current_epoch(),
-                        installed_seq,
-                        ok,
-                    });
-                    let _ = r.send(encode_response(&resp));
-                }
             }
+        }
+    }
+
+    fn reply_install(&self, reply: Option<Reply>, installed_seq: Option<u64>) {
+        if let Some(r) = reply {
+            let resp = PeerResponse::InstallSnapshot(InstallSnapshotResp {
+                follower_id: self.cfg.node_id,
+                epoch: self.core.current_epoch(),
+                installed_seq: installed_seq.unwrap_or(0),
+                ok: installed_seq.is_some(),
+            });
+            let _ = r.send(encode_response(&resp));
+        }
+    }
+
+    /// Takes the primary's log floor, bootstrapping the application only when the log lacks the entry at it. Answers
+    /// with the new floor once it is durable, or `ok: false` with nothing changed but what the application did.
+    async fn install_snapshot(&mut self, snap: &InstallSnapshotReq, reply: Option<Reply>) {
+        let durable_floor = self.log_floor_atomic.load(Ordering::Acquire);
+        if snap.snapshot_seq <= durable_floor {
+            self.reply_install(reply, Some(durable_floor));
+            return;
+        }
+        if snap.snapshot_seq <= self.core.local_durable_seq()
+            && self.core.epoch_at(snap.snapshot_seq) == Some(snap.snapshot_epoch)
+        {
+            // The log holds the entry at the floor, so it is the primary's up to there.
+            self.reply_install(reply, Some(snap.snapshot_seq));
+            return;
+        }
+        let Ok(mut permits) = self.wal.reserve(2) else {
+            self.reply_install(reply, None);
+            return;
+        };
+        let installed = if self.core.log_floor() >= snap.snapshot_seq {
+            // Installed before, and its write failed or is still out: write it again.
+            Some(InstalledSnapshot { hard: self.core.hard_state(), truncate: false })
+        } else {
+            match self.app.bootstrap_snapshot(&snap.primary_name).await {
+                Ok(applied) => self.core.install_snapshot(snap.snapshot_seq, snap.snapshot_epoch, applied),
+                Err(_) => None,
+            }
+        };
+        let Some(installed) = installed else {
+            self.reply_install(reply, None);
+            return;
+        };
+        let floor = installed.hard.snapshot_seq;
+        if installed.truncate {
+            permits.truncate_after(floor);
+            self.entry_ring.truncate_after(floor);
+        }
+        let sync = permits.floor(installed.hard);
+        self.entry_ring.trim_up_to(self.core.applied_index());
+        self.publish_applied();
+        self.await_floor(sync, floor, FloorReply::Peer(reply));
+    }
+
+    fn handle_floor_durable(&mut self, floor: u64, result: Result<(), ReplError>, reply: FloorReply) {
+        let result = result.map(|()| super::raise(&self.log_floor_atomic, &self.log_floor_tx, floor));
+        match reply {
+            FloorReply::Caller(tx) => {
+                let _ = tx.send(result);
+            }
+            FloorReply::Peer(reply) => self.reply_install(reply, result.ok()),
         }
     }
 
@@ -781,6 +825,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                                     .read_entries(start_seq, end_seq, max_batch_bytes)
                                     .await
                                     .map_err(|_| ClusterError::Closed)?;
+                                // Compacted since it was planned: fail it, and the next plan sends a snapshot.
+                                if entries.first().is_none_or(|e| e.seq != start_seq) {
+                                    return Err(ClusterError::Closed);
+                                }
                                 let req = PeerRequest::Append(AppendReq {
                                     epoch,
                                     primary_id,
@@ -816,7 +864,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         }),
                     });
                 }
-                SendPlan::NeedSnapshot { epoch, snapshot_seq, snapshot_epoch } => {
+                SendPlan::NeedSnapshot { req_id, epoch, snapshot_seq, snapshot_epoch } => {
                     let req = PeerRequest::InstallSnapshot(InstallSnapshotReq {
                         epoch,
                         primary_id: self.cfg.node_id,
@@ -825,11 +873,13 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         snapshot_epoch,
                     });
                     let body = encode_request(&req);
+                    // The follower answers once its application has fetched the snapshot.
+                    let timeout = rpc_timeout.max(self.cfg.grace);
                     self.in_flight_rpcs.push(PendingPeerRpc {
                         peer_id,
-                        req_id: 0,
+                        req_id,
                         fut: Box::pin(async move {
-                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, timeout).await
                         }),
                     });
                     break;
@@ -891,11 +941,13 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         }
                         self.publish_role();
                         self.reset_election_deadline();
-                    } else if resp.ok && resp.installed_seq > 0 {
-                        if self.core.on_snapshot_installed(peer_id, resp.installed_seq).is_some() {
+                    } else {
+                        let installed = resp.ok.then_some(resp.installed_seq);
+                        if self.core.on_snapshot_resp(peer_id, req_id, installed).is_some() {
                             need_apply = true;
                         }
-                        if !need_drive_all && !drive_peers[..drive_count].contains(&peer_id) {
+                        // After a failure the next snapshot waits for a heartbeat tick.
+                        if resp.ok && !need_drive_all && !drive_peers[..drive_count].contains(&peer_id) {
                             if drive_count < drive_peers.len() {
                                 drive_peers[drive_count] = peer_id;
                                 drive_count += 1;

@@ -1,7 +1,8 @@
 //! Deterministic `axon_testkit::World` simulations for `axon-repl`:
 //! 3-node (2-of-3) and 5-node (3-of-5) groups under virtual clocks, asymmetric partitions,
 //! message drops and delays, `Crash::Process` and `Crash::Machine` (torn WAL writes),
-//! planned 1-RTT switchover, and single-member voter replacement.
+//! planned 1-RTT switchover, single-member voter replacement, and log compaction with restarts, failover and a
+//! snapshot for a follower that fell below the floor.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use std::time::Duration;
 use axon::ActorSystem;
 use axon_cluster::{Cluster, ClusterConfig, MemoryDiscovery, PaxosConfig, PaxosLeases};
 use axon_net::SharedSecret;
-use axon_repl::{CommitReceipt, ReplConfig, ReplGroup, ReplRole, ReplicatedApp, Voter};
+use axon_repl::{BoxFuture, CommitReceipt, ReplConfig, ReplGroup, ReplRole, ReplicatedApp, Voter};
 use axon_testkit::world::{Crash, Host, Wire, World, WorldConfig};
 use axon_testkit::{check_seeds, seeds};
 use bytes::Bytes;
@@ -20,6 +21,8 @@ const SECRET: &str = "axon-repl-world-simulation-secret";
 #[derive(Clone, Default)]
 struct SimApp {
     applied: Arc<Mutex<Vec<(u64, u64, Bytes)>>>,
+    /// Every node's state by name, which a snapshot copies; empty in the tests that take none.
+    nodes: Arc<Mutex<BTreeMap<String, SimApp>>>,
 }
 
 impl SimApp {
@@ -30,7 +33,22 @@ impl SimApp {
 
 impl ReplicatedApp for SimApp {
     fn apply_committed(&mut self, epoch: u64, seq: u64, payload: &[u8]) {
-        self.applied.lock().unwrap().push((epoch, seq, Bytes::copy_from_slice(payload)));
+        let mut applied = self.applied.lock().unwrap();
+        // State kept across a restart sees the entries above the log floor again.
+        if applied.last().is_none_or(|(_, last, _)| *last < seq) {
+            applied.push((epoch, seq, Bytes::copy_from_slice(payload)));
+        }
+    }
+
+    fn bootstrap_snapshot(&mut self, primary: &str) -> BoxFuture<'static, Result<u64, String>> {
+        let source = self.nodes.lock().unwrap().get(primary).map(SimApp::snapshot);
+        let target = self.applied.clone();
+        Box::pin(async move {
+            let copied = source.ok_or("unknown primary")?;
+            let seq = copied.last().map_or(0, |(_, seq, _)| *seq);
+            *target.lock().unwrap() = copied;
+            Ok(seq)
+        })
     }
 }
 
@@ -50,6 +68,7 @@ async fn boot_sim_node(
     group_name: String,
     node_id: u32,
     initial_voters: Option<Vec<Voter>>,
+    app: SimApp,
 ) -> SimNode {
     let mut transport = host.transport(SharedSecret::new(SECRET).unwrap());
     transport.allow_plaintext = true;
@@ -69,7 +88,6 @@ async fn boot_sim_node(
     ccfg.ownership = Some(leases_auth);
     let cluster = Cluster::start(&system, ccfg).await.unwrap();
 
-    let app = SimApp::default();
     let mut rcfg = ReplConfig::new(group_name, node_id, 1);
     rcfg.initial_voters = initial_voters;
     rcfg.max_in_flight = 8;
@@ -197,7 +215,7 @@ fn world_repl_three_node_partitions_crashes_and_switchover() {
             let vs = voters.clone();
             let nid = (i + 1) as u32;
             w.add(name, move |host| {
-                boot_sim_node(host, disc.clone(), acc.clone(), "sim-3".into(), nid, Some(vs.clone()))
+                boot_sim_node(host, disc.clone(), acc.clone(), "sim-3".into(), nid, Some(vs.clone()), SimApp::default())
             });
         }
 
@@ -277,7 +295,7 @@ fn world_repl_five_node_double_crash_and_voter_replacement() {
             let vs = voters.clone();
             let nid = (i + 1) as u32;
             w.add(name, move |host| {
-                boot_sim_node(host, disc.clone(), acc.clone(), "sim-5".into(), nid, Some(vs.clone()))
+                boot_sim_node(host, disc.clone(), acc.clone(), "sim-5".into(), nid, Some(vs.clone()), SimApp::default())
             });
         }
 
@@ -304,7 +322,9 @@ fn world_repl_five_node_double_crash_and_voter_replacement() {
         // Add 6th node "f" (no initial_voters) and atomically replace a non-primary voter via replace_voter.
         let disc_f = discovery.clone();
         let acc_f = acceptors.clone();
-        w.add("f", move |host| boot_sim_node(host, disc_f.clone(), acc_f.clone(), "sim-5".into(), 6, None));
+        w.add("f", move |host| {
+            boot_sim_node(host, disc_f.clone(), acc_f.clone(), "sim-5".into(), 6, None, SimApp::default())
+        });
         w.run_for(Duration::from_millis(600));
 
         let old_name = names.iter().copied().find(|&n| n != p2.as_str()).unwrap();
@@ -322,6 +342,71 @@ fn world_repl_five_node_double_crash_and_voter_replacement() {
         verify_linearizable_convergence(&mut w, &active, seq3, &committed, seed, "5-node after replace_voter");
 
         println!("world digest repl_five_node seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
+fn compact(w: &mut World<SimNode>, name: &str, through: u64) -> u64 {
+    let h = w.spawn_on(name, move |n| {
+        let g = n.group.clone();
+        async move { g.compact_log(through).await }
+    });
+    w.join(h).expect("compaction task completed").unwrap_or_else(|e| panic!("compact {name} through {through}: {e}"))
+}
+
+#[test]
+fn world_repl_compaction_restart_failover_and_snapshot() {
+    check_seeds(seeds(0..4), |seed| {
+        let names = ["a", "b", "c"];
+        let mut w =
+            World::<SimNode>::new(WorldConfig { seed, limit: Duration::from_secs(120), ..WorldConfig::default() });
+        let discovery = MemoryDiscovery::new();
+        let acceptors: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+        let voters: Vec<Voter> = names.iter().enumerate().map(|(i, &n)| Voter::new((i + 1) as u32, 1, n)).collect();
+        // Each node's state lives outside the World, so it survives its crashes as persisted state would.
+        let registry = Arc::new(Mutex::new(BTreeMap::new()));
+
+        for (i, &name) in names.iter().enumerate() {
+            let disc = discovery.clone();
+            let acc = acceptors.clone();
+            let vs = voters.clone();
+            let nid = (i + 1) as u32;
+            let app = SimApp { nodes: registry.clone(), ..SimApp::default() };
+            registry.lock().unwrap().insert(name.to_owned(), app.clone());
+            w.add(name, move |host| {
+                boot_sim_node(host, disc.clone(), acc.clone(), "sim-floor".into(), nid, Some(vs.clone()), app.clone())
+            });
+        }
+
+        let mut committed = BTreeMap::new();
+        let (p1, _, e1) = wait_primary(&mut w, &names, 1, "initial primary");
+        let seq1 = propose_batch(&mut w, &p1, e1, "f1", 10, &mut committed);
+        verify_linearizable_convergence(&mut w, &names, seq1, &committed, seed, "initial");
+        for name in names {
+            assert_eq!(compact(&mut w, name, seq1), seq1);
+        }
+
+        // The primary restarts from its floor while another takes over.
+        w.crash(&p1, Crash::Process);
+        let survivors: Vec<&str> = names.iter().copied().filter(|&n| n != p1.as_str()).collect();
+        let (p2, _, e2) = wait_primary(&mut w, &survivors, e1 + 1, "failover after compaction");
+        let seq2 = propose_batch(&mut w, &p2, e2, "f2", 8, &mut committed);
+        w.restart(&p1);
+        verify_linearizable_convergence(&mut w, &names, seq2, &committed, seed, "restart from the floor");
+
+        // A follower loses power; the primary compacts past its log, and it comes back through a snapshot.
+        let follower = names.iter().copied().find(|&n| n != p2.as_str()).unwrap();
+        w.crash(follower, Crash::Machine);
+        let seq3 = propose_batch(&mut w, &p2, e2, "f3", 10, &mut committed);
+        assert_eq!(compact(&mut w, &p2, seq3), seq3);
+        w.restart(follower);
+        let seq4 = propose_batch(&mut w, &p2, e2, "f4", 4, &mut committed);
+        verify_linearizable_convergence(&mut w, &names, seq4, &committed, seed, "snapshot below the floor");
+        w.run_until("the follower's floor is the primary's", Duration::from_secs(10), |w| {
+            w.nodes().find(|(at, _)| *at == follower).is_some_and(|(_, n)| n.group.current_log_floor() >= seq3)
+        });
+
+        println!("world digest repl_compaction seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }

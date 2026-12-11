@@ -406,3 +406,204 @@ fn rollback_unpersisted_truncates_only_above_local_durable_seq() {
     assert_eq!(c.epoch_at(1), Some(5));
     assert_eq!(c.epoch_at(2), None);
 }
+
+fn ok_resp(follower_id: u32, epoch: u64, match_seq: u64) -> AppendResp {
+    AppendResp {
+        follower_id,
+        epoch,
+        success: true,
+        match_seq,
+        conflict_seq: 0,
+        conflict_epoch: 0,
+        need_snapshot: false,
+    }
+}
+
+/// A 3-node primary at epoch 10 holding the barrier and `n` entries, durable and acknowledged by peer 2 only.
+fn primary_with(n: u64) -> Core {
+    let mut c = make_core(1, 3, 8);
+    c.begin_candidate(10).unwrap();
+    c.become_primary(10).unwrap();
+    for i in 0..n {
+        c.propose_local(10, Bytes::from(format!("p{i}"))).unwrap();
+    }
+    let last = c.last_seq();
+    c.on_primary_durable(last);
+    let Some(SendPlan::Append { req_id, end_seq, .. }) = c.plan_peer_send(2, true, 1024) else {
+        panic!("expected an append to peer 2");
+    };
+    assert_eq!(end_seq, last);
+    assert!(matches!(c.on_append_resp(2, req_id, &ok_resp(2, 10, last)), AppendRespOutcome::Acked { .. }));
+    assert_eq!(c.commit_index(), last);
+    c
+}
+
+fn follower(snapshot_seq: u64, snapshot_epoch: u64, entry_epochs: Vec<u64>) -> Core {
+    let hard = HardState { current_epoch: 10, voted_for: None, incarnation: 1, snapshot_seq, snapshot_epoch };
+    Core::new(2, 1, 8, hard, voters(3), entry_epochs)
+}
+
+fn entries(epoch: u64, seqs: std::ops::RangeInclusive<u64>) -> Vec<LogEntry> {
+    seqs.map(|seq| LogEntry { seq, epoch, kind: EntryKind::Data, payload: Bytes::new() }).collect()
+}
+
+fn append(prev_seq: u64, prev_epoch: u64, entries: Vec<LogEntry>) -> AppendReq {
+    AppendReq { epoch: 10, primary_id: 1, primary_incarnation: 1, prev_seq, prev_epoch, leader_commit: 0, entries }
+}
+
+#[test]
+fn compact_to_moves_the_floor_up_through_applied_entries_only() {
+    let mut c = primary_with(5);
+    assert_eq!(c.compact_to(3), Err(ReplError::NotApplied { seq: 3, applied: 0 }), "nothing applied yet");
+    c.set_applied_index(4);
+    assert_eq!(c.compact_to(5), Err(ReplError::NotApplied { seq: 5, applied: 4 }));
+
+    let hard = c.compact_to(3).unwrap().expect("the floor moved");
+    assert_eq!((hard.snapshot_seq, hard.snapshot_epoch, hard.current_epoch), (3, 10, 10));
+    assert_eq!((c.log_floor(), c.hard_state().snapshot_epoch, c.hard_state()), (3, 10, hard));
+    assert_eq!(c.entry_epochs.len(), 3, "the compacted entries' epochs go");
+    assert_eq!((c.epoch_at(3), c.epoch_at(2), c.epoch_at(6)), (Some(10), None, Some(10)));
+    assert_eq!((c.last_seq(), c.last_epoch()), (6, 10));
+    assert_eq!((c.compact_to(3), c.compact_to(1)), (Ok(None), Ok(None)), "at or below the floor, nothing");
+
+    c.set_applied_index(6);
+    assert_eq!(c.compact_to(7), Err(ReplError::NotApplied { seq: 7, applied: 6 }));
+    assert_eq!(c.compact_to(6).unwrap().map(|h| h.snapshot_seq), Some(6));
+    assert!(c.entry_epochs.is_empty());
+    assert_eq!((c.last_seq(), c.last_epoch(), c.epoch_at(6)), (6, 10, Some(10)));
+    assert_eq!(c.propose_local(10, Bytes::from_static(b"next")).unwrap().seq, 7);
+
+    // A follower compacts only what it holds durably, however far the primary has committed.
+    let mut f = follower(0, 0, vec![]);
+    let AppendHandleResult::Accept { .. } = f.handle_append(append(0, 0, entries(10, 1..=4))) else {
+        panic!("expected the entries");
+    };
+    f.on_follower_durable(2, 4);
+    f.set_applied_index(4);
+    assert_eq!(f.compact_to(3), Err(ReplError::NotApplied { seq: 3, applied: 2 }));
+    assert_eq!(f.compact_to(2).unwrap().map(|h| (h.snapshot_seq, h.snapshot_epoch)), Some((2, 10)));
+}
+
+#[test]
+fn a_peer_below_the_floor_gets_one_snapshot_at_a_time_and_retries_on_a_tick() {
+    let mut c = primary_with(5);
+    c.set_applied_index(6);
+    c.compact_to(6).unwrap();
+
+    // Peer 3 never answered: it needs entry 1, which is gone.
+    let Some(SendPlan::NeedSnapshot { req_id, epoch, snapshot_seq, snapshot_epoch }) = c.plan_peer_send(3, false, 16)
+    else {
+        panic!("expected a snapshot for peer 3");
+    };
+    assert_eq!((epoch, snapshot_seq, snapshot_epoch), (10, 6, 10));
+    assert_eq!(c.plan_peer_send(3, true, 16), None, "one snapshot in flight, not one per tick");
+    assert_eq!(c.plan_peer_send(3, false, 16), None);
+
+    // A failed RPC waits for the next heartbeat tick, not the next entry.
+    c.on_peer_rpc_error(3, req_id);
+    assert_eq!(c.plan_peer_send(3, false, 16), None);
+    let Some(SendPlan::NeedSnapshot { req_id, .. }) = c.plan_peer_send(3, true, 16) else {
+        panic!("expected a retry on the tick");
+    };
+    // So does a follower that took no snapshot.
+    assert_eq!(c.on_snapshot_resp(3, req_id, None), None);
+    assert_eq!(c.plan_peer_send(3, false, 16), None);
+    let Some(SendPlan::NeedSnapshot { req_id, .. }) = c.plan_peer_send(3, true, 16) else {
+        panic!("expected a retry on the tick");
+    };
+    assert_eq!(c.on_snapshot_resp(3, req_id + 100, Some(6)), None, "an answer to another request changes nothing");
+    assert_eq!(c.plan_peer_send(3, true, 16), None);
+
+    c.on_snapshot_resp(3, req_id, Some(6));
+    let peer = c.peer(3).unwrap();
+    assert_eq!((peer.match_seq, peer.next_seq, peer.snapshot), (6, 7, SnapshotSend::Idle));
+    let Some(SendPlan::Heartbeat { prev_seq, prev_epoch, .. }) = c.plan_peer_send(3, false, 16) else {
+        panic!("expected the commit index to go out");
+    };
+    assert_eq!((prev_seq, prev_epoch), (6, 10), "the follower's log goes on from the floor");
+    c.propose_local(10, Bytes::from_static(b"live")).unwrap();
+    c.on_primary_durable(7);
+    let heartbeat = c.peer(3).unwrap().in_flight[0].0;
+    c.on_append_resp(3, heartbeat, &ok_resp(3, 10, 6));
+    let Some(SendPlan::Append { prev_seq, start_seq, .. }) = c.plan_peer_send(3, false, 16) else {
+        panic!("expected live entries after the snapshot");
+    };
+    assert_eq!((prev_seq, start_seq), (6, 7));
+}
+
+#[test]
+fn a_backtrack_below_the_floor_leads_to_a_snapshot() {
+    let mut c = primary_with(5);
+    c.set_applied_index(6);
+    c.compact_to(4).unwrap();
+    c.propose_local(10, Bytes::from_static(b"more")).unwrap();
+    c.on_primary_durable(7);
+    let Some(SendPlan::Append { req_id, start_seq, .. }) = c.plan_peer_send(2, false, 16) else {
+        panic!("expected an append to peer 2");
+    };
+    assert_eq!(start_seq, 7);
+    // Peer 2 lost its log: it holds nothing past entry 2.
+    let lost = AppendResp { success: false, match_seq: 0, conflict_seq: 3, conflict_epoch: 0, ..ok_resp(2, 10, 0) };
+    assert_eq!(c.on_append_resp(2, req_id, &lost), AppendRespOutcome::Backtracked { next_seq: 3 });
+    assert!(matches!(c.plan_peer_send(2, false, 16), Some(SendPlan::NeedSnapshot { snapshot_seq: 4, .. })));
+
+    // An epoch whose last entry is at the floor backtracks to the floor, not into the compacted entries.
+    let mut c = Core::new(1, 1, 8, follower(4, 7, vec![]).hard_state(), voters(3), vec![]);
+    c.begin_candidate(11).unwrap();
+    c.become_primary(11).unwrap();
+    c.on_primary_durable(5);
+    let Some(SendPlan::Append { req_id, .. }) = c.plan_peer_send(2, true, 16) else { panic!("expected a probe") };
+    let conflict = AppendResp { success: false, match_seq: 0, conflict_seq: 6, conflict_epoch: 7, ..ok_resp(2, 11, 0) };
+    assert_eq!(c.on_append_resp(2, req_id, &conflict), AppendRespOutcome::Backtracked { next_seq: 5 });
+}
+
+#[test]
+fn an_append_reaching_below_the_follower_floor_neither_lowers_the_match_nor_the_floor() {
+    let mut f = follower(5, 10, vec![10, 10]);
+    let accepted = |r: AppendHandleResult| match r {
+        AppendHandleResult::Accept { match_seq, truncate_after, append, .. } => {
+            (match_seq, truncate_after, append.iter().map(|e| e.seq).collect::<Vec<_>>())
+        }
+        AppendHandleResult::Reject { resp, .. } => panic!("rejected: {resp:?}"),
+    };
+    assert_eq!(accepted(f.handle_append(append(2, 10, entries(10, 3..=6)))), (6, None, vec![]));
+    assert_eq!(accepted(f.handle_append(append(1, 3, entries(10, 2..=3)))), (5, None, vec![]), "an old batch");
+    assert_eq!(accepted(f.handle_append(append(0, 0, vec![]))), (5, None, vec![]), "a heartbeat from the start");
+    // Entries at or below the floor are committed: another epoch there is not a conflict.
+    assert_eq!(accepted(f.handle_append(append(3, 9, entries(4, 4..=5)))), (5, None, vec![]));
+    assert_eq!(accepted(f.handle_append(append(4, 10, entries(10, 5..=8)))), (8, None, vec![8]));
+    assert_eq!((f.log_floor(), f.hard_state().snapshot_epoch, f.last_seq()), (5, 10, 8));
+    // At the floor the epoch must match.
+    assert!(matches!(f.handle_append(append(5, 9, vec![])), AppendHandleResult::Reject { .. }));
+}
+
+#[test]
+fn install_snapshot_takes_the_primary_floor_and_keeps_only_a_suffix_that_continues_it() {
+    // A lagging follower holds entries 1..=2 of epoch 3; the primary's floor is 5 of epoch 10, and the application's
+    // snapshot covers 7.
+    let mut f = follower(0, 0, vec![3, 3]);
+    assert_eq!(f.install_snapshot(5, 10, 4), None, "a snapshot below the floor cannot fill the gap");
+    let installed = f.install_snapshot(5, 10, 7).expect("installed");
+    assert_eq!((installed.hard.snapshot_seq, installed.hard.snapshot_epoch, installed.truncate), (5, 10, false));
+    assert_eq!((f.last_seq(), f.last_epoch(), f.local_durable_seq()), (5, 10, 5));
+    assert_eq!((f.commit_index(), f.applied_index()), (5, 7), "entries 6 and 7 come from the primary, unapplied");
+    assert_eq!(f.install_snapshot(5, 10, 9), None, "at the floor, nothing");
+    let AppendHandleResult::Accept { match_seq, append: got, .. } = f.handle_append(append(5, 10, entries(10, 6..=8)))
+    else {
+        panic!("expected the entries after the floor");
+    };
+    assert_eq!((match_seq, got.len()), (8, 3));
+    assert_eq!(f.on_follower_durable(8, 8), Some(8));
+    assert_eq!((f.commit_index(), f.applied_index()), (8, 7));
+
+    // A suffix that does not continue the primary's floor goes; one that does stays.
+    let mut f = follower(0, 0, vec![3; 6]);
+    let installed = f.install_snapshot(5, 10, 5).expect("installed");
+    assert!(installed.truncate);
+    assert_eq!((f.last_seq(), f.last_epoch()), (5, 10));
+    let mut f = follower(0, 0, vec![10; 7]);
+    f.on_follower_durable(7, 0);
+    let installed = f.install_snapshot(5, 10, 5).expect("installed");
+    assert!(!installed.truncate);
+    assert_eq!((f.last_seq(), f.local_durable_seq(), f.entry_epochs.len()), (7, 7, 2));
+}

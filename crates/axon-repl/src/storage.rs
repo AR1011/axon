@@ -11,14 +11,18 @@ use tokio::sync::{mpsc, oneshot};
 use crate::config::{ReplConfig, ReplError};
 use crate::node::InternalEvent;
 use crate::wire::{
-    AppendResp, HardState, LogEntry, PeerResponse, decode_entry_body, decode_hard_state, encode_entry_body_into,
-    encode_hard_state, encode_response,
+    AppendResp, ENTRY_BODY_HEADER, HardState, LogEntry, PeerResponse, decode_entry_body, decode_hard_state,
+    encode_entry_body_into, encode_hard_state, encode_response,
 };
 
 const META_SLOT: &[u8] = b"repl:meta";
 const WAL_CHANNEL_CAP: usize = 1024;
 const WAL_BATCH_DRAIN: usize = 256;
 const RETRY_BACKOFF: Duration = Duration::from_millis(10);
+/// A record frame's bytes besides its key and body (`axon::files` `FRAME`).
+const RECORD_FRAME: u64 = 35;
+/// Bytes charged to every queued write for its frames other than records: a meta, a truncate and a floor frame.
+const WRITE_FRAMES: u64 = 1 << 10;
 
 pub(crate) enum WalEntries {
     Empty,
@@ -42,8 +46,26 @@ pub(crate) enum WalNotify {
 struct WalWriteReq {
     meta: Option<HardState>,
     truncate_after: Option<u64>,
+    /// Moves the key's floor here, past its last record if need be: after `meta`, so a crash between leaves the
+    /// records below the floor the meta names, which recovery does not read.
+    floor: Option<u64>,
     entries: WalEntries,
     notify: WalNotify,
+    /// Bytes added to `WalShared::queued` for this write, taken off once the writer has applied it.
+    charge: u64,
+}
+
+/// State the WAL writer shares with its handles.
+struct WalShared {
+    failing: AtomicBool,
+    /// `wal_max_bytes`: the log refuses a record past it, and leaves a gap no later record can pass.
+    max_bytes: u64,
+    /// The largest payload a record takes.
+    max_payload: usize,
+    /// Live bytes as the writer last left them.
+    live: AtomicU64,
+    /// Bytes charged to the writes queued since: with `live`, at least the live bytes once they are applied.
+    queued: AtomicU64,
 }
 
 /// Handle to the group's single-writer WAL backed by [`axon::files::Log`] and [`LogReader`].
@@ -52,7 +74,53 @@ pub struct WalHandle {
     tx: mpsc::Sender<WalWriteReq>,
     reader: LogReader,
     group_key: Bytes,
-    failing: Arc<AtomicBool>,
+    shared: Arc<WalShared>,
+}
+
+/// Places reserved in the write queue by [`WalHandle::reserve`], taken in order.
+pub(crate) struct WalPermits<'a> {
+    permits: mpsc::PermitIterator<'a, WalWriteReq>,
+    shared: &'a WalShared,
+}
+
+impl WalPermits<'_> {
+    fn send(&mut self, req: WalWriteReq) {
+        self.shared.queued.fetch_add(req.charge, Ordering::AcqRel);
+        self.permits.next().expect("a place reserved for each write").send(req);
+    }
+
+    /// Drops the records above `after`.
+    pub(crate) fn truncate_after(&mut self, after: u64) {
+        self.send(WalWriteReq {
+            meta: None,
+            truncate_after: Some(after),
+            floor: None,
+            entries: WalEntries::Empty,
+            notify: WalNotify::None,
+            charge: WRITE_FRAMES,
+        });
+    }
+
+    /// Writes `hard`, then moves the floor to its `snapshot_seq`, durable once the future resolves.
+    pub(crate) fn floor(&mut self, hard: HardState) -> WalSyncFuture {
+        let (tx, rx) = oneshot::channel();
+        self.send(WalWriteReq {
+            meta: Some(hard),
+            truncate_after: None,
+            floor: Some(hard.snapshot_seq),
+            entries: WalEntries::Empty,
+            notify: WalNotify::Sync(tx),
+            charge: WRITE_FRAMES,
+        });
+        WalSyncFuture { rx }
+    }
+}
+
+fn queue_error<T>(err: mpsc::error::TrySendError<T>) -> ReplError {
+    match err {
+        mpsc::error::TrySendError::Full(_) => ReplError::Storage("WAL write queue full".into()),
+        mpsc::error::TrySendError::Closed(_) => ReplError::Closed,
+    }
 }
 
 /// Recovered durable state loaded when opening the WAL on startup.
@@ -80,7 +148,25 @@ impl WalHandle {
     }
 
     pub fn is_failing(&self) -> bool {
-        self.failing.load(Ordering::Relaxed)
+        self.shared.failing.load(Ordering::Relaxed)
+    }
+
+    /// The largest payload an entry may carry.
+    pub(crate) fn max_payload(&self) -> usize {
+        self.shared.max_payload
+    }
+
+    /// Bytes `records` records with `body_bytes` of bodies in all take in the log.
+    fn record_bytes(&self, records: usize, body_bytes: usize) -> u64 {
+        records as u64 * (RECORD_FRAME + self.group_key.len() as u64) + body_bytes as u64
+    }
+
+    /// Whether `records` records with `body_bytes` of bodies in all fit under `wal_max_bytes` after the writes queued.
+    /// The log refuses one that does not by leaving a gap, so entries are held to this before a replica takes them.
+    pub(crate) fn has_room(&self, records: usize, body_bytes: usize) -> bool {
+        let queued = self.shared.queued.load(Ordering::Acquire);
+        let live = self.shared.live.load(Ordering::Acquire);
+        queued + live + WRITE_FRAMES + self.record_bytes(records, body_bytes) <= self.shared.max_bytes
     }
 
     /// Enqueues a write with a direct durability notification (zero per-write task spawn or oneshot).
@@ -91,10 +177,25 @@ impl WalHandle {
         entries: WalEntries,
         notify: WalNotify,
     ) -> Result<(), ReplError> {
-        self.tx.try_send(WalWriteReq { meta, truncate_after, entries, notify }).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => ReplError::Storage("WAL write queue full".into()),
-            mpsc::error::TrySendError::Closed(_) => ReplError::Closed,
+        let charge = WRITE_FRAMES
+            + match &entries {
+                WalEntries::Empty => 0,
+                WalEntries::Entries(entries) => {
+                    self.record_bytes(entries.len(), entries.iter().map(|e| ENTRY_BODY_HEADER + e.payload.len()).sum())
+                }
+                WalEntries::PreEncoded { lens, data, .. } => self.record_bytes(lens.len(), data.len()),
+            };
+        self.shared.queued.fetch_add(charge, Ordering::AcqRel);
+        self.tx.try_send(WalWriteReq { meta, truncate_after, floor: None, entries, notify, charge }).map_err(|err| {
+            self.shared.queued.fetch_sub(charge, Ordering::AcqRel);
+            queue_error(err)
         })
+    }
+
+    /// Reserves `n` places in the write queue, so a caller changes its state only once its writes are sure to go.
+    pub(crate) fn reserve(&self, n: usize) -> Result<WalPermits<'_>, ReplError> {
+        let shared = &*self.shared;
+        self.tx.try_reserve_many(n).map(|permits| WalPermits { permits, shared }).map_err(queue_error)
     }
 
     /// Enqueues a write and returns a [`WalSyncFuture`] that resolves once durably persisted.
@@ -147,19 +248,9 @@ pub(crate) async fn open_wal(
     evt_tx: mpsc::Sender<InternalEvent>,
     current_epoch: Arc<AtomicU64>,
 ) -> Result<RecoveredWal, ReplError> {
-    let log_cfg = LogConfig {
-        name: cfg.log_name(),
-        segment_bytes: 16 << 20,
-        fill_ahead: 64 << 10,
-        max_record: 2 << 20,
-        max_write_bytes: 4 << 20,
-        max_unwritten_bytes: 16 << 20,
-        max_bytes: 1 << 30,
-        max_keys: 64,
-        ..LogConfig::default()
-    };
-
-    let log = Log::open(files, log_cfg).await.map_err(|e| ReplError::Storage(format!("open WAL: {e}")))?;
+    let log_cfg = log_config(cfg);
+    let max_payload = log_cfg.max_record - ENTRY_BODY_HEADER;
+    let mut log = Log::open(files, log_cfg).await.map_err(|e| ReplError::Storage(format!("open WAL: {e}")))?;
 
     let group_key = Bytes::from(format!("repl:{}", cfg.group));
     let reader = log.reader();
@@ -177,6 +268,14 @@ pub(crate) async fn open_wal(
         },
     };
     current_epoch.store(hard_state.current_epoch, Ordering::Release);
+
+    // A crash after the meta and before its floor, when a snapshot took the floor past the last record: move it again,
+    // or the next record would be refused as a gap.
+    let floor = log.key(&group_key).and_then(|k| k.trimmed).map_or(0, |at| at.seq);
+    if floor < hard_state.snapshot_seq {
+        log.skip_to(&group_key, Address { epoch: 0, seq: hard_state.snapshot_seq })
+            .map_err(|e| ReplError::Storage(format!("restore WAL floor: {e}")))?;
+    }
 
     let mut entry_epochs = Vec::new();
     let mut cursor = Address { epoch: 0, seq: hard_state.snapshot_seq + 1 };
@@ -207,10 +306,37 @@ pub(crate) async fn open_wal(
     }
 
     let (tx, rx) = mpsc::channel(WAL_CHANNEL_CAP);
-    let failing = Arc::new(AtomicBool::new(false));
-    let writer_task = tokio::spawn(run_wal_writer(log, group_key.clone(), rx, evt_tx, current_epoch, failing.clone()));
+    let shared = Arc::new(WalShared {
+        failing: AtomicBool::new(false),
+        max_bytes: cfg.wal_max_bytes,
+        max_payload,
+        live: AtomicU64::new(log.stats().live_bytes),
+        queued: AtomicU64::new(0),
+    });
+    let writer_task = tokio::spawn(run_wal_writer(log, group_key.clone(), rx, evt_tx, current_epoch, shared.clone()));
 
-    Ok(RecoveredWal { handle: WalHandle { tx, reader, group_key, failing }, hard_state, entry_epochs, writer_task })
+    Ok(RecoveredWal { handle: WalHandle { tx, reader, group_key, shared }, hard_state, entry_epochs, writer_task })
+}
+
+/// The WAL's [`LogConfig`]: `LogConfig::check` wants a segment to hold a 64-byte header and the largest frame, 35 bytes
+/// and a key of up to 65 535 bytes and the largest record, so small segments take smaller records.
+fn log_config(cfg: &ReplConfig) -> LogConfig {
+    const SEGMENT_HEADER: u64 = 64;
+    const LARGEST_KEY_FRAME: u64 = RECORD_FRAME + 65_535;
+    let max_record = (2 << 20).min(cfg.wal_segment_bytes.saturating_sub(SEGMENT_HEADER + LARGEST_KEY_FRAME));
+    let largest_frame = (LARGEST_KEY_FRAME + max_record) as usize;
+    let max_record = max_record as usize;
+    LogConfig {
+        name: cfg.log_name(),
+        segment_bytes: cfg.wal_segment_bytes,
+        fill_ahead: (64 << 10).min(cfg.wal_segment_bytes / 4),
+        max_record,
+        max_write_bytes: (4 << 20).max(largest_frame),
+        max_unwritten_bytes: (16 << 20).max(largest_frame),
+        max_bytes: cfg.wal_max_bytes,
+        max_keys: 64,
+        ..LogConfig::default()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -228,50 +354,73 @@ async fn send_event(evt_tx: &mpsc::Sender<InternalEvent>, ev: InternalEvent) {
     }
 }
 
+/// Applies one write. Once the log refuses one that changes the records, it fails every later one too: the records
+/// then differ from what the core holds, and a gap is left that no later record passes, so nothing after it may be
+/// reported durable, and the replica stops until it is opened again. A refused meta alone fails only its own notice.
 fn apply_req(
     log: &mut Log,
     group_key: &[u8],
     wal_buf: &mut BytesMut,
     pending: &mut VecDeque<(Lsn, WalNotify)>,
-    req: WalWriteReq,
+    shared: &WalShared,
+    refused: &mut Option<String>,
+    mut req: WalWriteReq,
 ) {
+    let records = req.truncate_after.is_some() || req.floor.is_some() || !matches!(req.entries, WalEntries::Empty);
+    let result = match refused {
+        Some(err) => Err(err.clone()),
+        None => push_req(log, group_key, wal_buf, &mut req),
+    };
+    shared.live.store(log.stats().live_bytes, Ordering::Release);
+    shared.queued.fetch_sub(req.charge, Ordering::AcqRel);
+    match result {
+        Ok(mut target) => {
+            if !matches!(req.notify, WalNotify::None) {
+                if let Some(&(back_lsn, _)) = pending.back() {
+                    target = target.max(back_lsn);
+                }
+                pending.push_back((target, req.notify));
+            }
+        }
+        Err(err) => {
+            if records && refused.is_none() {
+                *refused = Some(err.clone());
+                shared.failing.store(true, Ordering::Relaxed);
+            }
+            if let WalNotify::Sync(tx) = req.notify {
+                let _ = tx.send(Err(ReplError::Storage(err)));
+            }
+        }
+    }
+}
+
+/// Pushes a write's frames, and returns the LSN that makes them durable.
+fn push_req(log: &mut Log, group_key: &[u8], wal_buf: &mut BytesMut, req: &mut WalWriteReq) -> Result<Lsn, String> {
     let mut target = log.durable();
     if let Some(hs) = req.meta {
-        match log.put_meta(META_SLOT, encode_hard_state(hs)) {
-            Ok(lsn) => target = target.max(lsn),
-            Err(e) => {
-                if let WalNotify::Sync(tx) = req.notify {
-                    let _ = tx.send(Err(ReplError::Storage(format!("put_meta: {e}"))));
-                }
-                return;
-            }
-        }
+        target = target.max(log.put_meta(META_SLOT, encode_hard_state(hs)).map_err(|e| format!("put_meta: {e}"))?);
     }
     if let Some(after) = req.truncate_after {
-        match log.truncate_after(group_key, Address { epoch: 0, seq: after }) {
-            Ok(lsn) => target = target.max(lsn),
-            Err(e) => {
-                if let WalNotify::Sync(tx) = req.notify {
-                    let _ = tx.send(Err(ReplError::Storage(format!("truncate_after {after}: {e}"))));
-                }
-                return;
-            }
-        }
+        let lsn = log
+            .truncate_after(group_key, Address { epoch: 0, seq: after })
+            .map_err(|e| format!("truncate_after {after}: {e}"))?;
+        target = target.max(lsn);
     }
-    match req.entries {
+    if let Some(floor) = req.floor {
+        let lsn = log
+            .skip_to(group_key, Address { epoch: 0, seq: floor })
+            .map_err(|e| format!("move floor to {floor}: {e}"))?;
+        target = target.max(lsn);
+    }
+    match std::mem::replace(&mut req.entries, WalEntries::Empty) {
         WalEntries::Empty => {}
         WalEntries::Entries(entries) => {
             for entry in entries {
                 let body = encode_entry_body_into(wal_buf, entry.epoch, entry.kind, &entry.payload);
-                match log.append_at(group_key, Address { epoch: 0, seq: entry.seq }, body) {
-                    Ok(lsn) => target = target.max(lsn),
-                    Err(e) => {
-                        if let WalNotify::Sync(tx) = req.notify {
-                            let _ = tx.send(Err(ReplError::Storage(format!("append_at {}: {e}", entry.seq))));
-                        }
-                        return;
-                    }
-                }
+                let lsn = log
+                    .append_at(group_key, Address { epoch: 0, seq: entry.seq }, body)
+                    .map_err(|e| format!("append_at {}: {e}", entry.seq))?;
+                target = target.max(lsn);
             }
         }
         WalEntries::PreEncoded { start_seq, lens, mut data } => {
@@ -279,24 +428,14 @@ fn apply_req(
             for (i, len) in lens.into_iter().enumerate() {
                 let seq = start_seq + i as u64;
                 let body = if i + 1 == count { std::mem::take(&mut data) } else { data.split_to(len as usize) };
-                match log.append_at(group_key, Address { epoch: 0, seq }, body) {
-                    Ok(lsn) => target = target.max(lsn),
-                    Err(e) => {
-                        if let WalNotify::Sync(tx) = req.notify {
-                            let _ = tx.send(Err(ReplError::Storage(format!("append_at {seq}: {e}"))));
-                        }
-                        return;
-                    }
-                }
+                let lsn = log
+                    .append_at(group_key, Address { epoch: 0, seq }, body)
+                    .map_err(|e| format!("append_at {seq}: {e}"))?;
+                target = target.max(lsn);
             }
         }
     }
-    if !matches!(req.notify, WalNotify::None) {
-        if let Some(&(back_lsn, _)) = pending.back() {
-            target = target.max(back_lsn);
-        }
-        pending.push_back((target, req.notify));
-    }
+    Ok(target)
 }
 
 async fn flush_durable(
@@ -415,7 +554,7 @@ async fn run_wal_writer(
     mut rx: mpsc::Receiver<WalWriteReq>,
     evt_tx: mpsc::Sender<InternalEvent>,
     current_epoch: Arc<AtomicU64>,
-    failing: Arc<AtomicBool>,
+    shared: Arc<WalShared>,
 ) {
     let mut active_write: Option<axon::files::FileFuture<()>> = None;
     let mut retry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
@@ -423,6 +562,7 @@ async fn run_wal_writer(
     let mut wal_buf = BytesMut::with_capacity(64 << 10);
     let mut reply_buf: Vec<(Reply, Bytes)> = Vec::with_capacity(16);
     let mut closed = false;
+    let mut refused: Option<String> = None;
 
     loop {
         if active_write.is_none() && retry_sleep.is_none() {
@@ -440,21 +580,21 @@ async fn run_wal_writer(
                 let ok = res.is_ok();
                 let _ = log.written(res);
                 if ok {
-                    failing.store(false, Ordering::Relaxed);
+                    shared.failing.store(refused.is_some(), Ordering::Relaxed);
                     let durable = log.durable();
                     if !pending.is_empty() {
                         flush_durable(durable, &mut pending, &mut reply_buf, &evt_tx, &current_epoch).await;
                     }
                     let mut count = 0usize;
                     while count < WAL_BATCH_DRAIN && let Ok(req) = rx.try_recv() {
-                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, req);
+                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, req);
                         count += 1;
                     }
                     if !pending.is_empty() && pending.front().is_some_and(|&(lsn, _)| lsn <= log.durable()) {
                         flush_durable(log.durable(), &mut pending, &mut reply_buf, &evt_tx, &current_epoch).await;
                     }
                 } else {
-                    failing.store(true, Ordering::Relaxed);
+                    shared.failing.store(true, Ordering::Relaxed);
                     if closed {
                         break;
                     }
@@ -469,10 +609,10 @@ async fn run_wal_writer(
             maybe_req = rx.recv(), if !closed => {
                 match maybe_req {
                     Some(first) => {
-                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, first);
+                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, first);
                         let mut count = 1usize;
                         while count < WAL_BATCH_DRAIN && let Ok(more) = rx.try_recv() {
-                            apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, more);
+                            apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, more);
                             count += 1;
                         }
                         if !pending.is_empty() && pending.front().is_some_and(|&(lsn, _)| lsn <= log.durable()) {
@@ -486,6 +626,85 @@ async fn run_wal_writer(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axon::files::MemoryFiles;
+    use axon_testkit::{RecordingFiles, crashes_with_writes};
+
+    use super::*;
+    use crate::wire::EntryKind;
+
+    async fn open(files: Arc<dyn Files>) -> RecoveredWal {
+        let (evt_tx, _) = mpsc::channel(1);
+        open_wal(files, &ReplConfig::new("g", 1, 1), evt_tx, Arc::new(AtomicU64::new(0))).await.expect("opened")
+    }
+
+    async fn append(wal: &WalHandle, epoch: u64, seqs: std::ops::RangeInclusive<u64>) -> Result<Lsn, ReplError> {
+        let entries = seqs.map(|seq| LogEntry { seq, epoch, kind: EntryKind::Data, payload: Bytes::new() }).collect();
+        wal.enqueue_sync(None, None, WalEntries::Entries(entries))?.wait_durable().await
+    }
+
+    fn hard(snapshot_seq: u64, snapshot_epoch: u64) -> HardState {
+        HardState { current_epoch: 5, voted_for: None, incarnation: 1, snapshot_seq, snapshot_epoch }
+    }
+
+    /// Once the log refuses a record, nothing after it is reported durable, though it would fit: the core holds the
+    /// refused record, and a later write confirmed past it would claim it.
+    #[tokio::test]
+    async fn after_a_refused_record_no_later_write_is_durable() {
+        let wal = open(Arc::new(MemoryFiles::new())).await;
+        append(&wal.handle, 1, 1..=2).await.expect("appended");
+        assert!(append(&wal.handle, 1, 5..=5).await.is_err(), "a gap is refused");
+        assert!(append(&wal.handle, 1, 3..=3).await.is_err(), "the next record fails too");
+        assert!(wal.handle.enqueue_sync(None, None, WalEntries::Empty).expect("queued").wait_durable().await.is_err());
+        assert!(wal.handle.is_failing());
+    }
+
+    /// A follower's snapshot moves the floor past its last entry, or drops a suffix that does not continue it. At every
+    /// crash point the WAL opens to the old floor and its entries or the new floor and none of the dropped ones, and
+    /// takes the next entry.
+    #[tokio::test]
+    async fn a_snapshot_floor_recovers_at_every_crash_point() {
+        // (entries of epoch 1, the new floor, whether the suffix above it goes)
+        for (last, floor, truncate) in [(3, 10, false), (6, 4, true)] {
+            let files = RecordingFiles::default();
+            let wal = open(Arc::new(files.clone())).await;
+            append(&wal.handle, 1, 1..=last).await.expect("appended");
+            let before = files.inner.fork();
+            files.take();
+            let sync = {
+                let mut permits = wal.handle.reserve(2).expect("reserved");
+                if truncate {
+                    permits.truncate_after(floor);
+                }
+                permits.floor(hard(floor, 5))
+            };
+            sync.wait_durable().await.expect("floor durable");
+            append(&wal.handle, 5, floor + 1..=floor + 1).await.expect("appended after the floor");
+            let ops = files.take();
+            let states = crashes_with_writes(&before, &ops, 64);
+            assert!(states.len() > 4, "{} crash points", states.len());
+            for (point, crashed) in states {
+                let wal = open(Arc::new(crashed)).await;
+                let (got_floor, epochs) = (wal.hard_state.snapshot_seq, wal.entry_epochs.clone());
+                if got_floor == 0 {
+                    let kept = epochs.len() as u64;
+                    assert!(epochs.iter().all(|&e| e == 1), "crash point {point}: {epochs:?}");
+                    assert!(kept == last || (truncate && kept == floor), "crash point {point}: {kept} entries");
+                } else {
+                    assert_eq!(got_floor, floor, "crash point {point}");
+                    assert_eq!(wal.hard_state.snapshot_epoch, 5);
+                    assert!(epochs.is_empty() || epochs == [5], "crash point {point}: {epochs:?}");
+                }
+                let next = got_floor + epochs.len() as u64 + 1;
+                append(&wal.handle, 5, next..=next)
+                    .await
+                    .unwrap_or_else(|e| panic!("crash point {point}: entry {next} refused: {e}"));
             }
         }
     }

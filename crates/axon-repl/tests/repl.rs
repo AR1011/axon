@@ -1,20 +1,24 @@
 //! Integration and crash-recovery tests for `axon-repl`:
 //! 1-node, 3-node (2-of-3), and 5-node (3-of-5) quorum replication, pipelined catch-up,
 //! divergence truncation, crash failover, 1-RTT planned switchover, single-member voter
-//! replacement, clean `leave`, and `FaultyFiles` + `crashes_with_writes` torn-write recovery.
+//! replacement, clean `leave`, `FaultyFiles` + `crashes_with_writes` torn-write recovery, and log compaction: a WAL
+//! kept under its limit, restarts from the floor, lagging followers caught up by snapshot, and crashes inside it.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use axon::ActorSystem;
-use axon::files::{Address, FileFuture, FileOp, Files, Log, LogConfig, MemoryFiles};
+use axon::files::{Address, Files, Log, LogConfig, MemoryFiles};
 use axon_cluster::{Cluster, ClusterConfig, MemoryDiscovery, PaxosConfig, PaxosLeases};
 use axon_net::{Config as NetConfig, SharedSecret};
 use axon_repl::{
-    PrimaryProtocol, ReplConfig, ReplError, ReplGroup, ReplRole, ReplicatedApp, Voter, primary_endpoint_name,
+    BoxFuture, PrimaryProtocol, ReplConfig, ReplError, ReplGroup, ReplRole, ReplicatedApp, Voter, primary_endpoint_name,
 };
 use axon_testkit::world::Disk;
-use axon_testkit::{FaultyFiles, crashes_with_writes, eventually};
+use axon_testkit::{FaultyFiles, RecordingFiles, crashes_with_writes, eventually};
 use bytes::Bytes;
 
 const SECRET: &str = "axon-repl-integration-test-secret";
@@ -575,24 +579,7 @@ async fn faulty_files_and_torn_write_crash_recovery() {
     }
 
     // Part B: Deterministic torn-write crash matrix (`crashes_with_writes`) over WAL records + put_meta slots!
-    #[derive(Clone)]
-    struct Capture {
-        inner: MemoryFiles,
-        ops: Arc<Mutex<Vec<FileOp>>>,
-    }
-    impl Files for Capture {
-        fn list(&self) -> FileFuture<Vec<(String, u64)>> {
-            self.inner.list()
-        }
-        fn read(&self, name: &str) -> FileFuture<Vec<u8>> {
-            self.inner.read(name)
-        }
-        fn apply(&self, ops: Vec<FileOp>) -> FileFuture<()> {
-            self.ops.lock().unwrap().extend(ops.iter().cloned());
-            self.inner.apply(ops)
-        }
-    }
-    let capture = Capture { inner: MemoryFiles::new(), ops: Arc::new(Mutex::new(Vec::new())) };
+    let capture = RecordingFiles::default();
     let log_cfg = LogConfig {
         name: "repl-torn".into(),
         segment_bytes: 16 << 20,
@@ -622,7 +609,7 @@ async fn faulty_files_and_torn_write_crash_recovery() {
 
     // Now stage batch 2 (updated meta + 3 more records) and capture every FileOp it issues.
     let pre_crash = capture.inner.fork();
-    capture.ops.lock().unwrap().clear();
+    capture.take();
     let meta2 = Bytes::from_static(&[2u8; 38]);
     log.put_meta(b"repl:meta", meta2.clone()).unwrap();
     for seq in 4..=6u64 {
@@ -636,7 +623,7 @@ async fn faulty_files_and_torn_write_crash_recovery() {
         let res = w.await;
         log.written(res);
     }
-    let ops = capture.ops.lock().unwrap().clone();
+    let ops = capture.take();
     assert!(!ops.is_empty());
 
     let states = crashes_with_writes(&pre_crash, &ops, 64);
@@ -794,5 +781,291 @@ async fn propose_batch_and_ergonomic_accessors_commit_contiguously() {
 
     for g in groups {
         let _ = g.leave().await;
+    }
+}
+
+fn seqs(app: &LogApp) -> Vec<u64> {
+    app.snapshot().iter().map(|(_, seq, _)| *seq).collect()
+}
+
+async fn disk_bytes(files: &MemoryFiles) -> u64 {
+    files.list().await.unwrap().iter().map(|(_, len)| len).sum()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_a_group_far_past_wal_max_bytes_under_it() {
+    const SEGMENT: u64 = 128 << 10;
+    const MAX: u64 = 512 << 10;
+    let (_disc, nodes) = start_cluster_nodes(&["m1"], Duration::from_secs(2)).await;
+    let voters = make_voters(&nodes);
+    let leases = nodes[0].cluster.leases().unwrap();
+    let cfg = |group: &str| {
+        test_repl_cfg(group, 1, 1, Some(voters.clone())).with_wal_segment_bytes(SEGMENT).with_wal_max_bytes(MAX)
+    };
+    let payload = Bytes::from(vec![7u8; 8 << 10]);
+    let count = 6 * MAX / payload.len() as u64;
+
+    let files = MemoryFiles::new();
+    let app = LogApp::default();
+    let group = ReplGroup::start(&nodes[0].cluster, &leases, Arc::new(files.clone()), cfg("compact-grp"), app.clone())
+        .await
+        .unwrap();
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+    let mut peak = 0;
+    let mut last = 0;
+    for i in 0..count {
+        last = group.propose(epoch, payload.clone()).await.unwrap_or_else(|e| panic!("proposal {i}: {e}")).seq;
+        if i % 16 == 15 {
+            assert_eq!(group.compact_log(last).await, Ok(last));
+            peak = peak.max(disk_bytes(&files).await);
+        }
+    }
+    assert_eq!(app.snapshot().len() as u64, count, "every proposal committed");
+    assert!(group.current_log_floor() + 16 > last);
+    assert!(peak <= MAX, "the WAL's files reached {peak} bytes, over {MAX}");
+    let _ = group.leave().await;
+
+    // The same proposals without compaction stop at the limit: the WAL refuses them.
+    let full =
+        ReplGroup::start(&nodes[0].cluster, &leases, Arc::new(MemoryFiles::new()), cfg("full-grp"), LogApp::default())
+            .await
+            .unwrap();
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&full)).await;
+    let (mut committed, mut last) = (0, 0);
+    let refused = loop {
+        assert!(committed < count, "no proposal refused");
+        match tokio::time::timeout(Duration::from_secs(2), full.propose(epoch, payload.clone())).await {
+            Ok(Ok(receipt)) => (committed, last) = (committed + 1, receipt.seq),
+            Ok(Err(err)) => break err,
+            Err(_) => panic!("a proposal past the limit hangs after {committed}"),
+        }
+    };
+    assert!(matches!(refused, ReplError::Storage(_)), "{refused}");
+    assert!(committed * (payload.len() as u64) <= MAX, "{committed} proposals of {} bytes fit", payload.len());
+    // The refusal left no gap: compaction makes room, and proposals go on.
+    assert_eq!(full.compact_log(last).await, Ok(last));
+    full.propose(epoch, payload.clone()).await.expect("a proposal after the compaction");
+    let _ = full.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_applies_only_the_entries_above_the_log_floor() {
+    let (_disc, nodes) = start_cluster_nodes(&["r1"], Duration::from_secs(1)).await;
+    let voters = make_voters(&nodes);
+    let leases = nodes[0].cluster.leases().unwrap();
+    let files: Arc<dyn Files> = Arc::new(MemoryFiles::new());
+    let start = |incarnation: u64, app: LogApp| {
+        let cfg = test_repl_cfg("floor-grp", 1, incarnation, Some(voters.clone()));
+        ReplGroup::start(&nodes[0].cluster, &leases, files.clone(), cfg, app)
+    };
+
+    // Barrier 1, entries 2..=11; compact through 6.
+    let group = start(1, LogApp::default()).await.unwrap();
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+    for i in 0..10u32 {
+        group.propose(epoch, Bytes::from(format!("e{i}"))).await.unwrap();
+    }
+    assert_eq!(group.compact_log(100).await, Err(ReplError::NotApplied { seq: 100, applied: 11 }));
+    assert_eq!(group.current_log_floor(), 0);
+    assert_eq!(group.compact_log(6).await, Ok(6));
+    assert_eq!(group.compact_log(3).await, Ok(6), "below the floor, nothing");
+    assert_eq!((group.current_log_floor(), *group.log_floor().borrow()), (6, 6));
+    let _ = group.leave().await;
+
+    // Restarted, it applies 7..=11 only; barrier 12, then entry 13.
+    let app = LogApp::default();
+    let group = start(2, app.clone()).await.unwrap();
+    assert_eq!(group.current_log_floor(), 6, "the floor is read back on start");
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+    wait_commit(&group, 12).await;
+    assert_eq!(seqs(&app), (7..=11).collect::<Vec<_>>());
+    assert_eq!(group.propose(epoch, Bytes::from_static(b"after")).await.unwrap().seq, 13);
+    // The whole log.
+    assert_eq!(group.compact_log(13).await, Ok(13));
+    let _ = group.leave().await;
+
+    let app = LogApp::default();
+    let group = start(3, app.clone()).await.unwrap();
+    assert_eq!(group.current_log_floor(), 13);
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+    assert_eq!(group.propose(epoch, Bytes::from_static(b"last")).await.unwrap().seq, 15);
+    assert_eq!(seqs(&app), [15], "nothing at or below the floor is applied again");
+    let _ = group.leave().await;
+}
+
+/// An application that, asked for a snapshot, copies the state of the node it names.
+#[derive(Clone)]
+struct SnapApp {
+    state: LogApp,
+    nodes: Arc<Mutex<BTreeMap<String, LogApp>>>,
+    serves: bool,
+    bootstraps: Arc<AtomicUsize>,
+}
+
+impl SnapApp {
+    fn new(name: &str, nodes: &Arc<Mutex<BTreeMap<String, LogApp>>>, serves: bool) -> Self {
+        let state = LogApp::default();
+        nodes.lock().unwrap().insert(name.to_owned(), state.clone());
+        Self { state, nodes: nodes.clone(), serves, bootstraps: Arc::default() }
+    }
+}
+
+impl ReplicatedApp for SnapApp {
+    fn apply_committed(&mut self, epoch: u64, seq: u64, payload: &[u8]) {
+        self.state.apply_committed(epoch, seq, payload);
+    }
+
+    fn bootstrap_snapshot(&mut self, primary: &str) -> BoxFuture<'static, Result<u64, String>> {
+        self.bootstraps.fetch_add(1, Ordering::Relaxed);
+        let source = self.nodes.lock().unwrap().get(primary).cloned();
+        let (serves, target) = (self.serves, self.state.applied.clone());
+        Box::pin(async move {
+            if !serves {
+                return Ok(0);
+            }
+            let copied = source.ok_or("unknown primary")?.snapshot();
+            let seq = copied.last().map_or(0, |(_, seq, _)| *seq);
+            *target.lock().unwrap() = copied;
+            Ok(seq)
+        })
+    }
+}
+
+/// A follower that was away while the primary compacted past its log: with `serves`, it takes a snapshot, then live
+/// entries, and keeps both across a restart; without, it stays behind, asked at most once a heartbeat, and the others
+/// go on.
+async fn lagging_follower_below_the_floor(serves: bool) {
+    let names = if serves { ["la1", "la2", "la3"] } else { ["lb1", "lb2", "lb3"] };
+    let group_name = if serves { "lag-snap" } else { "lag-none" };
+    let (_disc, nodes) = start_cluster_nodes(&names, Duration::from_secs(2)).await;
+    let voters = make_voters(&nodes);
+    let registry = Arc::new(Mutex::new(BTreeMap::new()));
+    let files: Vec<Arc<dyn Files>> = (0..3).map(|_| Arc::new(MemoryFiles::new()) as Arc<dyn Files>).collect();
+    let start = |i: usize, incarnation: u64| {
+        let app = SnapApp::new(&nodes[i].name, &registry, serves);
+        let cfg = test_repl_cfg(group_name, nodes[i].node_id, incarnation, Some(voters.clone()));
+        let leases = nodes[i].cluster.leases().unwrap();
+        let cluster = nodes[i].cluster.clone();
+        let files = files[i].clone();
+        async move { (ReplGroup::start(&cluster, &leases, files, cfg, app.clone()).await.unwrap(), app) }
+    };
+    let mut groups = Vec::new();
+    let mut apps = Vec::new();
+    for i in 0..3 {
+        let (g, a) = start(i, 1).await;
+        groups.push(g);
+        apps.push(a);
+    }
+    let (p, epoch) = wait_for_primary(&groups).await;
+    let mut groups: Vec<_> = groups.into_iter().map(Some).collect();
+    let (f, other) = ((p + 1) % 3, (p + 2) % 3);
+    let primary = groups[p].take().unwrap();
+    let mut last = 0;
+    for i in 0..5u32 {
+        last = primary.propose(epoch, Bytes::from(format!("a{i}"))).await.unwrap().seq;
+    }
+    wait_commit(groups[f].as_ref().unwrap(), last).await;
+    let _ = groups[f].take().unwrap().leave().await;
+
+    for i in 0..20u32 {
+        last = primary.propose(epoch, Bytes::from(format!("b{i}"))).await.unwrap().seq;
+    }
+    assert_eq!(primary.compact_log(last).await, Ok(last));
+    let floor = last;
+
+    let (lagging, app) = start(f, 2).await;
+    if serves {
+        for i in 0..5u32 {
+            last = primary.propose(epoch, Bytes::from(format!("c{i}"))).await.unwrap().seq;
+        }
+        wait_commit(&lagging, last).await;
+        assert_eq!(app.state.snapshot(), apps[p].state.snapshot(), "the snapshot and the live entries after it");
+        assert_eq!(app.bootstraps.load(Ordering::Relaxed), 1);
+        let mut floor_rx = lagging.log_floor();
+        eventually("the follower's floor is durable", || {
+            let got = *floor_rx.borrow_and_update();
+            async move { got == floor }
+        })
+        .await;
+        let _ = lagging.leave().await;
+
+        // Restarted, it goes on from the installed floor without another snapshot.
+        let (again, app) = start(f, 3).await;
+        assert_eq!(again.current_log_floor(), floor);
+        last = primary.propose(epoch, Bytes::from_static(b"d")).await.unwrap().seq;
+        wait_commit(&again, last).await;
+        let above: Vec<_> = apps[p].state.snapshot().into_iter().filter(|(_, seq, _)| *seq > floor).collect();
+        assert_eq!(app.state.snapshot(), above);
+        assert_eq!(app.bootstraps.load(Ordering::Relaxed), 0);
+        let _ = again.leave().await;
+    } else {
+        let started = Instant::now();
+        eventually("the follower is asked for a snapshot", || {
+            let asked = app.bootstraps.load(Ordering::Relaxed) > 0;
+            async move { asked }
+        })
+        .await;
+        for i in 0..40u32 {
+            last = primary.propose(epoch, Bytes::from(format!("c{i}"))).await.unwrap().seq;
+        }
+        wait_commit(groups[other].as_ref().unwrap(), last).await;
+        let asked = app.bootstraps.load(Ordering::Relaxed) as u128;
+        let ticks = started.elapsed().as_millis() / 60 + 1;
+        assert!(asked <= 2 * ticks + 4, "{asked} snapshot requests in {ticks} heartbeats");
+        assert!(lagging.current_commit_index() < floor, "nothing applied past the gap");
+        assert_eq!(lagging.current_log_floor(), 0);
+        assert!(lagging.current_role().is_follower());
+        let _ = lagging.leave().await;
+    }
+    let _ = groups[other].take().unwrap().leave().await;
+    let _ = primary.leave().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lagging_follower_below_the_floor_takes_a_snapshot_then_live_entries() {
+    lagging_follower_below_the_floor(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lagging_follower_without_snapshots_stays_behind_and_the_group_goes_on() {
+    lagging_follower_below_the_floor(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_inside_a_compaction_recovers_at_every_point() {
+    let (_disc, nodes) = start_cluster_nodes(&["x1"], Duration::from_millis(600)).await;
+    let voters = make_voters(&nodes);
+    let leases = nodes[0].cluster.leases().unwrap();
+    let start = |files: Arc<dyn Files>, incarnation: u64, app: LogApp| {
+        let cfg = test_repl_cfg("crash-grp", 1, incarnation, Some(voters.clone()));
+        ReplGroup::start(&nodes[0].cluster, &leases, files, cfg, app)
+    };
+    let capture = RecordingFiles::default();
+    let group = start(Arc::new(capture.clone()), 1, LogApp::default()).await.unwrap();
+    let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+    for i in 0..8u32 {
+        group.propose(epoch, Bytes::from(format!("e{i}"))).await.unwrap();
+    }
+    let before = capture.inner.fork();
+    capture.take();
+    assert_eq!(group.compact_log(6).await, Ok(6));
+    let ops = capture.take();
+    let _ = group.leave().await;
+
+    let states = crashes_with_writes(&before, &ops, 16);
+    assert!(states.len() > 2, "{} crash points", states.len());
+    for (i, (point, crashed)) in states.into_iter().enumerate() {
+        let app = LogApp::default();
+        let group = start(Arc::new(crashed), i as u64 + 2, app.clone())
+            .await
+            .unwrap_or_else(|e| panic!("crash point {point}: {e}"));
+        let floor = group.current_log_floor();
+        assert!(floor == 0 || floor == 6, "crash point {point}: floor {floor}");
+        let (_, epoch) = wait_for_primary(std::slice::from_ref(&group)).await;
+        let next = group.propose(epoch, Bytes::from_static(b"next")).await.unwrap().seq;
+        let mut expect: Vec<u64> = (floor.max(1) + 1..=9).collect();
+        expect.push(next);
+        assert_eq!(seqs(&app), expect, "crash point {point}");
+        let _ = group.leave().await;
     }
 }

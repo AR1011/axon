@@ -702,12 +702,26 @@ impl Log {
     /// checkpoint or trim changes nothing, and returns the newest LSN.
     pub fn trim(&mut self, key: &[u8], through: Address) -> Result<Lsn, LogError> {
         self.admit(key, 0, false)?;
-        let kv = self.keys.get_key_value(key).filter(|(_, k)| !k.gone());
-        let k = kv.map(|(_, k)| k);
-        if through > k.map(Key::last).unwrap_or_default() {
-            return Err(LogError::Gap { have: k.map_or(0, |k| k.length(through.epoch)) });
+        let Some(k) = self.keys.get(key).filter(|k| !k.gone()) else {
+            if through > Address::default() {
+                return Err(LogError::Gap { have: 0 });
+            }
+            return Ok(self.newest());
+        };
+        if through > k.last() {
+            return Err(LogError::Gap { have: k.length(through.epoch) });
         }
-        if k.is_none() || k.and_then(Key::low).is_some_and(|low| through <= low) {
+        self.skip_to(key, through)
+    }
+
+    /// A [`trim`](Self::trim) that may pass the key's last record, or name a key the log does not hold: its records at
+    /// or before `through` go, and its next record in `through.epoch` is `through.seq + 1`. For a replica that took
+    /// the state up to `through` from elsewhere, in place of the records it lacks. A position at or below its
+    /// checkpoint or trim changes nothing, and returns the newest LSN.
+    pub fn skip_to(&mut self, key: &[u8], through: Address) -> Result<Lsn, LogError> {
+        self.admit(key, 0, false)?;
+        let kv = self.keys.get_key_value(key);
+        if kv.and_then(|(_, k)| k.low()).is_some_and(|low| through <= low) {
             return Ok(self.newest());
         }
         let key_bytes = kv.map(|(kb, _)| kb.clone());

@@ -32,7 +32,7 @@ mod crash;
 mod faulty_files;
 pub mod world;
 
-pub use crash::{crash_points, crashed, crashes, crashes_with_writes};
+pub use crash::{RecordingFiles, crash_points, crashed, crashes, crashes_with_writes};
 pub use faulty_files::FaultyFiles;
 
 use std::collections::{BTreeMap, VecDeque};

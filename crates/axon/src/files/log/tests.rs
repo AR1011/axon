@@ -366,6 +366,42 @@ fn append_at_refuses_a_gap_and_numbers_go_on_after_a_checkpoint_and_a_trim() {
     assert_eq!((info.checkpoint, info.trimmed, info.epochs), (Some(at(3, 5)), Some(at(3, 5)), vec![(3, 6)]));
 }
 
+/// A replica that took a snapshot moves a key's numbers past its last record, or starts a key there, and goes on
+/// from them across an open; the records it passed go, and their segment with them.
+#[test]
+fn skip_to_passes_the_last_record_and_numbers_go_on_after_it() {
+    let files = MemoryFiles::new();
+    let mut log = open(&files, &small(false)).expect("opened");
+    for seq in 1..=3 {
+        log.append_at(b"k", at(0, seq), Bytes::from(format!("{seq}"))).expect("appended");
+    }
+    assert_eq!(log.trim(b"k", at(0, 10)), Err(LogError::Gap { have: 3 }), "a trim stops at the last record");
+    log.skip_to(b"k", at(0, 10)).expect("skipped");
+    assert_eq!(log.append_at(b"k", at(0, 4), Bytes::new()), Err(LogError::Gap { have: 10 }));
+    log.append_at(b"k", at(0, 11), Bytes::from_static(b"11")).expect("appended after the skip");
+    assert_eq!(log.skip_to(b"k", at(0, 10)), Ok(log.newest()), "at the floor, nothing");
+    assert_eq!(log.skip_to(b"k", at(0, 2)), Ok(log.newest()), "below it, nothing");
+    // A key the log does not hold yet starts at the skip.
+    log.skip_to(b"new", at(0, 7)).expect("skipped");
+    log.append_at(b"new", at(0, 8), Bytes::from_static(b"8")).expect("appended");
+    flush(&mut log);
+    assert_eq!(entries(&log, b"k"), [record(0, 11, "11")]);
+    assert_eq!(now(log.reader().read(b"new", at(0, 1), 1 << 20)).expect("read"), [record(0, 8, "8")]);
+    let mut again = reopen(&files, &log);
+    assert_eq!(again.key(b"k").map(|k| (k.trimmed, k.epochs)), Some((Some(at(0, 10)), vec![(0, 11)])));
+    assert_eq!(again.key(b"new").map(|k| (k.trimmed, k.epochs)), Some((Some(at(0, 7)), vec![(0, 8)])));
+    again.append_at(b"k", at(0, 12), Bytes::new()).expect("numbers go on across an open");
+    // Past every record, a skip leaves nothing live but its frame.
+    again.skip_to(b"k", at(0, 40)).expect("skipped");
+    again.skip_to(b"new", at(0, 40)).expect("skipped");
+    flush(&mut again);
+    let frames = (FRAME + b"k".len() + FRAME + b"new".len()) as u64;
+    assert_eq!(again.stats().live_bytes, frames);
+    assert!(entries(&again, b"k").is_empty());
+    let again = reopen(&files, &again);
+    assert_eq!(again.key(b"k").map(|k| k.trimmed), Some(Some(at(0, 40))));
+}
+
 /// Checkpoints, trims and removes let every segment but the last go, and the counters return to zero.
 #[test]
 fn checkpoint_trim_and_remove_let_segments_go() {
