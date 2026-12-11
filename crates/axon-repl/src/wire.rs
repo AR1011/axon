@@ -69,10 +69,13 @@ pub struct HardState {
     pub snapshot_epoch: u64,
 }
 
+/// An entry body's bytes besides its payload: the epoch and the kind.
+pub(crate) const ENTRY_BODY_HEADER: usize = 9;
+
 /// Encodes one entry body into a reusable `BytesMut` scratch buffer and splits off a frozen `Bytes`.
 #[inline]
 pub(crate) fn encode_entry_body_into(buf: &mut BytesMut, epoch: u64, kind: EntryKind, payload: &[u8]) -> Bytes {
-    buf.reserve(9 + payload.len());
+    buf.reserve(ENTRY_BODY_HEADER + payload.len());
     buf.put_u64_le(epoch);
     buf.put_u8(kind as u8);
     buf.put_slice(payload);

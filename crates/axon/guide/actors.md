@@ -896,7 +896,8 @@ out at a time and takes every change queued since the last, so one sync covers e
 
 Each key has a fence. `fence(key, epoch)` refuses an epoch at or below it, so two owners given the same epoch cannot
 both take the key, and `append` refuses an epoch below it. `checkpoint` stands for a key's records up to a position,
-and `trim` and `remove` let records go. Writes remove the files that nothing live is left in. `open` reads the
+and `trim` and `remove` let records go. `skip_to` is a trim that may pass the last record, for a replica that took
+the state up to a position from elsewhere. Writes remove the files that nothing live is left in. `open` reads the
 directory again after a crash, and cuts what a crash left torn at the end.
 
 ```rust

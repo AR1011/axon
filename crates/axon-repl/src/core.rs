@@ -24,6 +24,17 @@ pub struct PeerProgress {
     pub last_sent_commit: u64,
     pub probing: bool,
     pub in_flight: Vec<(u64, InFlightSlice)>,
+    pub snapshot: SnapshotSend,
+}
+
+/// Where a peer's `InstallSnapshot` stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotSend {
+    Idle,
+    /// The request id in flight: nothing else goes to the peer until it is answered.
+    InFlight(u64),
+    /// The last one failed: the next goes on a heartbeat tick, not on every new entry.
+    Failed,
 }
 
 impl PeerProgress {
@@ -36,6 +47,7 @@ impl PeerProgress {
             last_sent_commit: 0,
             probing: true,
             in_flight: Vec::new(),
+            snapshot: SnapshotSend::Idle,
         }
     }
 
@@ -54,7 +66,16 @@ impl PeerProgress {
 pub enum SendPlan {
     Append { req_id: u64, epoch: u64, prev_seq: u64, prev_epoch: u64, start_seq: u64, end_seq: u64, leader_commit: u64 },
     Heartbeat { req_id: u64, epoch: u64, prev_seq: u64, prev_epoch: u64, leader_commit: u64 },
-    NeedSnapshot { epoch: u64, snapshot_seq: u64, snapshot_epoch: u64 },
+    NeedSnapshot { req_id: u64, epoch: u64, snapshot_seq: u64, snapshot_epoch: u64 },
+}
+
+/// What [`Core::install_snapshot`] changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstalledSnapshot {
+    /// To write, with the WAL floor moved to its `snapshot_seq`.
+    pub hard: HardState,
+    /// The entries above the floor did not continue the snapshot and went: truncate them in the WAL first.
+    pub truncate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,9 +156,15 @@ impl Core {
         }
     }
 
-    #[cfg(test)]
+    #[inline]
     pub fn hard_state(&self) -> HardState {
         self.hard
+    }
+
+    /// The last compacted entry: the log holds the entries after it.
+    #[inline]
+    pub fn log_floor(&self) -> u64 {
+        self.hard.snapshot_seq
     }
 
     #[inline]
@@ -241,22 +268,57 @@ impl Core {
         self.peers.iter_mut().find(|p| p.voter.node_id == peer_id)
     }
 
-    /// Installs a snapshot boundary after `bootstrap_snapshot` completes.
-    pub fn install_snapshot(&mut self, snapshot_seq: u64, snapshot_epoch: u64) -> Option<HardState> {
-        if snapshot_seq <= self.hard.snapshot_seq {
+    /// Drops the entries through `through_seq`, which the application has persisted, and makes it the log floor.
+    ///
+    /// `Ok(None)` at or below the floor. Refused past the entries applied, committed and durable here: the floor is
+    /// where a restart begins, so an entry below it must never be needed again.
+    pub fn compact_to(&mut self, through_seq: u64) -> Result<Option<HardState>, ReplError> {
+        let base = self.hard.snapshot_seq;
+        if through_seq <= base {
+            return Ok(None);
+        }
+        let applied = self.applied_index.min(self.commit_index).min(self.local_durable_seq);
+        if through_seq > applied {
+            return Err(ReplError::NotApplied { seq: through_seq, applied });
+        }
+        let snapshot_epoch = self.epoch_at(through_seq).ok_or(ReplError::NotApplied { seq: through_seq, applied })?;
+        self.move_floor(through_seq, snapshot_epoch);
+        Ok(Some(self.hard))
+    }
+
+    /// Makes `seq` the floor, dropping the entries through it.
+    fn move_floor(&mut self, seq: u64, epoch: u64) {
+        let dropped = (seq - self.hard.snapshot_seq) as usize;
+        self.entry_epochs.drain(..dropped.min(self.entry_epochs.len()));
+        self.hard.snapshot_seq = seq;
+        self.hard.snapshot_epoch = epoch;
+    }
+
+    /// Takes the primary's log floor `(snapshot_seq, snapshot_epoch)` as this replica's, once
+    /// `bootstrap_snapshot` has brought the application to `applied_seq`, at or above it.
+    ///
+    /// The entries above the floor stay when the entry at the floor is the primary's; otherwise they go. The
+    /// application may be ahead of the floor: the entries up to `applied_seq` still come from the primary, with their
+    /// epochs, and are not applied again.
+    pub fn install_snapshot(
+        &mut self,
+        snapshot_seq: u64,
+        snapshot_epoch: u64,
+        applied_seq: u64,
+    ) -> Option<InstalledSnapshot> {
+        if snapshot_seq <= self.hard.snapshot_seq || applied_seq < snapshot_seq {
             return None;
         }
-        if snapshot_seq >= self.last_seq() {
+        let keep = self.epoch_at(snapshot_seq) == Some(snapshot_epoch);
+        let truncate = !keep && self.last_seq() > snapshot_seq;
+        if !keep {
             self.entry_epochs.clear();
-        } else {
-            self.entry_epochs.drain(..(snapshot_seq - self.hard.snapshot_seq) as usize);
         }
-        self.hard.snapshot_seq = snapshot_seq;
-        self.hard.snapshot_epoch = snapshot_epoch;
-        self.local_durable_seq = self.local_durable_seq.max(snapshot_seq);
+        self.move_floor(snapshot_seq, snapshot_epoch);
+        self.local_durable_seq = self.local_durable_seq.min(self.last_seq()).max(snapshot_seq);
         self.commit_index = self.commit_index.max(snapshot_seq);
-        self.applied_index = self.applied_index.max(snapshot_seq);
-        Some(self.hard)
+        self.applied_index = self.applied_index.max(applied_seq);
+        Some(InstalledSnapshot { hard: self.hard, truncate })
     }
 
     /// Adopts a newer consensus-committed [`VoterConfig`].
@@ -487,7 +549,7 @@ impl Core {
         let pos = self.peer_pos(peer_id)?;
         let peer = &self.peers[pos];
         let limit = if peer.probing { 1 } else { max_in_flight };
-        if peer.in_flight.len() >= limit {
+        if peer.in_flight.len() >= limit || matches!(peer.snapshot, SnapshotSend::InFlight(_)) {
             return None;
         }
         let next_seq = peer.next_seq;
@@ -496,7 +558,18 @@ impl Core {
 
         if next_seq <= send_cap {
             if next_seq <= base_seq {
-                return Some(SendPlan::NeedSnapshot { epoch, snapshot_seq: base_seq, snapshot_epoch: base_epoch });
+                if self.peers[pos].snapshot == SnapshotSend::Failed && !force_heartbeat {
+                    return None;
+                }
+                let req_id = self.next_req_id;
+                self.next_req_id += 1;
+                self.peers[pos].snapshot = SnapshotSend::InFlight(req_id);
+                return Some(SendPlan::NeedSnapshot {
+                    req_id,
+                    epoch,
+                    snapshot_seq: base_seq,
+                    snapshot_epoch: base_epoch,
+                });
             }
             let batch_len = max_entries_per_batch.max(1) as u64;
             let end_seq = (next_seq + batch_len - 1).min(send_cap);
@@ -574,8 +647,18 @@ impl Core {
         AppendRespOutcome::Backtracked { next_seq: new_next }
     }
 
-    pub fn on_snapshot_installed(&mut self, peer_id: u32, installed_seq: u64) -> Option<u64> {
+    /// The answer to the `InstallSnapshot` `req_id`: the follower's new log floor, or `None` when it took none. After
+    /// a failure the next one waits for a heartbeat tick.
+    pub fn on_snapshot_resp(&mut self, peer_id: u32, req_id: u64, installed_seq: Option<u64>) -> Option<u64> {
         let peer = self.peer_mut(peer_id)?;
+        if peer.snapshot != SnapshotSend::InFlight(req_id) {
+            return None;
+        }
+        let Some(installed_seq) = installed_seq.filter(|&seq| seq > 0) else {
+            peer.snapshot = SnapshotSend::Failed;
+            return None;
+        };
+        peer.snapshot = SnapshotSend::Idle;
         peer.in_flight.clear();
         peer.probing = false;
         peer.match_seq = peer.match_seq.max(installed_seq);
@@ -585,7 +668,9 @@ impl Core {
 
     pub fn on_peer_rpc_error(&mut self, peer_id: u32, req_id: u64) {
         let Some(peer) = self.peer_mut(peer_id) else { return };
-        if peer.remove_in_flight(req_id) {
+        if peer.snapshot == SnapshotSend::InFlight(req_id) {
+            peer.snapshot = SnapshotSend::Failed;
+        } else if peer.remove_in_flight(req_id) {
             peer.in_flight.clear();
             peer.probing = true;
             peer.next_seq = peer.match_seq + 1;
@@ -600,11 +685,16 @@ impl Core {
             return conflict_seq.min(self.local_durable_seq + 1).max(1);
         }
         let pos = self.entry_epochs.partition_point(|&e| e <= conflict_epoch);
-        if pos > 0 && self.entry_epochs[pos - 1] == conflict_epoch {
-            let seq = self.hard.snapshot_seq + pos as u64;
-            return (seq + 1).min(conflict_seq).max(1);
+        let last_of_epoch = if pos > 0 && self.entry_epochs[pos - 1] == conflict_epoch {
+            Some(self.hard.snapshot_seq + pos as u64)
+        } else {
+            // The epoch ends at or below the floor: from there on only a snapshot.
+            (conflict_epoch == self.hard.snapshot_epoch).then_some(self.hard.snapshot_seq)
+        };
+        match last_of_epoch {
+            Some(seq) => (seq + 1).min(conflict_seq).max(1),
+            None => conflict_seq.max(1),
         }
-        conflict_seq.max(1)
     }
 
     fn first_seq_of_epoch(&self, epoch: u64, up_to: u64) -> u64 {
@@ -800,7 +890,8 @@ impl Core {
             Ok(v) => v,
             Err(()) => return self.reject_append(self.last_seq() + 1, 0, stepped_down, write_meta),
         };
-        let match_seq = req.prev_seq + req.entries.len() as u64;
+        // Below the floor the log is committed, so it is the primary's: an older batch does not lower the match.
+        let match_seq = (req.prev_seq + req.entries.len() as u64).max(self.hard.snapshot_seq);
         let append = match first_idx {
             Some(0) => req.entries,
             Some(start) => req.entries.split_off(start),

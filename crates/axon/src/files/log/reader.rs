@@ -224,9 +224,7 @@ impl DurableIndex {
                 self.keys.entry(key).or_default().apply_checkpoint(at, loc);
             }
             DurableOp::Trim { key, at, .. } => {
-                if let Some(k) = self.keys.get_mut(&key) {
-                    k.apply_trim(at);
-                }
+                self.keys.entry(key).or_default().apply_trim(at);
             }
             DurableOp::Remove { key, at, .. } => {
                 if let Some(k) = self.keys.get_mut(&key) {
