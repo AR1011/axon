@@ -1,11 +1,14 @@
 //! Paxos leases in the World: a holder whose clock drifts, one starved of CPU, an acceptor whose wall clock steps back,
 //! owners paused past their leases, an owner that restarts inside its own lease, a grant that arrives after its start
-//! gave up, a holder suspended past its lease, and reads of a restarted acceptor's warm-up from the test's thread.
+//! gave up, a holder suspended past its lease, reads of a restarted acceptor's warm-up from the test's thread, and a
+//! lease watch across an acceptor's restart.
 //! Then near links, and kinds that are leased beside kinds that are not.
 //! Keyed accounts write to a ledger fenced by the lease epoch, and a client keeps depositing throughout; tickers write
 //! it on their own.
 mod accounts;
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,8 +18,9 @@ use accounts::{
 };
 use axon::{Actor, ActorSystem, Context};
 use axon_cluster::{
-    ActorProtocol, CallError, Cluster, ClusterConfig, ClusterError, MemoryDiscovery, Near, PaxosConfig, PaxosLeases,
-    Placement, Rejection, Reply, SpawnContext, SpawnRefusal, WireProtocol,
+    ActorProtocol, CallError, Cluster, ClusterConfig, ClusterError, LeaseSnapshot, MemoryDiscovery, Near,
+    OwnershipAuthority, PaxosConfig, PaxosLeases, Placement, Rejection, Reply, SpawnContext, SpawnRefusal,
+    WireProtocol,
 };
 use axon_net::{LinkTimings, SharedSecret};
 use axon_testkit::world::{Crash, Host, Wire, World, WorldConfig};
@@ -222,6 +226,70 @@ fn a_restarted_acceptor_warms_up_on_its_own_clock_whichever_thread_reads_it() {
         assert_eq!(left - later, two.min(left), "seed {seed}: the seed's warm-up left {left:?}, 2 s later {later:?}");
         // A little over one lease (6 s) after its start.
         w.run_until("b warmed up", Duration::from_secs(10), |_| warming(&node) == (false, false, false));
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_watch_across_an_acceptors_restart_parks_again_and_sees_the_next_change() {
+    const KEY: &str = "coord/watched";
+    // Takes the lease on c, writes `value` under it and lets it go: three changes on every acceptor.
+    fn write(w: &mut World<Node>, value: &'static [u8]) {
+        let task = w.spawn_on("c", move |n| async move {
+            let client = n.cluster.leases().expect("paxos leases attached");
+            let guard = client.acquire(KEY).await.unwrap();
+            guard.set_value(Some(Bytes::from_static(value))).await.unwrap();
+            guard.release().await.unwrap();
+        });
+        w.join(task).unwrap();
+    }
+    check_seeds(seeds(0..8), |seed| {
+        let (mut w, _) = accounts(WorldConfig { seed, ..WorldConfig::default() });
+        // Past the acceptors' initial warm-up.
+        w.run_for(Duration::from_secs(8).saturating_sub(w.now()));
+        // a watches as `LeaseWatch::changed` does, counting its rounds and keeping its latest snapshot.
+        let (rounds, stop) = (Rc::new(Cell::new(0u64)), Rc::new(Cell::new(false)));
+        let last: Rc<RefCell<Option<LeaseSnapshot>>> = Rc::default();
+        let watch = w.spawn_on("a", {
+            let (rounds, last, stop) = (rounds.clone(), last.clone(), stop.clone());
+            move |n| async move {
+                while !stop.get() {
+                    rounds.set(rounds.get() + 1);
+                    let prev = last.borrow().clone();
+                    // The longest an acceptor holds a watch.
+                    if let Ok(snap) = n.leases.wait_change(KEY, prev.as_ref(), Duration::from_secs(5)).await {
+                        *last.borrow_mut() = Some(snap);
+                    }
+                }
+            }
+        });
+        // a's latest snapshot has the key free, holding `value`.
+        let saw = |value: &[u8]| {
+            last.borrow().as_ref().is_some_and(|s| s.holder.is_none() && s.value.as_deref() == Some(value))
+        };
+        write(&mut w, b"v1");
+        w.run_until("a's watch saw v1", Duration::from_secs(10), |_| saw(b"v1"));
+        // Long enough for a to note every acceptor's version of the key, b's above 0.
+        w.run_for(Duration::from_secs(2));
+
+        // b comes back from its log with the key, its version of it 0 again.
+        w.crash("b", Crash::Process);
+        w.run_for(Duration::from_secs(1));
+        w.restart("b");
+        let warm = |w: &World<Node>| w.read("b", |n| !n.leases.warming()).unwrap_or(false);
+        w.run_until("b warmed up", Duration::from_secs(15), warm);
+        // A round that b answers with its new version, then rounds that each wait out the hold.
+        w.run_for(Duration::from_secs(6));
+        let before = rounds.get();
+        w.run_for(Duration::from_secs(20));
+        let idle = rounds.get() - before;
+        assert!(idle <= 8, "seed {seed}: {idle} watch rounds in 20 s with nothing changing, a 5 s hold each");
+
+        write(&mut w, b"v2");
+        w.run_until("a's watch saw v2", Duration::from_secs(1), |_| saw(b"v2"));
+        stop.set(true);
+        w.join(watch).unwrap();
+        println!("world digest watch_restart seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }

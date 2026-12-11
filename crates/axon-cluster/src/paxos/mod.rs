@@ -1444,6 +1444,17 @@ impl Shared {
         self.cfg.acceptors.iter().position(|a| a == local)
     }
 
+    /// Records `ver` as acceptor `idx`'s version of `key` if the entry still holds `sent`, the version this watch sent.
+    /// Not `max`: an acceptor that restarted or swept the key answers lower, and every watch would return at once.
+    /// Not a plain store: a later watch may have recorded a newer answer already.
+    fn note_watch_version(&self, key: &str, idx: usize, sent: u64, ver: u64) {
+        if let Some(vs) = self.watch_versions.lock().get_mut(key)
+            && vs[idx] == sent
+        {
+            vs[idx] = ver;
+        }
+    }
+
     async fn wait_change_quorum(
         self: &Arc<Self>,
         key: &str,
@@ -1454,15 +1465,9 @@ impl Shared {
         if last.is_none() {
             let (snap, _) = self.inspect_quorum(key).await?;
             if let (Some(idx), Some(acc)) = (local_idx, self.acceptor.get()) {
-                let ver = acc.lock().core.key_version(key);
+                // Read under the map's lock: a plain store of a version read before it could undo a newer answer.
                 let mut map = self.watch_versions.lock();
-                if let Some(vs) = map.get_mut(key) {
-                    vs[idx] = vs[idx].max(ver);
-                } else {
-                    let mut arr = [0u64; MAX_ACCEPTORS];
-                    arr[idx] = ver;
-                    map.insert(Arc::from(key), arr);
-                }
+                map.entry(Arc::from(key)).or_default()[idx] = acc.lock().core.key_version(key);
             }
             return Ok(snap);
         }
@@ -1482,9 +1487,7 @@ impl Shared {
         if let (Some(idx), Some(acc)) = (local_idx, self.acceptor.get()) {
             let cur_ver = acc.lock().core.key_version(key);
             if cur_ver != prev_versions[idx] {
-                if let Some(vs) = self.watch_versions.lock().get_mut(key) {
-                    vs[idx] = vs[idx].max(cur_ver);
-                }
+                self.note_watch_version(key, idx, prev_versions[idx], cur_ver);
                 let (snap, _) = self.inspect_quorum(key).await?;
                 return Ok(snap);
             }
@@ -1520,9 +1523,7 @@ impl Shared {
                 if let Some((idx, ver)) = res
                     && ver != prev_versions[idx]
                 {
-                    if let Some(vs) = self.watch_versions.lock().get_mut(key) {
-                        vs[idx] = vs[idx].max(ver);
-                    }
+                    self.note_watch_version(key, idx, prev_versions[idx], ver);
                     break;
                 }
             }
