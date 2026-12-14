@@ -1995,3 +1995,65 @@ fn a_refused_want_for_a_key_not_open_leaves_no_placeholder() {
     assert_eq!(told(&mut origin, now), vec![]);
     assert_eq!(origin.stats().hub.streams, 0);
 }
+
+// ---- relaying per namespace ----
+
+/// What a node set to relay `pulled` and not `refused` does with a key of each that it does not have: its own
+/// subscriber's answer, a child's, and its feeds after each and after it closes a followed stream of the namespace.
+fn relays_one_namespace_of_two(cfg: CoreConfig, pulled: &str, refused: &str) {
+    let now = Instant::now();
+    let (n, c, p) = (PeerId::new("n", 1), PeerId::new("c", 1), PeerId::new("p", 1));
+    let mut node = RelayCore::new(&n, AllowAll, cfg).expect("a valid config");
+    let mut revision = 0;
+    let mut asked = |node: &mut RelayCore, key: &StreamKey| {
+        revision += 1;
+        let wants = vec![Want { key: key.clone(), epoch: 1, start: StartPosition::Live, snapshot: false }];
+        let interest = Interest { revision, whole: Some((None, None)), wants, ..Default::default() };
+        node.handle_interest(&c, interest, now).expect("an interest the node holds")[0].status
+    };
+
+    let (local, child) = (StreamKey::new(refused, "local"), StreamKey::new(refused, "child"));
+    assert_eq!(node.subscribe(&local, SubscribeOptions::default()), Err(StreamError::UnknownStream));
+    assert_eq!(asked(&mut node, &child), Status::UnknownStream);
+    let stats = node.stats();
+    assert_eq!((stats.feeds, stats.orphaned, stats.hub.streams), (0, 0, 0), "a refused key leaves nothing");
+
+    // A stream of it that the node originates is followed, and its close leaves the follower with no feed.
+    let own = StreamKey::new(refused, "own");
+    node.open_stream(&own, 1, DeliveryPolicy::ReplayRequired).expect("opens");
+    node.subscribe(&own, SubscribeOptions::default()).expect("follows its own stream");
+    assert_eq!(asked(&mut node, &own), Status::Ok);
+    node.close_stream(&own).expect("closes");
+    assert_eq!(node.stats().feeds, 0, "a closed stream with nowhere to pull from is not pulled");
+    assert!(node.reconcile(std::slice::from_ref(&p), now).is_empty(), "nothing of {refused} is asked of a parent");
+
+    let (local, child) = (StreamKey::new(pulled, "local"), StreamKey::new(pulled, "child"));
+    node.subscribe(&local, SubscribeOptions::default()).expect("waits for a parent");
+    assert_eq!(asked(&mut node, &child), Status::Ok);
+    assert_eq!(node.stats().feeds, 2);
+    let own = StreamKey::new(pulled, "own");
+    node.open_stream(&own, 1, DeliveryPolicy::ReplayRequired).expect("opens");
+    node.subscribe(&own, SubscribeOptions::default()).expect("follows its own stream");
+    node.close_stream(&own).expect("closes");
+    assert_eq!(node.stats().feeds, 3, "a closed stream its follower still wants is pulled from a parent");
+    let wanted: BTreeSet<StreamKey> =
+        node.reconcile(std::slice::from_ref(&p), now).into_iter().flat_map(|(_, i)| i.wants).map(|w| w.key).collect();
+    assert_eq!(wanted, BTreeSet::from([local, child, own]));
+}
+
+/// A node that pulls one namespace and only originates the rest refuses an unknown stream of the rest, and does not
+/// pull one it closed. Before, tiers for any namespace made it a relay of all: the key waited on a feed that no parent
+/// could ever serve, and its children's branches ended `UpstreamLost` at `upstream_timeout`.
+#[test]
+fn an_origin_that_pulls_one_namespace_refuses_unknown_streams_of_the_others() {
+    let cfg =
+        CoreConfig { relay: false, relay_by_namespace: BTreeMap::from([("metrics".to_owned(), true)]), ..scaled() };
+    relays_one_namespace_of_two(cfg, "metrics", "events");
+}
+
+/// A relay with one namespace it has no tiers for refuses that namespace's unknown streams, and pulls the rest.
+#[test]
+fn a_relay_with_no_tiers_for_one_namespace_refuses_its_unknown_streams() {
+    let cfg = CoreConfig { relay: true, relay_by_namespace: BTreeMap::from([("local".to_owned(), false)]), ..scaled() };
+    relays_one_namespace_of_two(cfg, "events", "local");
+}

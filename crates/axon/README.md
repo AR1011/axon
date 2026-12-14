@@ -167,7 +167,7 @@ axon-cluster
     cluster.quotas_starting()   a new or restarted replica still pulls the others' rows: /readyz waits for it
 
 axon-stream (feature cluster)
-  StreamNode::start(&cluster, StreamNodeConfig::new(upstream_label_tiers).upstream_for(namespace, tiers)).await?
+  StreamNode::start(&cluster, StreamNodeConfig::new(upstream_label_tiers).upstream_for(namespace, tiers)).await?   a namespace with no tiers (vec![]) is never pulled: a key of it not open here is UnknownStream, to subscribers and children
     .relay_timings(namespace, RelayTimings { upstream_timeout, hold_down })   that namespace's keys ; cfg.core.timings the rest's, default 3 s and 10 s
     .lane(namespace, Lane::Bulk)   its pushes' lane, Live by default: Bulk for a namespace that moves much more than the node's calls ; interests go on Control, within .core.max_interest_bytes, which start lowers to its max_frame ; start refuses Control, and a max_push_bytes past the max_frame of a lane in use
     .limit(namespace, NamespaceLimits { subscriptions, ring_bytes, records_per_sec, bytes_per_sec, open_streams, parked_keys }) ; .quotas = Some(quotas)   on each node: subscriptions, ring_bytes, parked_keys ; across the cluster, and refused at start without quotas: the rest

@@ -359,7 +359,7 @@ impl Subs {
 }
 
 /// The `lim` load on `node`, whose streams `lim/<me>-0..2` this node opens for 2 to 6 s at a time, publishing to each
-/// every 10 ms, while six subscribers hold subscriptions to them for 1 to 3 s.
+/// every 10 ms, while six subscribers hold subscriptions to the open ones for 1 to 3 s.
 pub fn lim(node: &StreamNode, me: &str) {
     let Some(q) = Q.get() else { return };
     let grid = |k, max: Option<u64>, w| Grid::new(k, max.unwrap_or(0), w);
@@ -454,6 +454,8 @@ async fn subscriber(node: StreamNode, key: StreamKey, subs: Arc<Subs>) {
                 subs.held.fetch_sub(1, Relaxed);
                 drop(sub);
             }
+            // Not open now: `lim` has no tiers, so a stream its opener holds closed is unknown here, not waited for.
+            Err(StreamError::UnknownStream) => sleep(Duration::from_millis(200)).await,
             Err(e) => {
                 let c = if retry(&e).is_some() { &subs.refused } else { &subs.errors };
                 c.fetch_add(1, Relaxed);

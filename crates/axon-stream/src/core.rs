@@ -310,8 +310,13 @@ pub struct CoreConfig {
     /// Namespaces for which relays maintain a bounded local `MemoryState` cache so downstream
     /// `SnapshotThenLive` subscribers are served locally without crossing upstream to the origin.
     pub cache_compacted: BTreeMap<String, CompactLimits>,
-    /// Whether this node pulls streams it does not originate from a parent. A `StreamNode` sets it from its tiers.
+    /// Whether this node pulls streams it does not originate from a parent, in every namespace without its own answer
+    /// in `relay_by_namespace`. A `StreamNode` sets both from its tiers.
     pub relay: bool,
+    /// Namespaces that differ from `relay`: `false` for one this node has nowhere to pull from, whose unknown streams
+    /// are refused `UnknownStream` instead of waiting on a parent that cannot come; `true` for one with parents of its
+    /// own on a node that otherwise only originates.
+    pub relay_by_namespace: BTreeMap<String, bool>,
     /// The timings of every namespace without its own in `timings_by_namespace`.
     pub timings: RelayTimings,
     pub timings_by_namespace: BTreeMap<String, RelayTimings>,
@@ -370,6 +375,7 @@ impl Default for CoreConfig {
             branch_by_namespace: BTreeMap::new(),
             cache_compacted: BTreeMap::new(),
             relay: true,
+            relay_by_namespace: BTreeMap::new(),
             timings: RelayTimings::default(),
             timings_by_namespace: BTreeMap::new(),
             linger: Duration::from_secs(5),
@@ -391,6 +397,15 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
+    /// Whether this node pulls the streams of `key`'s namespace that it does not originate.
+    #[inline]
+    fn relays(&self, key: &StreamKey) -> bool {
+        if self.relay_by_namespace.is_empty() {
+            return self.relay;
+        }
+        self.relay_by_namespace.get(key.namespace()).copied().unwrap_or(self.relay)
+    }
+
     #[inline]
     fn timings(&self, key: &StreamKey) -> RelayTimings {
         if self.timings_by_namespace.is_empty() {
@@ -2430,7 +2445,7 @@ impl<A: Authorizer> RelayCore<A> {
     /// the position it closed at, so an open of the same generation goes on from there; then from its record 1, as
     /// the next generation may be any number.
     fn repull(&mut self, key: &StreamKey, last: Option<Cursor>) {
-        if self.hub.demand_count(key) == 0 || !self.cfg.relay {
+        if self.hub.demand_count(key) == 0 || !self.cfg.relays(key) {
             if self.feeds.contains_key(key) {
                 self.unfeed(key);
             }
@@ -2759,7 +2774,7 @@ impl<A: Authorizer> RelayCore<A> {
             self.wakes.reconcile();
             return Ok(());
         }
-        if !self.cfg.relay {
+        if !self.cfg.relays(key) {
             return Err(StreamError::UnknownStream);
         }
         let policy = self.relay_policy(key);

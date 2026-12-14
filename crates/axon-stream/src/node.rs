@@ -100,7 +100,8 @@ pub struct StreamNodeConfig {
     /// of this node's id, so children spread over the tier and each keeps a stable choice.
     /// Empty for an origin. A relay's tiers must not match its own children.
     pub upstream: Vec<BTreeMap<String, String>>,
-    /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks.
+    /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks. See
+    /// [`upstream_for`](Self::upstream_for).
     pub upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
     /// Per-namespace parent ranking strategy overriding [`ParentRouting::BySubscriber`].
     pub parent_routing: BTreeMap<String, ParentRouting>,
@@ -201,7 +202,9 @@ impl StreamNodeConfig {
         self
     }
 
-    /// Streams in `namespace` are pulled from these tiers instead of `upstream`.
+    /// Streams in `namespace` are pulled from these tiers instead of `upstream`. No tiers (`vec![]`) makes this node
+    /// origin-only for the namespace: a stream of it that is not open here is refused `UnknownStream` at once, where
+    /// tiers that match no member now leave it waiting for one.
     pub fn upstream_for(mut self, namespace: impl Into<String>, tiers: Vec<BTreeMap<String, String>>) -> Self {
         self.upstream_by_namespace.insert(namespace.into(), tiers);
         self
@@ -921,7 +924,9 @@ impl StreamNode {
             return Err(ClusterError::Config("a claim is for a namespace on demand"));
         }
         let mut core = cfg.core;
-        core.relay = !cfg.upstream.is_empty() || !cfg.upstream_by_namespace.is_empty();
+        core.relay = !cfg.upstream.is_empty();
+        core.relay_by_namespace =
+            cfg.upstream_by_namespace.iter().map(|(ns, tiers)| (ns.clone(), !tiers.is_empty())).collect();
         // Interests go on Control.
         core.max_interest_bytes = core.max_interest_bytes.min(cluster.max_frame(Lane::Control));
         let mut core = RelayCore::new(&me, cfg.authorizer, core).map_err(|_| ClusterError::Config("stream limits"))?;
@@ -1328,8 +1333,9 @@ impl StreamNode {
         scheduled
     }
 
-    /// On a node with upstream tiers, subscribing to a stream it does not have starts pulling it. A
-    /// `Live` subscription follows the key: a restart or a close and re-open is a new `Ready`, not an end.
+    /// On a node with tiers for the key's namespace, subscribing to a stream it does not have starts pulling it; with
+    /// none it is `UnknownStream`. A `Live` subscription follows the key: a restart or a close and re-open is a new
+    /// `Ready`, not an end.
     pub fn subscribe(&self, key: &StreamKey, options: SubscribeOptions) -> Result<Subscription, StreamError> {
         let inbox = Arc::new(Mutex::new(Inbox { events: VecDeque::new(), behind: true, open: true, waker: None }));
         let id = self.0.with(|core| core.subscribe(key, options))?;
