@@ -244,6 +244,9 @@ event as a message; see the sources section of the actors guide.
   its own tiers: `StreamNodeConfig::new(tiers).upstream_for("candles", vec![labels(&[("role", "processor")])])`
   asks those for `candles/*` and the default tiers for everything else, instead of trying tiers that will refuse.
   A namespace's tiers never fall back to the default: with no member matching them its streams wait.
+  A namespace with no tiers at all (an origin's default `vec![]`, or `upstream_for("local", vec![])` on a relay) is
+  never pulled: a stream of it that the node does not originate is `UnknownStream` at once, to its own subscribers
+  and to its children, whatever the node pulls in other namespaces.
 - **Any depth, no loops.** A relay pulls from a relay the same way it pulls from an origin. A parent answers each
   wanted stream with the path it crosses, origin first (`[origin, relay-1]`). A child that finds its own id in the
   path, or a path of `MAX_PATH` (32) nodes, refuses that parent with `loop` and takes the next candidate, so tiers that
