@@ -24,4 +24,28 @@ A follower that needs entries below the primary's floor is sent an `InstallSnaps
 follower takes the primary's floor and gets the entries after it as usual. Without a snapshot (the default returns
 `Ok(0)`) the follower stays behind, asked again at most once a heartbeat, and the other voters go on.
 
+## Who is trusted for what
+
+A replica judges every peer message by the node its session authenticated, never by the ids in the body, and checks
+it against the group's voters and its lease. It does this whatever `ClusterConfig::authorizer` allows, so a member
+outside the group, or one that only has the cluster's credential, cannot lead it.
+
+| Message | Taken only from |
+|---|---|
+| `Append`, heartbeat, `InstallSnapshot` | a voter, under its own id, at an epoch the lease service has shown this replica, and not at the newest one while the lease shows another member holding it; or the lease's holder under no voter's id (a primary that replaced itself). A snapshot is fetched from that member, not from a name in the body |
+| `Vote` | a voter, about itself, on the same terms for the epoch it asks for |
+| `PreVote`, `Switchover` | a voter, about itself |
+| answers | the voter the request went to, over its session |
+
+A primary writes the voters into the lease again under its epoch before it asks for votes, so a quorum read of the
+lease shows that epoch even when it names no holder. A claim the replica cannot back yet, as when its lease watch
+lags a new primary, waits for one quorum read of the lease (16 requests at most); refused after it, the request goes
+unanswered and changes nothing.
+
+Still trusted: a voter, not to claim an epoch the lease shows but another voter holds; the primary, for the entries
+and commit index it sends, as in any crash-tolerant protocol; the lease service, for the epochs it grants and who
+holds them. Node ids are only as strong as the transport's
+credential: under `SharedSecret` any holder of the secret can claim any node id, so use `CertificateIdentity` when the
+group's members must be told apart ([cluster § Security](../axon/guide/cluster.md#security)).
+
 See [the TLA+ model](../../spec/tla/ReplGroup.tla) for the formally checked safety invariants.

@@ -102,6 +102,27 @@ pub enum AppendHandleResult {
         match_seq: u64,
         leader_commit: u64,
     },
+    /// The sender's claim does not hold with what this replica knows: nothing changed, and nothing is answered.
+    Unverified,
+}
+
+/// A message's claim to lead, or to stand for election, at an epoch, judged by [`Core::claim`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Claim {
+    /// Below this replica's epoch: refused, with the epoch in the answer.
+    Stale,
+    /// The lease service has shown the epoch, and no other member holding it.
+    Backed,
+    /// Not shown by the voters or the lease as this replica last read them.
+    Unverified,
+}
+
+/// What [`Core::follow`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Follow {
+    Stale,
+    Unverified,
+    Now { stepped_down: bool, write_meta: Option<HardState> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +147,10 @@ pub struct Core {
     applied_index: u64,
     peers: Vec<PeerProgress>,
     next_req_id: u64,
+    /// The highest epoch of the group's lease this replica has read from the lease service or been granted.
+    lease_epoch: u64,
+    /// The member last seen holding the lease at `lease_epoch`, if a read named one: a quorum read may not.
+    lease_holder: Option<String>,
 }
 
 impl Core {
@@ -153,7 +178,74 @@ impl Core {
             applied_index: base_seq,
             peers: Vec::new(),
             next_req_id: 1,
+            lease_epoch: 0,
+            lease_holder: None,
         }
+    }
+
+    /// Notes the group's lease as the lease service shows it: held by `holder` at `epoch`, or by none. What this
+    /// replica knows of it only grows, so a late or stale report changes nothing.
+    pub fn note_lease(&mut self, holder: Option<&str>, epoch: u64) {
+        if epoch > self.lease_epoch {
+            self.lease_epoch = epoch;
+            self.lease_holder = holder.map(str::to_owned);
+        } else if epoch == self.lease_epoch
+            && let Some(holder) = holder
+            && self.lease_holder.as_deref() != Some(holder)
+        {
+            self.lease_holder = Some(holder.to_owned());
+        }
+    }
+
+    /// Whether the member `from` is the voter `id`.
+    #[inline]
+    pub fn voter_named(&self, from: &str, id: u32) -> bool {
+        self.voters.voter_by_name(from).is_some_and(|v| v.node_id == id)
+    }
+
+    /// Whether `epoch` is at most one the lease service has shown this replica.
+    #[inline]
+    pub fn lease_backs(&self, epoch: u64) -> bool {
+        epoch <= self.lease_epoch
+    }
+
+    /// Judges the claim `(id, epoch)` of a message that came from `from`, the authenticated node of its session,
+    /// never from its body. `from` must be the voter `id`, or, unless `voter`, the lease's holder while `id` names no
+    /// voter (a primary that replaced itself). At this replica's epoch or above, `epoch` must be one the lease service
+    /// has shown, and not the newest one while it shows another member holding it.
+    pub fn claim(&self, from: &str, id: u32, epoch: u64, voter: bool) -> Claim {
+        let holder = self.lease_holder.as_deref() == Some(from);
+        let named = match self.voters.voter_by_name(from) {
+            Some(v) => v.node_id == id,
+            None => !voter && holder && !self.voters.contains(id),
+        };
+        if !named {
+            return Claim::Unverified;
+        }
+        if epoch < self.hard.current_epoch {
+            return Claim::Stale;
+        }
+        let held_by_another = epoch == self.lease_epoch && self.lease_holder.is_some() && !holder;
+        if self.lease_backs(epoch) && !held_by_another { Claim::Backed } else { Claim::Unverified }
+    }
+
+    /// Follows the primary `primary_id`, the member `from`, at `epoch` once its claim is backed; the epoch raised
+    /// is to be written before an answer.
+    pub fn follow(&mut self, from: &str, primary_id: u32, epoch: u64) -> Follow {
+        match self.claim(from, primary_id, epoch, false) {
+            Claim::Stale => return Follow::Stale,
+            Claim::Unverified => return Follow::Unverified,
+            Claim::Backed => {}
+        }
+        let stepped_down = !matches!(self.role, ReplRole::Follower { .. });
+        let raised = epoch > self.hard.current_epoch;
+        if raised {
+            self.hard.current_epoch = epoch;
+            self.hard.voted_for = None;
+        }
+        self.role = ReplRole::Follower { primary: Some(primary_id), epoch };
+        self.peers.clear();
+        Follow::Now { stepped_down, write_meta: raised.then_some(self.hard) }
     }
 
     #[inline]
@@ -405,9 +497,11 @@ impl Core {
         if epoch <= self.hard.current_epoch {
             return Err(ReplError::Fenced);
         }
-        if !self.voters.contains(self.node_id) {
+        let Some(me) = self.voters.voter(self.node_id) else {
             return Err(ReplError::NotPrimary { hint: None });
-        }
+        };
+        let me = me.node_name.clone();
+        self.note_lease(Some(&me), epoch);
         self.hard.current_epoch = epoch;
         self.hard.voted_for = Some(self.node_id);
         self.role = ReplRole::Candidate { epoch };
@@ -707,21 +801,27 @@ impl Core {
     }
 
     /// Evaluates a pre-vote request without mutating durable hard state.
-    pub fn handle_pre_vote(&self, req: &PreVoteReq, allow_disrupt: bool) -> PreVoteResp {
+    pub fn handle_pre_vote(&self, from: &str, req: &PreVoteReq, allow_disrupt: bool) -> PreVoteResp {
         let granted = allow_disrupt
+            && self.voter_named(from, req.candidate_id)
             && req.epoch_hint >= self.hard.current_epoch
             && self.log_up_to_date(req.last_log_epoch, req.last_log_seq);
         PreVoteResp { voter_id: self.node_id, current_epoch: self.hard.current_epoch, granted }
     }
 
-    /// Evaluates a formal fenced vote request; caller MUST persist `write_meta` durably before replying.
-    pub fn handle_vote(&mut self, req: &VoteReq) -> VoteHandleResult {
-        if req.epoch < self.hard.current_epoch {
-            return VoteHandleResult {
+    /// Evaluates a formal fenced vote request from the member `from`; caller MUST persist `write_meta` durably before
+    /// replying. `None` when the candidate's [claim](Self::claim) does not hold: nothing changed.
+    pub fn handle_vote(&mut self, from: &str, req: &VoteReq) -> Option<VoteHandleResult> {
+        let claim = self.claim(from, req.candidate_id, req.epoch, true);
+        if claim == Claim::Unverified {
+            return None;
+        }
+        if claim == Claim::Stale {
+            return Some(VoteHandleResult {
                 resp: VoteResp { voter_id: self.node_id, epoch: self.hard.current_epoch, granted: false },
                 stepped_down: false,
                 write_meta: None,
-            };
+            });
         }
 
         let mut meta_changed = false;
@@ -742,11 +842,11 @@ impl Core {
             meta_changed = true;
         }
 
-        VoteHandleResult {
+        Some(VoteHandleResult {
             resp: VoteResp { voter_id: self.node_id, epoch: self.hard.current_epoch, granted },
             stepped_down,
             write_meta: meta_changed.then_some(self.hard),
-        }
+        })
     }
 
     #[inline]
@@ -774,28 +874,17 @@ impl Core {
 
     fn validate_append_prefix(
         &mut self,
+        from: &str,
         epoch: u64,
         primary_id: u32,
         prev_seq: u64,
         prev_epoch: u64,
     ) -> Result<(bool, Option<HardState>), AppendHandleResult> {
-        if epoch < self.hard.current_epoch {
-            return Err(self.reject_append(0, 0, false, None));
-        }
-
-        let mut meta_changed = false;
-        let mut stepped_down = false;
-        if epoch > self.hard.current_epoch {
-            stepped_down = !matches!(self.role, ReplRole::Follower { .. });
-            self.hard.current_epoch = epoch;
-            self.hard.voted_for = None;
-            meta_changed = true;
-        } else if !matches!(self.role, ReplRole::Follower { .. }) {
-            stepped_down = true;
-        }
-        self.role = ReplRole::Follower { primary: Some(primary_id), epoch };
-        self.peers.clear();
-        let write_meta = meta_changed.then_some(self.hard);
+        let (stepped_down, write_meta) = match self.follow(from, primary_id, epoch) {
+            Follow::Stale => return Err(self.reject_append(0, 0, false, None)),
+            Follow::Unverified => return Err(AppendHandleResult::Unverified),
+            Follow::Now { stepped_down, write_meta } => (stepped_down, write_meta),
+        };
 
         if prev_seq > self.last_seq() {
             return Err(self.reject_append(self.last_seq() + 1, 0, stepped_down, write_meta));
@@ -876,24 +965,31 @@ impl Core {
         Ok((truncate_after, first_append_idx))
     }
 
-    /// Evaluates an incoming `AppendReq` from a primary, taking ownership of `req.entries` without cloning.
+    /// Evaluates an incoming `AppendReq` that came from the member `from`, taking its entries without cloning when it
+    /// is accepted; refused [`Unverified`](AppendHandleResult::Unverified), `req` is left as it came.
     ///
     /// Caller MUST execute the returned WAL operations and await durability before sending
     /// `AppendResp { success: true }` or calling [`Self::on_follower_durable`].
-    pub fn handle_append(&mut self, mut req: AppendReq) -> AppendHandleResult {
+    pub fn handle_append(&mut self, from: &str, req: &mut AppendReq) -> AppendHandleResult {
         let (stepped_down, write_meta) =
-            match self.validate_append_prefix(req.epoch, req.primary_id, req.prev_seq, req.prev_epoch) {
+            match self.validate_append_prefix(from, req.epoch, req.primary_id, req.prev_seq, req.prev_epoch) {
                 Ok(v) => v,
                 Err(reject) => return reject,
             };
-        let (truncate_after, first_idx) = match self.merge_entry_epochs(req.prev_seq, &req.entries) {
+        // A primary writes entries of its epoch or older: one above it is no entry it wrote.
+        let merged = if req.entries.iter().any(|e| e.epoch > req.epoch) {
+            Err(())
+        } else {
+            self.merge_entry_epochs(req.prev_seq, &req.entries)
+        };
+        let (truncate_after, first_idx) = match merged {
             Ok(v) => v,
             Err(()) => return self.reject_append(self.last_seq() + 1, 0, stepped_down, write_meta),
         };
         // Below the floor the log is committed, so it is the primary's: an older batch does not lower the match.
         let match_seq = (req.prev_seq + req.entries.len() as u64).max(self.hard.snapshot_seq);
         let append = match first_idx {
-            Some(0) => req.entries,
+            Some(0) => std::mem::take(&mut req.entries),
             Some(start) => req.entries.split_off(start),
             None => Vec::new(),
         };

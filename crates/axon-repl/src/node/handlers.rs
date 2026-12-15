@@ -8,9 +8,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::config::{ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
-use crate::core::{AppendHandleResult, AppendRespOutcome, InstalledSnapshot, SendPlan};
+use crate::core::{AppendHandleResult, AppendRespOutcome, Follow, InstalledSnapshot, SendPlan};
 use crate::election::{Stage1Outcome, Stage1Params, Stage2Params, run_stage1, run_stage2};
-use crate::rpc::{PrimaryPublication, send_raw_peer_request};
+use crate::rpc::{PrimaryPublication, lease_key, send_raw_peer_request};
 use crate::storage::{WalEntries, WalNotify};
 use crate::wire::{
     AppendReq, AppendResp, ENTRY_BODY_HEADER, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse,
@@ -20,7 +20,7 @@ use crate::wire::{
 
 use super::{
     COLD_WAL_ENTRIES_PER_BATCH, Coordinator, FloorReply, InternalEvent, MAX_ENTRIES_PER_BATCH, MAX_EVENT_DRAIN,
-    PendingPeerRpc, PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
+    MAX_PARKED, PendingPeerRpc, PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
 };
 
 type SharedAppendCache = Option<(u64, u64, u64, u64, u64, u64, Bytes)>;
@@ -261,14 +261,27 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         need_apply = true;
                     }
                 }
-                InternalEvent::Rpc { req, reply } => {
+                InternalEvent::Rpc { from, req, reply } => {
                     if need_apply && matches!(req, PeerRequest::InstallSnapshot(_)) {
                         self.apply_newly_committed().await;
                         need_apply = false;
                     }
-                    self.handle_rpc(req, reply, &mut need_apply).await;
+                    self.handle_rpc(from, req, reply, false, &mut need_apply).await;
                 }
                 InternalEvent::LeaseChanged(snap) => self.handle_lease_changed(snap),
+                InternalEvent::LeaseRead(read) => {
+                    self.lease_read_out = false;
+                    if let Ok(snap) = read {
+                        self.note_lease(&snap);
+                    }
+                    for (from, req, reply) in std::mem::take(&mut self.parked) {
+                        if need_apply && matches!(req, PeerRequest::InstallSnapshot(_)) {
+                            self.apply_newly_committed().await;
+                            need_apply = false;
+                        }
+                        self.handle_rpc(from, req, reply, true, &mut need_apply).await;
+                    }
+                }
                 InternalEvent::ElectionStage1 { attempt, outcome } => self.handle_election_stage1(attempt, outcome),
                 InternalEvent::VotesCollected { epoch, won, max_epoch } => {
                     if need_apply {
@@ -320,12 +333,34 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
     }
 
-    fn handle_lease_changed(&mut self, snap: LeaseSnapshot) {
-        if let Some(bytes) = snap.value
-            && let Some(vc) = decode_voter_config(bytes)
-        {
+    /// Takes the voters and the lease from what the lease service shows.
+    fn note_lease(&mut self, snap: &LeaseSnapshot) {
+        if let Some(vc) = snap.value.clone().and_then(decode_voter_config) {
             let _ = self.core.apply_voter_config(vc);
         }
+        self.core.note_lease(snap.holder.as_deref(), snap.epoch);
+    }
+
+    /// Holds a request whose claim this replica cannot judge yet and reads the lease again, once for all of them; a
+    /// request past [`MAX_PARKED`] is dropped unanswered.
+    fn park(&mut self, from: String, req: PeerRequest, reply: Option<Reply>) {
+        if self.parked.len() >= MAX_PARKED {
+            return;
+        }
+        self.parked.push((from, req, reply));
+        if self.lease_read_out {
+            return;
+        }
+        self.lease_read_out = true;
+        let (leases, key, evt_tx) = (self.leases.clone(), lease_key(&self.cfg.group), self.evt_tx.clone());
+        tokio::spawn(async move {
+            let read = leases.get(&key).await;
+            let _ = evt_tx.send(InternalEvent::LeaseRead(read)).await;
+        });
+    }
+
+    fn handle_lease_changed(&mut self, snap: LeaseSnapshot) {
+        self.note_lease(&snap);
         if let Some(holder_name) = snap.holder {
             if let Some(v) = self.core.voters().voter_by_name(&holder_name) {
                 self.core.note_primary_hint(Some(v.node_id));
@@ -474,18 +509,32 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
     }
 
-    async fn handle_rpc(&mut self, req: PeerRequest, reply: Option<Reply>, need_apply: &mut bool) {
+    /// Handles a request that came from the member `from`, its session's authenticated node. A claim this replica
+    /// cannot judge waits for a read of the lease, unless `read` says it had one; refused then, it goes unanswered.
+    async fn handle_rpc(
+        &mut self,
+        from: String,
+        req: PeerRequest,
+        reply: Option<Reply>,
+        read: bool,
+        need_apply: &mut bool,
+    ) {
         match req {
             PeerRequest::PreVote(pv) => {
                 let allow_disrupt =
                     !self.core.role().is_primary() && self.last_primary_contact.elapsed() >= self.cfg.election_silence;
-                let resp = PeerResponse::PreVote(self.core.handle_pre_vote(&pv, allow_disrupt));
+                let resp = PeerResponse::PreVote(self.core.handle_pre_vote(&from, &pv, allow_disrupt));
                 if let Some(r) = reply {
                     let _ = r.send(encode_response(&resp));
                 }
             }
             PeerRequest::Vote(v) => {
-                let res = self.core.handle_vote(&v);
+                let Some(res) = self.core.handle_vote(&from, &v) else {
+                    if !read {
+                        self.park(from, PeerRequest::Vote(v), reply);
+                    }
+                    return;
+                };
                 self.sync_epoch_atomic();
                 if res.stepped_down {
                     self.clear_primary_resources(ReplError::Fenced);
@@ -519,7 +568,12 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 };
                 let primary_id = append_req.primary_id;
                 let req_epoch = append_req.epoch;
-                match self.core.handle_append(append_req) {
+                match self.core.handle_append(&from, &mut append_req) {
+                    AppendHandleResult::Unverified => {
+                        if !read {
+                            self.park(from, PeerRequest::Append(append_req), reply);
+                        }
+                    }
                     AppendHandleResult::Reject { resp, stepped_down, write_meta } => {
                         self.sync_epoch_atomic();
                         if stepped_down {
@@ -608,7 +662,9 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
             }
             PeerRequest::Switchover(sw) => {
-                let accepted = sw.target_id == self.cfg.node_id
+                let accepted = self.core.voter_named(&from, sw.from_primary_id)
+                    && self.core.lease_backs(sw.from_epoch)
+                    && sw.target_id == self.cfg.node_id
                     && self.core.is_voter(self.cfg.node_id)
                     && !self.core.role().is_primary()
                     && sw.from_epoch >= self.core.current_epoch();
@@ -622,17 +678,31 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
             }
             PeerRequest::InstallSnapshot(snap) => {
-                if snap.epoch < self.core.current_epoch() {
-                    self.reply_install(reply, None);
+                // The application fetches the state from the sender itself, and the floor is of its epoch or older.
+                if snap.primary_name != from || snap.snapshot_epoch > snap.epoch {
                     return;
                 }
-                if snap.epoch > self.core.current_epoch() {
-                    self.clear_primary_resources(ReplError::Fenced);
-                    if let Some(hard) = self.core.step_down(Some(snap.epoch), Some(snap.primary_id)) {
-                        let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
+                match self.core.follow(&from, snap.primary_id, snap.epoch) {
+                    Follow::Stale => {
+                        self.reply_install(reply, None);
+                        return;
                     }
-                    self.sync_epoch_atomic();
-                    self.publish_role();
+                    Follow::Unverified => {
+                        if !read {
+                            self.park(from, PeerRequest::InstallSnapshot(snap), reply);
+                        }
+                        return;
+                    }
+                    Follow::Now { stepped_down, write_meta } => {
+                        if stepped_down {
+                            self.clear_primary_resources(ReplError::Fenced);
+                        }
+                        if let Some(hard) = write_meta {
+                            let _ = self.wal.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
+                        }
+                        self.sync_epoch_atomic();
+                        self.publish_role();
+                    }
                 }
                 self.install_snapshot(&snap, reply).await;
                 // A bootstrap may take longer than the election silence.

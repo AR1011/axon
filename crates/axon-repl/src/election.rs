@@ -113,18 +113,24 @@ pub(crate) async fn run_stage1(p: Stage1Params) -> Stage1Outcome {
     let opts = LeaseOptions::new().with_liveness(p.liveness, p.grace);
     match p.leases.acquire_with_value_opts(&lkey, opts).await {
         Ok((guard, existing_val)) => {
-            let authoritative = match existing_val.and_then(decode_voter_config) {
-                Some(vc) => vc,
-                None => {
-                    let seed = VoterConfig::normalized(1, p.voters.voters.clone());
-                    let encoded = encode_voter_config(&seed);
-                    match guard.compare_and_set_value(None, Some(encoded)).await {
-                        Ok(LeaseCasOutcome::Updated { .. }) => seed,
-                        Ok(LeaseCasOutcome::Mismatch(snap)) => snap.value.and_then(decode_voter_config).unwrap_or(seed),
-                        Err(_) => {
-                            let _ = guard.release().await;
-                            return Stage1Outcome::Failed;
-                        }
+            // The voters are written again under this epoch, before any vote: a replica that reads the lease while
+            // no holder shows in it still sees the epoch, as the one the value was last written under.
+            let (expected, authoritative) = match existing_val.clone().and_then(decode_voter_config) {
+                Some(vc) => (existing_val, vc),
+                None => (None, VoterConfig::normalized(1, p.voters.voters.clone())),
+            };
+            let authoritative = if !authoritative.contains(p.node_id) {
+                authoritative
+            } else {
+                let value = expected.clone().unwrap_or_else(|| encode_voter_config(&authoritative));
+                match guard.compare_and_set_value(expected, Some(value)).await {
+                    Ok(LeaseCasOutcome::Updated { .. }) => authoritative,
+                    Ok(LeaseCasOutcome::Mismatch(snap)) => {
+                        snap.value.and_then(decode_voter_config).unwrap_or(authoritative)
+                    }
+                    Err(_) => {
+                        let _ = guard.release().await;
+                        return Stage1Outcome::Failed;
                     }
                 }
             };

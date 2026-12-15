@@ -35,6 +35,8 @@ const MAX_ENTRIES_PER_BATCH: usize = 512;
 const COLD_WAL_ENTRIES_PER_BATCH: usize = 128;
 const ENTRY_RING_MAX_BYTES: usize = 8 << 20;
 const ENTRY_RING_MAX_LEN: usize = 16_384;
+/// Requests held while the lease is read again, to judge a claim this replica cannot yet: the rest go unanswered.
+const MAX_PARKED: usize = 16;
 
 pub(crate) enum NodeCmd {
     Propose { epoch: u64, payload: Bytes, reply: oneshot::Sender<Result<CommitReceipt, ReplError>> },
@@ -67,15 +69,47 @@ pub(crate) enum FloorReply {
 }
 
 pub(crate) enum InternalEvent {
-    Rpc { req: PeerRequest, reply: Option<Reply> },
+    /// A request, with the node id its session authenticated.
+    Rpc {
+        from: String,
+        req: PeerRequest,
+        reply: Option<Reply>,
+    },
     LeaseChanged(LeaseSnapshot),
-    ElectionStage1 { attempt: u64, outcome: Stage1Outcome },
-    VotesCollected { epoch: u64, won: bool, max_epoch: u64 },
-    PrimaryWalDurable { epoch: u64, up_to_seq: u64 },
-    FollowerWalDurable { epoch: u64, match_seq: u64, leader_commit: u64 },
-    TransferSent { result: Result<(), String> },
-    VoterCasDone { epoch: u64, next_voters: VoterConfig, old_id: u32, result: Result<LeaseCasOutcome, OwnershipError> },
-    FloorDurable { floor: u64, result: Result<(), ReplError>, reply: FloorReply },
+    /// A quorum read of the lease, asked for by [`Coordinator::park`].
+    LeaseRead(Result<LeaseSnapshot, OwnershipError>),
+    ElectionStage1 {
+        attempt: u64,
+        outcome: Stage1Outcome,
+    },
+    VotesCollected {
+        epoch: u64,
+        won: bool,
+        max_epoch: u64,
+    },
+    PrimaryWalDurable {
+        epoch: u64,
+        up_to_seq: u64,
+    },
+    FollowerWalDurable {
+        epoch: u64,
+        match_seq: u64,
+        leader_commit: u64,
+    },
+    TransferSent {
+        result: Result<(), String>,
+    },
+    VoterCasDone {
+        epoch: u64,
+        next_voters: VoterConfig,
+        old_id: u32,
+        result: Result<LeaseCasOutcome, OwnershipError>,
+    },
+    FloorDurable {
+        floor: u64,
+        result: Result<(), ReplError>,
+        reply: FloorReply,
+    },
 }
 
 enum ProposalReply {
@@ -309,14 +343,12 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
     };
 
     let lkey = lease_key(&cfg.group);
-    if let Ok(snap) = leases.get(&lkey).await
-        && let Some(bytes) = snap.value
-        && let Some(vc) = decode_voter_config(bytes)
-    {
+    let lease = leases.get(&lkey).await.ok();
+    if let Some(vc) = lease.as_ref().and_then(|snap| snap.value.clone()).and_then(decode_voter_config) {
         initial_vc = vc;
     }
 
-    let core = Core::new(
+    let mut core = Core::new(
         cfg.node_id,
         cfg.incarnation,
         cfg.max_in_flight,
@@ -324,6 +356,9 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         initial_vc,
         recovered.entry_epochs,
     );
+    if let Some(snap) = &lease {
+        core.note_lease(snap.holder.as_deref(), snap.epoch);
+    }
     current_epoch_atomic.store(core.current_epoch(), Ordering::Release);
 
     let (role_tx, role_rx) = watch::channel(core.role());
@@ -337,11 +372,12 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
     let endpoint_id = cluster
         .endpoint(&endpoint_name, REPL_PROTOCOL, REPL_SCHEMA)
         .protocol_name("axon-repl")
-        .serve(move |_peer, body, reply| {
+        .serve(move |peer, body, reply| {
             let Some(req) = decode_request(body) else {
                 return Err(Rejection::InvalidMessage);
             };
-            rpc_tx.try_send(InternalEvent::Rpc { req, reply }).map_err(|_| Rejection::Full)
+            let from = peer.node_id.clone();
+            rpc_tx.try_send(InternalEvent::Rpc { from, req, reply }).map_err(|_| Rejection::Full)
         })
         .map_err(|e| ReplError::Cluster(format!("serve {endpoint_name}: {e}")))?;
 
@@ -391,6 +427,8 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         primary_pub: None,
         liveness: Arc::new(AtomicU64::new(1)),
         entry_ring: EntryRing::new(),
+        parked: Vec::new(),
+        lease_read_out: false,
         pending_proposals: VecDeque::new(),
         pending_switchover: None,
         pending_replace: None,
@@ -464,6 +502,9 @@ struct Coordinator<A: ReplicatedApp> {
     primary_pub: Option<PrimaryPublication>,
     liveness: Arc<AtomicU64>,
     entry_ring: EntryRing,
+    /// Requests waiting for a quorum read of the lease, and whether one is out.
+    parked: Vec<(String, PeerRequest, Option<Reply>)>,
+    lease_read_out: bool,
     pending_proposals: VecDeque<(u64, PendingProposal)>,
     pending_switchover: Option<PendingSwitchover>,
     pending_replace: Option<PendingReplace>,
