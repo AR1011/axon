@@ -35,7 +35,6 @@ async fn next_completed<'a>(futs: &mut Vec<PeerRpcFuture<'a>>) -> Option<Result<
 pub(crate) enum Stage1Outcome {
     LeaseAcquired { guard: LeaseGuard, voters: VoterConfig },
     Held { holder: Option<String> },
-    HigherEpoch(u64),
     NotVoter(VoterConfig),
     Failed,
 }
@@ -82,26 +81,18 @@ pub(crate) async fn run_stage1(p: Stage1Params) -> Stage1Outcome {
             futs.push(Box::pin(async move { send_raw_peer_request(c, name, ep, b, timeout).await }));
         }
         let mut grants = 1usize;
-        let mut highest_seen = 0u64;
         while let Some(res) = next_completed(&mut futs).await {
-            if let Ok(PeerResponse::PreVote(resp)) = res {
-                highest_seen = highest_seen.max(resp.current_epoch);
-                if highest_seen > p.epoch_hint {
-                    return Stage1Outcome::HigherEpoch(highest_seen);
-                }
-                if resp.granted {
-                    grants += 1;
-                    if grants >= majority {
-                        break;
-                    }
+            if let Ok(PeerResponse::PreVote(resp)) = res
+                && resp.granted
+            {
+                grants += 1;
+                if grants >= majority {
+                    break;
                 }
             }
             if grants + futs.len() < majority {
                 return Stage1Outcome::Failed;
             }
-        }
-        if highest_seen > p.epoch_hint {
-            return Stage1Outcome::HigherEpoch(highest_seen);
         }
         if grants < majority {
             return Stage1Outcome::Failed;
@@ -158,19 +149,19 @@ pub(crate) struct Stage2Params {
     pub wal_sync: Result<WalSyncFuture, ReplError>,
 }
 
-pub(crate) async fn run_stage2(p: Stage2Params) -> (bool, u64) {
+pub(crate) async fn run_stage2(p: Stage2Params) -> bool {
     // Persist hard state durably before soliciting formal votes.
     match p.wal_sync {
         Ok(sync) => {
             if sync.wait_durable().await.is_err() {
-                return (false, p.epoch);
+                return false;
             }
         }
-        Err(_) => return (false, p.epoch),
+        Err(_) => return false,
     }
 
     if p.voters.voters.len() <= 1 {
-        return (true, p.epoch);
+        return true;
     }
 
     let req = PeerRequest::Vote(VoteReq {
@@ -196,24 +187,21 @@ pub(crate) async fn run_stage2(p: Stage2Params) -> (bool, u64) {
         futs.push(Box::pin(async move { send_raw_peer_request(c, name, ep, b, timeout).await }));
     }
     let mut grants = 1usize;
-    let mut max_epoch = p.epoch;
     while let Some(res) = next_completed(&mut futs).await {
-        if let Ok(PeerResponse::Vote(resp)) = res {
-            max_epoch = max_epoch.max(resp.epoch);
-            if max_epoch > p.epoch {
-                return (false, max_epoch);
-            }
-            if resp.granted && resp.epoch == p.epoch {
-                grants += 1;
-                if grants >= majority {
-                    return (true, max_epoch);
-                }
+        // A voter's higher epoch is no news while this candidate holds the lease at the newest one: it is one no
+        // lease granted, or the lease is gone, which the guard tells.
+        if let Ok(PeerResponse::Vote(resp)) = res
+            && resp.granted
+            && resp.epoch == p.epoch
+        {
+            grants += 1;
+            if grants >= majority {
+                return true;
             }
         }
         if grants + futs.len() < majority {
-            return (false, max_epoch);
+            return false;
         }
     }
-    let won = max_epoch == p.epoch && grants >= majority;
-    (won, max_epoch)
+    grants >= majority
 }

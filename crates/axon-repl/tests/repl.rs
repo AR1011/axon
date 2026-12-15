@@ -784,7 +784,7 @@ async fn a_member_outside_the_group_neither_appends_to_a_follower_nor_fences_the
     }
 
     for g in &groups {
-        assert!(g.current_epoch() < u64::MAX, "node {} took the largest epoch", g.node_id());
+        assert!(g.current_epoch() < epoch + 1_000_000_000, "node {} took a forged epoch", g.node_id());
     }
     let (p, epoch) = wait_for_primary(&groups).await;
     let last = groups[p].propose(epoch, Bytes::from_static(b"honest-2")).await.unwrap().seq;
@@ -794,6 +794,66 @@ async fn a_member_outside_the_group_neither_appends_to_a_follower_nor_fences_the
     let payloads = |app: &LogApp| app.snapshot().into_iter().map(|(_, _, b)| b).collect::<Vec<_>>();
     for app in &apps {
         assert_eq!(payloads(app), [Bytes::from_static(b"honest-1"), Bytes::from_static(b"honest-2")]);
+    }
+    for g in groups {
+        let _ = g.leave().await;
+    }
+}
+
+/// A WAL whose stored hard state holds `epoch`, voted for a node that is no voter, as a replica could have written
+/// before epochs were bounded by the lease.
+async fn wal_at_epoch(group: &str, epoch: u64) -> Arc<dyn Files> {
+    let files = Arc::new(MemoryFiles::new());
+    let log_cfg = LogConfig {
+        name: format!("repl-{group}"),
+        segment_bytes: 16 << 20,
+        fill_ahead: 64 << 10,
+        max_record: 2 << 20,
+        max_write_bytes: 4 << 20,
+        max_unwritten_bytes: 16 << 20,
+        max_bytes: 1 << 30,
+        max_keys: 64,
+        ..LogConfig::default()
+    };
+    let mut log = Log::open(files.clone(), log_cfg).await.unwrap();
+    // Hard state layout: [version 1][current_epoch][has vote][voted_for: u32][incarnation][snapshot_seq][epoch].
+    let mut hard = vec![1];
+    hard.extend_from_slice(&epoch.to_le_bytes());
+    hard.push(1);
+    hard.extend_from_slice(&99u32.to_le_bytes());
+    for v in [1u64, 0, 0] {
+        hard.extend_from_slice(&v.to_le_bytes());
+    }
+    log.put_meta(b"repl:meta", Bytes::from(hard)).unwrap();
+    while let Some(w) = log.take_write(1) {
+        let res = w.await;
+        log.written(res);
+    }
+    files
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_that_stored_the_largest_epoch_elect_a_primary_after_a_restart() {
+    let (_disc, nodes) = start_cluster_nodes(&["w1", "w2", "w3"], Duration::from_secs(2)).await;
+    let voters = make_voters(&nodes);
+    let apps = [LogApp::default(), LogApp::default(), LogApp::default()];
+    let mut groups = Vec::new();
+    for (n, app) in nodes.iter().zip(&apps) {
+        let files = wal_at_epoch("wedged", u64::MAX).await;
+        let cfg = test_repl_cfg("wedged", n.node_id, 1, Some(voters.clone()));
+        let leases = n.cluster.leases().unwrap();
+        groups.push(ReplGroup::start(&n.cluster, &leases, files, cfg, app.clone()).await.unwrap());
+    }
+
+    let (p, epoch) = wait_for_primary(&groups).await;
+    assert!(epoch < u64::MAX);
+    let last = groups[p].propose(epoch, Bytes::from_static(b"after")).await.unwrap().seq;
+    for g in &groups {
+        wait_commit(g, last).await;
+        assert_eq!(g.current_epoch(), epoch, "node {}", g.node_id());
+    }
+    for app in &apps {
+        assert_eq!(app.snapshot().into_iter().map(|(_, _, b)| b).collect::<Vec<_>>(), [Bytes::from_static(b"after")]);
     }
     for g in groups {
         let _ = g.leave().await;

@@ -713,3 +713,64 @@ fn only_the_member_holding_the_lease_at_an_epoch_leads_a_follower_there() {
     assert!(matches!(f.handle_append("n3", &mut forged(13, 3)), AppendHandleResult::Accept { .. }));
     assert_eq!((f.current_epoch(), f.role()), (13, ReplRole::Follower { primary: Some(3), epoch: 13 }));
 }
+
+#[test]
+fn an_epoch_no_lease_showed_is_never_remembered_and_one_stored_before_gives_way() {
+    // A primary at 10: answers above the lease's epoch neither end its term nor move its epoch.
+    let mut c = primary_with(0);
+    for epoch in [u64::MAX, 11] {
+        let Some(SendPlan::Heartbeat { req_id, .. }) = c.plan_peer_send(2, true, 16) else { panic!("a heartbeat") };
+        let resp = AppendResp { success: false, ..ok_resp(2, epoch, 0) };
+        assert_eq!(c.on_append_resp(2, req_id, &resp), AppendRespOutcome::Ignored, "{epoch}");
+        assert_eq!((c.current_epoch(), c.role()), (10, ReplRole::Primary { epoch: 10 }));
+        assert!(c.peer(2).unwrap().in_flight.is_empty(), "taken as a failed call, retried");
+    }
+    c.note_lease(Some("n2"), 11);
+    let Some(SendPlan::Heartbeat { req_id, .. }) = c.plan_peer_send(2, true, 16) else { panic!("a heartbeat") };
+    let out = c.on_append_resp(2, req_id, &AppendResp { success: false, ..ok_resp(2, 11, 0) });
+    assert!(matches!(out, AppendRespOutcome::StepDown { new_epoch: 11, hard } if hard.current_epoch == 11));
+    assert_eq!((c.step_down(Some(u64::MAX), None), c.hear_epoch(12), c.current_epoch()), (None, Heard::Unbacked, 11));
+
+    // A replica that stored the largest epoch before the bound, voted for a node that is no voter.
+    let stored =
+        HardState { current_epoch: u64::MAX, voted_for: Some(99), incarnation: 1, snapshot_seq: 0, snapshot_epoch: 0 };
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10, 10]);
+    let pv =
+        PreVoteReq { candidate_id: 1, candidate_incarnation: 1, epoch_hint: 0, last_log_epoch: 10, last_log_seq: 2 };
+    assert!(f.handle_pre_vote("n1", &pv, true).granted, "epochs are not compared");
+    f.note_lease(Some("n1"), 12);
+    let heartbeat = |epoch| AppendReq {
+        epoch,
+        primary_id: 1,
+        primary_incarnation: 1,
+        prev_seq: 2,
+        prev_epoch: 10,
+        leader_commit: 2,
+        entries: vec![],
+    };
+    assert_eq!(f.handle_append("n1", &mut heartbeat(12)), AppendHandleResult::Unverified, "below an ungranted epoch");
+    // A read that names no holder proves nothing; a held lease is the newest grant, so the stored epoch gives way.
+    assert_eq!(f.lease_read(None, 12), None);
+    let hard = f.lease_read(Some("n1"), 12).expect("written back");
+    assert_eq!((hard.current_epoch, hard.voted_for), (12, None));
+    assert!(matches!(f.handle_append("n1", &mut heartbeat(12)), AppendHandleResult::Accept { .. }));
+    assert_eq!(f.lease_read(Some("n1"), 12), None, "at the bound, nothing");
+
+    // Not below the log's last entry, nor below what an earlier read showed.
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10, 20]);
+    assert_eq!(f.lease_read(Some("n1"), 15).map(|h| h.current_epoch), Some(20));
+    let mut f = Core::new(2, 1, 8, HardState { current_epoch: 13, ..stored }, voters(3), vec![10]);
+    f.note_lease(Some("n3"), 13);
+    assert_eq!(f.lease_read(Some("n1"), 12), None, "a read older than what this replica saw");
+    assert_eq!(f.current_epoch(), 13);
+
+    // A grant is the newest epoch: it replaces one no read backed, unless the log holds an entry at or above it.
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10]);
+    let hard = f.begin_candidate(12).unwrap();
+    assert_eq!((hard.current_epoch, hard.voted_for, f.role()), (12, Some(2), ReplRole::Candidate { epoch: 12 }));
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![12]);
+    assert_eq!(f.begin_candidate(12), Err(ReplError::Fenced));
+    let mut f = Core::new(2, 1, 8, HardState { current_epoch: 13, ..stored }, voters(3), vec![10]);
+    f.note_lease(Some("n3"), 13);
+    assert_eq!(f.begin_candidate(12), Err(ReplError::Fenced), "a late grant does not undo an epoch a read showed");
+}

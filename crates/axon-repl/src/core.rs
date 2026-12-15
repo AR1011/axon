@@ -117,6 +117,15 @@ pub enum Claim {
     Unverified,
 }
 
+/// What [`Core::hear_epoch`] made of an answer's epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    Current,
+    /// This replica stepped down to it: the hard state to write.
+    Newer(HardState),
+    Unbacked,
+}
+
 /// What [`Core::follow`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
@@ -209,6 +218,40 @@ impl Core {
         epoch <= self.lease_epoch
     }
 
+    /// Raises this replica's epoch to `epoch`, which must be one the lease service has shown: the one place an epoch
+    /// from a peer is taken. A higher one, from a member or a reply, is no news of a lease and is not remembered.
+    fn raise_epoch(&mut self, epoch: u64) -> bool {
+        if epoch <= self.hard.current_epoch || !self.lease_backs(epoch) {
+            return false;
+        }
+        self.hard.current_epoch = epoch;
+        self.hard.voted_for = None;
+        true
+    }
+
+    /// Whether this replica's epoch is above every one the lease service has shown it: one stored before epochs were
+    /// bounded by the lease, or not yet confirmed by a read since this start.
+    #[inline]
+    fn ungranted(&self) -> bool {
+        self.hard.current_epoch > self.lease_epoch
+    }
+
+    /// Takes a quorum read of the lease, held by `holder` at `epoch`, or by none. Lease epochs only grow, so a held
+    /// lease's epoch is the newest granted: an epoch here above it and above the log's last was never granted, and
+    /// gives way to the higher of the two, with the vote cast in it. Returns the hard state to write.
+    pub fn lease_read(&mut self, holder: Option<&str>, epoch: u64) -> Option<HardState> {
+        let ungranted = self.ungranted();
+        self.note_lease(holder, epoch);
+        let floor = epoch.max(self.last_epoch());
+        if holder.is_none() || !ungranted || self.hard.current_epoch <= floor {
+            return None;
+        }
+        self.hard.current_epoch = floor;
+        self.hard.voted_for = None;
+        let _ = self.step_down(None, None);
+        Some(self.hard)
+    }
+
     /// Judges the claim `(id, epoch)` of a message that came from `from`, the authenticated node of its session,
     /// never from its body. `from` must be the voter `id`, or, unless `voter`, the lease's holder while `id` names no
     /// voter (a primary that replaced itself). At this replica's epoch or above, `epoch` must be one the lease service
@@ -223,7 +266,8 @@ impl Core {
             return Claim::Unverified;
         }
         if epoch < self.hard.current_epoch {
-            return Claim::Stale;
+            // Below an epoch no read backs, the lease is read first: that epoch may never have been granted.
+            return if self.ungranted() { Claim::Unverified } else { Claim::Stale };
         }
         let held_by_another = epoch == self.lease_epoch && self.lease_holder.is_some() && !holder;
         if self.lease_backs(epoch) && !held_by_another { Claim::Backed } else { Claim::Unverified }
@@ -238,14 +282,7 @@ impl Core {
             Claim::Backed => {}
         }
         let stepped_down = !matches!(self.role, ReplRole::Follower { .. });
-        let raised = epoch > self.hard.current_epoch;
-        if raised {
-            self.hard.current_epoch = epoch;
-            self.hard.voted_for = None;
-        }
-        self.role = ReplRole::Follower { primary: Some(primary_id), epoch };
-        self.peers.clear();
-        Follow::Now { stepped_down, write_meta: raised.then_some(self.hard) }
+        Follow::Now { stepped_down, write_meta: self.step_down(Some(epoch), Some(primary_id)) }
     }
 
     #[inline]
@@ -466,14 +503,7 @@ impl Core {
     }
 
     pub fn step_down(&mut self, new_epoch: Option<u64>, primary_hint: Option<u32>) -> Option<HardState> {
-        let mut meta_changed = false;
-        if let Some(epoch) = new_epoch
-            && epoch > self.hard.current_epoch
-        {
-            self.hard.current_epoch = epoch;
-            self.hard.voted_for = None;
-            meta_changed = true;
-        }
+        let meta_changed = new_epoch.is_some_and(|epoch| self.raise_epoch(epoch));
         self.role = ReplRole::Follower { primary: primary_hint, epoch: self.hard.current_epoch };
         self.peers.clear();
         meta_changed.then_some(self.hard)
@@ -485,16 +515,23 @@ impl Core {
         }
     }
 
-    pub fn observe_epoch(&mut self, epoch: u64) -> Option<HardState> {
-        if epoch > self.hard.current_epoch {
-            return self.step_down(Some(epoch), None);
+    /// Takes the epoch of a peer's answer. A higher one the lease service has shown ends this replica's term; one it
+    /// never showed is no news of a newer primary, and the caller takes the answer as a failed call: the lease guard
+    /// tells whether this replica still leads.
+    pub fn hear_epoch(&mut self, epoch: u64) -> Heard {
+        if epoch <= self.hard.current_epoch {
+            Heard::Current
+        } else if self.lease_backs(epoch) {
+            Heard::Newer(self.step_down(Some(epoch), None).unwrap_or(self.hard))
+        } else {
+            Heard::Unbacked
         }
-        None
     }
 
     /// Transitions into `Candidate { epoch }` after acquiring a lease at `epoch`.
     pub fn begin_candidate(&mut self, epoch: u64) -> Result<HardState, ReplError> {
-        if epoch <= self.hard.current_epoch {
+        // `epoch` was just granted, so it is the lease's newest: one here at or above it was never granted.
+        if epoch <= self.hard.current_epoch && !(self.ungranted() && self.last_epoch() < epoch) {
             return Err(ReplError::Fenced);
         }
         let Some(me) = self.voters.voter(self.node_id) else {
@@ -701,10 +738,13 @@ impl Core {
     }
 
     pub fn on_append_resp(&mut self, peer_id: u32, req_id: u64, resp: &AppendResp) -> AppendRespOutcome {
-        if resp.epoch > self.hard.current_epoch {
-            let new_epoch = resp.epoch;
-            let hard = self.step_down(Some(new_epoch), None).unwrap_or(self.hard);
-            return AppendRespOutcome::StepDown { new_epoch, hard };
+        match self.hear_epoch(resp.epoch) {
+            Heard::Current => {}
+            Heard::Newer(hard) => return AppendRespOutcome::StepDown { new_epoch: resp.epoch, hard },
+            Heard::Unbacked => {
+                self.on_peer_rpc_error(peer_id, req_id);
+                return AppendRespOutcome::Ignored;
+            }
         }
         let ReplRole::Primary { epoch } = self.role else {
             return AppendRespOutcome::Ignored;
@@ -800,11 +840,11 @@ impl Core {
         (self.hard.snapshot_seq + 1 + start_idx as u64).min(up_to).max(1)
     }
 
-    /// Evaluates a pre-vote request without mutating durable hard state.
+    /// Evaluates a pre-vote request without mutating durable hard state. Epochs are not compared: the candidate's
+    /// comes from the lease it must win next, and a voter's own may be one stored before epochs were bounded.
     pub fn handle_pre_vote(&self, from: &str, req: &PreVoteReq, allow_disrupt: bool) -> PreVoteResp {
         let granted = allow_disrupt
             && self.voter_named(from, req.candidate_id)
-            && req.epoch_hint >= self.hard.current_epoch
             && self.log_up_to_date(req.last_log_epoch, req.last_log_seq);
         PreVoteResp { voter_id: self.node_id, current_epoch: self.hard.current_epoch, granted }
     }
@@ -812,28 +852,21 @@ impl Core {
     /// Evaluates a formal fenced vote request from the member `from`; caller MUST persist `write_meta` durably before
     /// replying. `None` when the candidate's [claim](Self::claim) does not hold: nothing changed.
     pub fn handle_vote(&mut self, from: &str, req: &VoteReq) -> Option<VoteHandleResult> {
-        let claim = self.claim(from, req.candidate_id, req.epoch, true);
-        if claim == Claim::Unverified {
-            return None;
-        }
-        if claim == Claim::Stale {
-            return Some(VoteHandleResult {
-                resp: VoteResp { voter_id: self.node_id, epoch: self.hard.current_epoch, granted: false },
-                stepped_down: false,
-                write_meta: None,
-            });
+        match self.claim(from, req.candidate_id, req.epoch, true) {
+            Claim::Unverified => return None,
+            Claim::Stale => {
+                return Some(VoteHandleResult {
+                    resp: VoteResp { voter_id: self.node_id, epoch: self.hard.current_epoch, granted: false },
+                    stepped_down: false,
+                    write_meta: None,
+                });
+            }
+            Claim::Backed => {}
         }
 
-        let mut meta_changed = false;
-        let mut stepped_down = false;
-        if req.epoch > self.hard.current_epoch {
-            stepped_down = !matches!(self.role, ReplRole::Follower { .. });
-            self.hard.current_epoch = req.epoch;
-            self.hard.voted_for = None;
-            self.role = ReplRole::Follower { primary: None, epoch: req.epoch };
-            self.peers.clear();
-            meta_changed = true;
-        }
+        let leading = !matches!(self.role, ReplRole::Follower { .. });
+        let mut meta_changed = req.epoch > self.hard.current_epoch && self.step_down(Some(req.epoch), None).is_some();
+        let stepped_down = meta_changed && leading;
 
         let can_vote = self.hard.voted_for.is_none() || self.hard.voted_for == Some(req.candidate_id);
         let granted = can_vote && self.log_up_to_date(req.last_log_epoch, req.last_log_seq);

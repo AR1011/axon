@@ -34,13 +34,23 @@ outside the group, or one that only has the cluster's credential, cannot lead it
 |---|---|
 | `Append`, heartbeat, `InstallSnapshot` | a voter, under its own id, at an epoch the lease service has shown this replica, and not at the newest one while the lease shows another member holding it; or the lease's holder under no voter's id (a primary that replaced itself). A snapshot is fetched from that member, not from a name in the body |
 | `Vote` | a voter, about itself, on the same terms for the epoch it asks for |
-| `PreVote`, `Switchover` | a voter, about itself |
+| `PreVote` | a voter, about itself |
+| `Switchover` | the member `Append` is taken from, at the same epoch |
 | answers | the voter the request went to, over its session |
 
 A primary writes the voters into the lease again under its epoch before it asks for votes, so a quorum read of the
 lease shows that epoch even when it names no holder. A claim the replica cannot back yet, as when its lease watch
 lags a new primary, waits for one quorum read of the lease (16 requests at most); refused after it, the request goes
 unanswered and changes nothing.
+
+Epochs come from the lease service only: a lease's fencing epoch, or a later ballot of the same lease. A replica
+takes an epoch from a peer, in a request or an answer, only when the lease service has shown it that epoch, so no
+member can make the group remember a far-future or largest epoch that no lease would reach; a higher epoch in an
+answer that no lease showed is treated as a failed call. A pre-vote compares logs, not epochs. An epoch stored before
+this rule gives way when the replica learns the lease's newest epoch: a grant to itself, or a quorum read that shows
+the lease held, at start or before judging a request below its epoch. Lease epochs only grow, so nothing above that
+one was granted; the replica then takes it, or its log's last epoch if that is higher, and forgets the vote it cast
+above it. Entries a forged primary wrote into a log before the upgrade stay there: rebuild that replica.
 
 Still trusted: a voter, not to claim an epoch the lease shows but another voter holds; the primary, for the entries
 and commit index it sends, as in any crash-tolerant protocol; the lease service, for the epochs it grants and who

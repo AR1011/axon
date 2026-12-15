@@ -68,48 +68,19 @@ pub(crate) enum FloorReply {
     Peer(Option<Reply>),
 }
 
+/// What the coordinator hears: `Rpc` carries the node id its session authenticated, and `LeaseRead` a quorum read of
+/// the lease that [`Coordinator::park`] asked for.
 pub(crate) enum InternalEvent {
-    /// A request, with the node id its session authenticated.
-    Rpc {
-        from: String,
-        req: PeerRequest,
-        reply: Option<Reply>,
-    },
+    Rpc { from: String, req: PeerRequest, reply: Option<Reply> },
     LeaseChanged(LeaseSnapshot),
-    /// A quorum read of the lease, asked for by [`Coordinator::park`].
     LeaseRead(Result<LeaseSnapshot, OwnershipError>),
-    ElectionStage1 {
-        attempt: u64,
-        outcome: Stage1Outcome,
-    },
-    VotesCollected {
-        epoch: u64,
-        won: bool,
-        max_epoch: u64,
-    },
-    PrimaryWalDurable {
-        epoch: u64,
-        up_to_seq: u64,
-    },
-    FollowerWalDurable {
-        epoch: u64,
-        match_seq: u64,
-        leader_commit: u64,
-    },
-    TransferSent {
-        result: Result<(), String>,
-    },
-    VoterCasDone {
-        epoch: u64,
-        next_voters: VoterConfig,
-        old_id: u32,
-        result: Result<LeaseCasOutcome, OwnershipError>,
-    },
-    FloorDurable {
-        floor: u64,
-        result: Result<(), ReplError>,
-        reply: FloorReply,
-    },
+    ElectionStage1 { attempt: u64, outcome: Stage1Outcome },
+    VotesCollected { epoch: u64, won: bool },
+    PrimaryWalDurable { epoch: u64, up_to_seq: u64 },
+    FollowerWalDurable { epoch: u64, match_seq: u64, leader_commit: u64 },
+    TransferSent { result: Result<(), String> },
+    VoterCasDone { epoch: u64, next_voters: VoterConfig, old_id: u32, result: Result<LeaseCasOutcome, OwnershipError> },
+    FloorDurable { floor: u64, result: Result<(), ReplError>, reply: FloorReply },
 }
 
 enum ProposalReply {
@@ -356,8 +327,11 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         initial_vc,
         recovered.entry_epochs,
     );
-    if let Some(snap) = &lease {
-        core.note_lease(snap.holder.as_deref(), snap.epoch);
+    // An epoch stored before epochs were bounded by the lease gives way to the lease held now.
+    if let Some(snap) = &lease
+        && let Some(hard) = core.lease_read(snap.holder.as_deref(), snap.epoch)
+    {
+        let _ = recovered.handle.enqueue_notify(Some(hard), None, WalEntries::Empty, WalNotify::None);
     }
     current_epoch_atomic.store(core.current_epoch(), Ordering::Release);
 
