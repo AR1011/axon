@@ -124,6 +124,15 @@ const QUICK: usize = 0;
 const LOGGED: usize = 1;
 const BATCH_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_LEASE: Duration = Duration::from_secs(300);
+/// How far ahead of a node's clock, in µs, an epoch it admits, remembers or reads back may be: a day. A member picks
+/// its clock or one above the highest epoch it saw, so an honest epoch is within the skew of some clock, and one
+/// further ahead would park a key, or the floor, where no honest epoch could follow (spec/paxos-leases.md §2.3).
+const MAX_AHEAD: u64 = 86_400_000_000;
+
+/// Whether `epoch` is more than `MAX_AHEAD` ahead of `unix_us`.
+pub(crate) fn too_far(epoch: u64, unix_us: u64) -> bool {
+    epoch > unix_us.saturating_add(MAX_AHEAD)
+}
 
 const PREPARE: u8 = 1;
 const PROPOSE: u8 = 2;
@@ -1257,7 +1266,8 @@ pub(crate) struct Acceptor {
     wait: Duration,
     log: Option<Log>,
     pub refused: u64,
-    /// Prepares and proposes whose epoch was further ahead of this clock than the restart wait.
+    /// Prepares and proposes whose epoch was further ahead of this clock than the restart wait (refused past
+    /// `MAX_AHEAD`), and a start that cut the log's highest epoch to `MAX_AHEAD`.
     pub clock_behind: u64,
     /// Proposes answered `Full` because they would grant a key while the log is `MAX_UNWRITTEN` behind.
     pub store_behind: u64,
@@ -1289,13 +1299,13 @@ impl Acceptor {
     }
 
     /// Keeps a log, starting from what the files held. The floor is at least the highest epoch they hold granted, so
-    /// a key's epoch never goes back, however far the clock stepped back while the acceptor was down. Each lease they
-    /// hold comes back for `held_by` and a release to match, already run out when the wait ends, and the key promises
-    /// only the floor: the epoch it was granted under is not above the floor, and taken back as a promise it would
-    /// admit that very ballot's late propose.
+    /// a key's epoch never goes back while the acceptor was down, unless its clock stepped back more than a day
+    /// (`take_top`). Each lease they hold comes back for `held_by` and a release to match, already run out when the
+    /// wait ends, and the key promises only the floor: the epoch it was granted under is not above the floor, and
+    /// taken back as a promise it would admit that very ballot's late propose.
     #[cfg(test)]
     pub fn with_log(mut self, stored: Stored, protocol: u64, now: Duration) -> Self {
-        (self.top, self.floor) = (stored.top, self.floor.max(stored.top));
+        let bound = self.take_top(stored.top);
         let (until, floor) = (self.ready_at, Ballot { epoch: self.floor, node: "".into() });
         let cap = stored.leases.len().max(stored.values.len());
         if cap > 0 {
@@ -1303,7 +1313,7 @@ impl Acceptor {
             for (key, ballot) in stored.leases {
                 let slot = Slot {
                     promise: floor.clone(),
-                    lease: Some((ballot, until)),
+                    lease: Some((Ballot { epoch: ballot.epoch.min(bound), ..ballot }, until)),
                     value: None,
                     preferred_next: None,
                     change_ver: 0,
@@ -1313,7 +1323,8 @@ impl Acceptor {
                 self.min_evict_at = self.min_evict_at.min(slot.evict_at(self.wait));
                 self.slots.insert_new(key, slot);
             }
-            for (key, val) in stored.values {
+            for (key, mut val) in stored.values {
+                val.epoch = val.epoch.min(bound);
                 self.value_bytes += value_wire_bytes(&key, &val);
                 if let Some(slot) = self.slots.get_mut(&key) {
                     slot.value = Some(val);
@@ -1349,7 +1360,7 @@ impl Acceptor {
 
     /// Keeps a log loaded directly into a `SlotTable` via streaming replay.
     pub fn with_loaded_log(mut self, mut loaded: LoadedLog, protocol: u64, now: Duration) -> Self {
-        (self.top, self.floor) = (loaded.top, self.floor.max(loaded.top));
+        let bound = self.take_top(loaded.top);
         let (until, floor) = (self.ready_at, Ballot { epoch: self.floor, node: Arc::from("") });
         let mut stored_leases = 0usize;
         let mut value_bytes = 0u64;
@@ -1357,11 +1368,13 @@ impl Acceptor {
             let key = &entry.0;
             let slot = &mut entry.1;
             slot.promise = floor.clone();
-            if let Some((_, u)) = &mut slot.lease {
+            if let Some((b, u)) = &mut slot.lease {
+                b.epoch = b.epoch.min(bound);
                 *u = until;
                 stored_leases += 1;
             }
-            if let Some(v) = &slot.value {
+            if let Some(v) = &mut slot.value {
+                v.epoch = v.epoch.min(bound);
                 value_bytes += value_wire_bytes(key, v);
             }
             slot.touched = now;
@@ -1383,6 +1396,17 @@ impl Acceptor {
             writing: None,
         });
         self
+    }
+
+    /// Takes the floor and `top` from the highest epoch the log holds, cut to `MAX_AHEAD` above the clock when the wait
+    /// ends, and returns that bound, to which every epoch read back is cut too. A log an older build wrote with an
+    /// epoch from further ahead, as far as `u64::MAX`, would otherwise refuse every honest epoch for good.
+    fn take_top(&mut self, top: u64) -> u64 {
+        let bound = self.floor.saturating_add(MAX_AHEAD);
+        self.clock_behind += (top > bound) as u64;
+        self.top = top.min(bound);
+        self.floor = self.floor.max(self.top);
+        bound
     }
 
     pub fn warming(&self, now: Duration) -> bool {
@@ -1555,6 +1579,7 @@ impl Acceptor {
         if epoch > unix_us.saturating_add(self.wait.as_micros() as u64) {
             self.clock_behind += 1;
         }
+        let far = too_far(epoch, unix_us);
         let behind = self.log.as_ref().is_some_and(|l| l.unwritten.len() >= MAX_UNWRITTEN);
         if let Some(slot) = self.slots.get_mut(key) {
             // The log stays a bounded distance behind: a propose that would grant waits for it, the others go through.
@@ -1563,7 +1588,9 @@ impl Acceptor {
                 self.store_behind += 1;
                 return (Answer::Full, 0);
             }
-            if !slot.promise.admits(epoch, node) {
+            // Too far ahead to take, unless it is the very ballot promised (all `admits` takes at that epoch), as a
+            // renewal after the clock stepped back.
+            if !slot.promise.admits(epoch, node) || (far && epoch != slot.promise.epoch) {
                 self.refused += 1;
                 return (Answer::Refused(slot.promise.epoch), slot.logged);
             }
@@ -1631,7 +1658,7 @@ impl Acceptor {
         if self.slots.len() >= self.max {
             return (Answer::Full, 0);
         }
-        if epoch <= self.floor {
+        if epoch <= self.floor || far {
             self.refused += 1;
             return (Answer::Refused(self.floor), 0);
         }
@@ -2660,7 +2687,10 @@ impl Proposer {
         r.answered.insert(acceptor);
         match answer {
             Some(Answer::Refused(epoch)) => {
-                self.seen = self.seen.max(epoch);
+                // From too far ahead, as an older acceptor may hold, it would leave no epoch above it for any key.
+                if !too_far(epoch, unix_us) {
+                    self.seen = self.seen.max(epoch);
+                }
                 r.refused = true;
             }
             Some(Answer::Full) => r.why = Some("acceptors hold `max_leases` keys, or their lease log is behind"),

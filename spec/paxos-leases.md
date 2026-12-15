@@ -37,7 +37,8 @@ fixes to the cluster's renew loop (§5.1, §5.2).
 
 Acquire, for a key this node does not hold:
 
-1. **Prepare.** Pick `epoch = max(now in µs since UNIX_EPOCH, highest epoch seen + 1)`. Send
+1. **Prepare.** Pick `epoch = max(now in µs since UNIX_EPOCH, highest epoch seen + 1)`, where an
+   epoch seen more than a day ahead of this clock does not count (§2.3). Send
    `Prepare(key, ballot)` to every acceptor. An acceptor that promised the key an epoch at or
    above this one, to any other ballot, refuses and says its promise. Otherwise it promises and
    answers with the lease it has accepted for the key, if that lease has not run out on its own
@@ -118,6 +119,32 @@ One gap is left: while an acceptor's log writes fail or hang it answers without 
 with its clock more than `T` behind the epoch, the floor is the clock and a later epoch of the key
 can be smaller. The provider reports a clock behind (§8: `clock_behind`) when a prepare carries
 an epoch far ahead of the acceptor's clock, and the log failing (`store failing`).
+
+**Epochs at most a day ahead.** An honest epoch is some member's clock, or a microsecond above an
+epoch already granted, so it is within the clocks' skew of a clock. Nothing above `u64::MAX` exists,
+and a promise or floor near it would refuse every later epoch: one prepare or propose from one member
+would end every lease of the cluster, and the log would keep it across restarts. So a node takes no
+epoch more than a day (`MAX_AHEAD`) ahead of its own clock:
+
+- An acceptor refuses a prepare or propose further ahead, on a key with a slot or not, and remembers
+  nothing of it, unless it is the very ballot the key promised (a renewal after the clock stepped
+  back). The refusal carries its promise or floor, as any refusal does.
+- A proposer takes no refusal further ahead as the highest epoch seen, and a quorum read
+  (`inspect`, values, watches) counts no promise, holder or value further ahead. One acceptor of an
+  older build that took such an epoch then refuses it and reports it; the others still make a
+  majority, and their holder and value are the ones read.
+- A start cuts the highest epoch its log holds, and the epoch of every lease and value it reads back,
+  to a day ahead of its clock when the wait ends. An acceptor whose log an older build wrote with such
+  an epoch therefore starts at most a day ahead, which honest proposers follow at once: refused with
+  that floor, they retry one above it. A lease or value so cut keeps its holder and data under the
+  cut epoch, so its own release no longer matches and it is listed until the sweep forgets it.
+
+Values, transfers and the sweep raise nothing but to an epoch already taken, so the bound covers
+them. A member that takes a key (§6) can still put its epoch, and the floor, up to a day ahead;
+honest proposers follow with their next epoch, after up to the skew `s` when their clock is `s`
+behind the acceptor's. In turn every clock must stay within a day: a node further ahead of an
+acceptor is refused by it, and a clock stepped back more than a day across an acceptor's restart
+cuts the log's floor, so a key's epoch can go back.
 
 Epochs order grants, not starts. A node that still holds a key's lease when it starts the key's
 actor again starts it under the same epoch, and a kind's restart policy rebuilds the actor under
@@ -269,7 +296,7 @@ restart of every acceptor at once forgot every holder, so eager keys whose node 
 ran again until a caller asked. Each acceptor therefore logs who holds each key in its store, and a
 restart reads it back (§2.2). Promises are not logged: the floor keeps a restart safe without them.
 The highest epoch granted is: a restart starts its floor there, so epochs grow across restarts
-whatever the clocks did (§2.3).
+whatever the clocks did, as long as no clock stepped back more than a day (§2.3).
 
 One file, `leases.log`, of frames `len u32 | crc u32 | body`, big-endian: a header (`AXLS`, version
 2, the protocol id of §4), then a frame per change of a key's holder (`GRANT`, key, epoch and holder),
@@ -443,6 +470,7 @@ lease. The `RemoteRef` a call returned never retargets (rule 7); a key moved bac
 
 The acceptor service admits cluster members only, over the cluster's authenticated sessions.
 Any member can take any key; that is the same trust `get_or_spawn` already gives members. A
+member cannot stop others taking keys after it: it can raise epochs only a day ahead (§2.3). A
 request is capped at 512 items and the session's frame size; an acceptor over `max_leases`
 refuses new keys and keeps serving the ones it has.
 
@@ -463,8 +491,9 @@ For `crates/axon/guide/cluster.md`, next to the discovery table.
 
 `describe()` gives kind `paxos`; settings `acceptors`, `lease`, `drift`; stats `held`,
 `acquired`, `held by other`, `lost`, and on an acceptor `leases`, `stored` (leases its log holds,
-lapsed ones included), `floor`, `warming`, `refused`, `clock behind`, `store failing`, `store
-behind`; one link per acceptor with state `idle`, `answering` or `failing` and the last error. A warming acceptor answers, so its link is `answering`; its own card says `warming`. The
+lapsed ones included), `floor`, `warming`, `refused`, `clock behind` (prepares and proposes further
+ahead of its clock than the restart wait, refused past a day, and a start that cut its log's floor,
+§2.3), `store failing`, `store behind`; one link per acceptor with state `idle`, `answering` or `failing` and the last error. A warming acceptor answers, so its link is `answering`; its own card says `warming`. The
 provider card already renders `ProviderInfo`, so no UI change is expected; this is checked on a
 `scripts/ctl.sh` run.
 
@@ -497,6 +526,14 @@ is the bounds of `SkewBeyondWait.cfg` with it, and passes (4.59 M distinct state
 with 4 workers on a shared 24-thread box): epochs grow with clocks further apart than the wait.
 `mutations/FloorAfterAnswer.cfg` answers the accept before logging it and fails `EpochsGrow`: the
 gap §2.3 leaves while a log fails.
+
+The bound of a day (§2.3) is not in the model, and needs not be: every node there is honest, and its
+epochs are within `MaxSkew` and `MaxPrepares` ticks of real time, far inside the bound. The
+acceptor's refusal only refuses more, which no safety property can lose, and the cut of a start's
+floor never binds while every clock is within the bound. `paxos/core/tests.rs` holds the code to
+it: `an_epoch_more_than_a_day_ahead_of_the_clock_is_refused`,
+`a_refusal_more_than_a_day_ahead_leaves_the_proposers_epochs_alone` and
+`a_log_holding_an_epoch_more_than_a_day_ahead_starts_a_day_ahead`.
 
 `Durable` gives each acceptor the log of §4.1: an accept is logged before it is answered, a release
 clears it, and a restart takes the logged lease back run out, below a promise of the floor alone.

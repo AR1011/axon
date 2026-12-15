@@ -1435,6 +1435,9 @@ async fn start(
   at or below it. One gap is left: an acceptor whose log writes fail or hang answers without waiting for them, so if
   the acceptors that granted an epoch all restart before their writes land, with clocks more than a lease behind it,
   a lower epoch can follow. The provider card counts `clock behind` when it sees a clock behind an epoch asked for.
+- No node takes an epoch more than a day ahead of its clock, from a request, a reply or its log, so a member cannot
+  park a key's epoch where others cannot follow, and a log an older build wrote so is cut on restart. Keep every
+  clock within a day of the acceptors' ([spec § 2.3](../../../spec/paxos-leases.md#23-epochs)).
 - Two starts of a key on one node can share an epoch: a restart under the kind's `.policy`, and a start while the
   node still holds the lease of the actor before it. `SpawnContext::start` numbers each start in the node's
   process, so `(epoch, start)` tells them apart and grows with each start of the key: it counts from 1 again after

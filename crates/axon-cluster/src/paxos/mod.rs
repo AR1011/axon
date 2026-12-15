@@ -26,6 +26,7 @@ use self::core::{
     Out, Proposer, SCHEMA, StoredValue, decode_answers, decode_held, decode_held_ask, decode_items_borrowed,
     decode_meta_rep, decode_meta_req_borrowed, encode_answers, encode_held, encode_held_ask, encode_items,
     encode_meta_inspect, encode_meta_put_value, encode_meta_rep, encode_meta_transfer, encode_meta_watch, node_of,
+    too_far,
 };
 use crate::ownership::{LeaseCasOutcome, LeaseSnapshot, MAX_LEASE_VALUE_BYTES, lease_hold, lease_wait};
 use crate::{
@@ -973,24 +974,29 @@ impl Shared {
         let mut max_promise = 0u64;
         let mut best_live: Option<(u64, Arc<str>)> = None;
         let mut best_value: Option<StoredValue> = None;
-        fn record(
-            rep: Option<MetaRep>,
-            answered: &mut usize,
-            warming: &mut usize,
-            max_promise: &mut u64,
-            best_live: &mut Option<(u64, Arc<str>)>,
-            best_value: &mut Option<StoredValue>,
-        ) {
+        // An epoch too far ahead of this clock, as an acceptor of an older build may hold, would hide every honest
+        // holder and value of the key: it counts for nothing (spec/paxos-leases.md §2.3).
+        let unix = unix_us();
+        let record = |rep: Option<MetaRep>,
+                      answered: &mut usize,
+                      warming: &mut usize,
+                      max_promise: &mut u64,
+                      best_live: &mut Option<(u64, Arc<str>)>,
+                      best_value: &mut Option<StoredValue>| {
             match rep {
                 Some(MetaRep::Inspected { live_holder, promise_epoch, value }) => {
                     *answered += 1;
-                    *max_promise = (*max_promise).max(promise_epoch);
+                    if !too_far(promise_epoch, unix) {
+                        *max_promise = (*max_promise).max(promise_epoch);
+                    }
                     if let Some((e, n)) = live_holder
+                        && !too_far(e, unix)
                         && best_live.as_ref().is_none_or(|(be, _)| e > *be)
                     {
                         *best_live = Some((e, n));
                     }
                     if let Some(v) = value
+                        && !too_far(v.epoch, unix)
                         && best_value.as_ref().is_none_or(|cur| (v.epoch, v.seq) > (cur.epoch, cur.seq))
                     {
                         *best_value = Some(v);
@@ -999,7 +1005,7 @@ impl Shared {
                 Some(MetaRep::Warming) => *warming += 1,
                 _ => {}
             }
-        }
+        };
 
         let local = self.local.get();
         let mut remotes = [0usize; MAX_ACCEPTORS];
