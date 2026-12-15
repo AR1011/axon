@@ -298,6 +298,82 @@ fn a_keys_epoch_never_goes_back_after_a_clock_steps_back_across_restarts() {
     assert_eq!(a.answer(&prepare, wait * 2, U + wait_us), Answer::Refused(first.epoch), "the clock's epoch");
 }
 
+/// A day in µs: how far ahead of an acceptor's clock an epoch may be.
+const DAY: u64 = 86_400_000_000;
+
+/// One prepare or propose of `u64::MAX`, or of any epoch more than a day ahead of the acceptor's clock, would leave
+/// the key, or the floor every key shares, where no honest epoch can follow: each acceptor refuses it, on a key it has
+/// a slot for or not, and remembers nothing of it. A day ahead is admitted, its holder renews it even with the clock a
+/// step back, and an honest proposer goes on above it.
+#[test]
+fn an_epoch_more_than_a_day_ahead_of_the_clock_is_refused() {
+    let mut net = net(16, Duration::ZERO);
+    let item = |key: &str, epoch, kind| Item { key: key.into(), ballot: ballot(epoch, "x/1"), kind };
+    let propose = Kind::Propose(LEASE);
+    for a in &mut net.acceptors {
+        for epoch in [u64::MAX, U + DAY + 1] {
+            for kind in [Kind::Prepare, propose] {
+                assert_eq!(a.answer(&item("e/far", epoch, kind), Duration::ZERO, U), Answer::Refused(0), "{epoch}");
+            }
+        }
+        assert_eq!(a.answer(&item("e/k", U + DAY, propose), Duration::ZERO, U), Answer::Accepted, "the bound");
+        for epoch in [u64::MAX, U + DAY + 1] {
+            for kind in [Kind::Prepare, propose] {
+                let answer = a.answer(&item("e/k", epoch, kind), Duration::ZERO, U);
+                assert_eq!(answer, Answer::Refused(U + DAY), "{epoch} on a key it holds");
+            }
+        }
+        assert_eq!(a.answer(&item("e/k", U + DAY, propose), Duration::ZERO, U - 1), Answer::Accepted, "a renewal");
+        assert_eq!((a.floor(), a.top, a.stored(), a.slots.len()), (0, U + DAY, 1, 1));
+    }
+    net.now = LEASE + Duration::from_secs(1);
+    let mut p = proposer("n/1");
+    for (key, epoch) in [("e/k", U + DAY + 1), ("e/j", U + DAY + 2)] {
+        let mut out = Vec::new();
+        p.acquire(key.into(), net.now, U + 10, &mut out);
+        assert_eq!(net.settle(&mut p, out, U + 10), vec![Ok(epoch)], "{key}");
+    }
+}
+
+/// An acceptor whose log an older build wrote holding an epoch of `u64::MAX` (a grant, its value and the highest
+/// epoch) starts with its floor at most a day ahead of its clock, so the key is granted again and its value written
+/// again, and the rewrite holds the epoch it can follow. Below that bound the log's floor holds as before.
+#[test]
+fn a_log_holding_an_epoch_more_than_a_day_ahead_starts_a_day_ahead() {
+    let (wait, wait_us) = (Duration::from_secs(6), 6_000_000);
+    let bound = U + wait_us + DAY;
+    for (top, floor) in [(bound - 1, bound - 1), (bound, bound), (bound + 1, bound), (u64::MAX, bound)] {
+        let stored = Stored { top, ..Stored::default() };
+        let a = Acceptor::new(Duration::ZERO, U, wait, 16).with_log(stored, P, Duration::ZERO);
+        assert_eq!((a.floor(), a.top), (floor, floor), "{top}");
+    }
+
+    let dir = MemoryFiles::new();
+    let mut log = BytesMut::new();
+    put_log_header(&mut log, P);
+    let value = StoredValue { epoch: u64::MAX, seq: 9, data: Some(Bytes::from_static(b"x")) };
+    let far = ballot(u64::MAX, "x/1");
+    for record in [Record::Grant("e/k".into(), far), Record::Value("e/k".into(), value), Record::Top(u64::MAX)] {
+        put_record(&mut log, &record);
+    }
+    apply(&dir, vec![FileOp::Append(LOG_FILE.into(), log.freeze())]);
+    let loaded = ready(LoadedLog::load(&dir, P)).expect("in memory");
+    let mut a = Acceptor::new(Duration::ZERO, U, wait, 16).with_loaded_log(loaded, P, Duration::ZERO);
+    assert_eq!(a.floor(), bound);
+    let (now, unix) = (wait, U + wait_us + 10);
+    let honest = Item { key: "e/k".into(), ballot: ballot(unix, "n/1"), kind: Kind::Prepare };
+    assert_eq!(a.answer(&honest, now, unix), Answer::Refused(bound), "the clock's epoch is below the floor");
+    let next = ballot(bound + 1, "n/1");
+    for (kind, answer) in [(Kind::Prepare, Answer::Promised(None)), (Kind::Propose(LEASE), Answer::Accepted)] {
+        assert_eq!(a.answer(&Item { key: "e/k".into(), ballot: next.clone(), kind }, now, unix), answer, "{kind:?}");
+    }
+    let written = a.put_value("e/k", bound + 1, "n/1", 1, Some(Bytes::from_static(b"y")), now);
+    assert_eq!(written.0, MetaRep::Accepted, "the value logged at u64::MAX does not fence it");
+    flush(&mut a, &dir);
+    let stored = replay(&dir);
+    assert_eq!((stored.top, stored.leases["e/k"].epoch, stored.values["e/k"].epoch), (bound + 1, bound + 1, bound + 1));
+}
+
 /// The leases an acceptor's slots hold: what its log says once every frame logged is written.
 fn held(a: &Acceptor) -> BTreeMap<Arc<str>, Ballot> {
     a.slots.iter().filter_map(|(key, slot)| Some((key.clone(), slot.lease.as_ref()?.0.clone()))).collect()
@@ -389,8 +465,9 @@ fn a_log_of_another_version_or_configuration_is_replaced() {
         let stored = replay(&dir);
         assert!(stored.leases.is_empty());
         assert_eq!(stored.top, top);
-        let mut a = Acceptor::new(Duration::ZERO, 0, Duration::ZERO, 16).with_log(stored, P, Duration::ZERO);
-        assert_eq!(a.floor(), top);
+        // A clock just below the log's epochs: one more than a day behind them would cut them (§2.3).
+        let mut a = Acceptor::new(Duration::ZERO, U - 1, Duration::ZERO, 16).with_log(stored, P, Duration::ZERO);
+        assert_eq!(a.floor(), top.max(U - 1));
         let ops = a.take_write().expect("the start's rewrite");
         assert!(matches!(&ops[..], [FileOp::Replace(name, _)] if name == LOG_FILE), "{ops:?}");
         apply(&dir, ops);
@@ -658,6 +735,35 @@ fn two_nodes_never_win_one_epoch() {
     net.settle(&mut a, out, U);
     let won = net.settle(&mut b, retry_b, U);
     assert!(!won.contains(&Ok(U + 1001)), "b won epoch {} after a: {won:?}", U + 1001);
+}
+
+/// An acceptor of an older build that took an epoch of `u64::MAX` refuses with it. The proposer does not take that as
+/// the highest epoch seen, or it would have no epoch left above it for any key: the other two grant the key, and the
+/// next key gets the next epoch. A refusal a day ahead of its clock it still follows, from its next epoch on.
+#[test]
+fn a_refusal_more_than_a_day_ahead_leaves_the_proposers_epochs_alone() {
+    let (mut net, mut p) = (net(16, Duration::ZERO), proposer("n/1"));
+    let steps = [
+        ("e/k", Some(u64::MAX), U + 1, U + 1),
+        ("e/j", Some(U + 1 + DAY + 1), U + 1, U + 2),
+        ("e/i", Some(U + 1 + DAY), U + 1, U + 3),
+        ("e/h", None, U + 2, U + 1 + DAY + 1),
+    ];
+    for (key, refused, unix, epoch) in steps {
+        let mut out = Vec::new();
+        p.acquire(key.into(), Duration::ZERO, unix, &mut out);
+        let mut sent = Vec::new();
+        for o in out {
+            match (o, refused) {
+                (Out::Send { request, acceptor: 0, items }, Some(refused)) => {
+                    let answers = vec![Answer::Refused(refused); items.len()];
+                    p.reply(request, Some(answers), Duration::ZERO, unix, &mut sent);
+                }
+                (o, _) => sent.push(o),
+            }
+        }
+        assert_eq!(net.settle(&mut p, sent, unix), vec![Ok(epoch)], "{key} after a refusal at {refused:?}");
+    }
 }
 
 /// The trace of a rolling restart: one acceptor refuses the renewal, one is warming and the
