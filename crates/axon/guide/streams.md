@@ -857,6 +857,14 @@ disk, for a `Compacted` policy, and behind the position the node already relays,
 generation older than the node relays or its followers hold. `tests/world_relay.rs` and
 `tests/world_wan.rs` move an origin under a crash, a pause and a late close.
 
+`node.open_stream_continuing(key, OpenContinuing::new(generation, origin_epoch, next_seq, policy))` also fences an
+old origin that has not closed: relays follow the parent that shows the highest `origin_epoch`, a number of the
+application's own, such as a lease's epoch, and refuse those behind it. The new origin tells every member of its
+epoch; a member takes that only from the origin itself and passes it on to no one, and only an origin that serves the
+key raises the fence, which lasts while a parent showing it is a candidate that holds the key. A member allowed to
+publish a key may still take it over at any epoch, so limit `Access::Publish` with a stream authorizer
+([spec/streams.md § 2](../../../spec/streams.md#2-moving-an-origin) has who is trusted for what).
+
 ### Consumers
 
 A standby keeps what a consumer builds from a stream and takes over when the consumer is gone: snapshot the state

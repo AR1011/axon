@@ -139,6 +139,40 @@ open "generation g after position p", but it is `pub(crate)` and only disk resum
   taking over is the tested "a relay opens a key it pulls" path (`world_relay.rs:278`), and no `UnknownStream` backoff
   (`core.rs:1865-1874`) delays its children.
 
+**Origin epochs.** `open_stream_continuing` opens a key with an `origin_epoch` the application chooses, any `u64`,
+tied to no lease, incarnation or clock: a new origin can then fence an old one that has not closed. Relays prefer the
+parent that shows the highest epoch and refuse one behind it (`GenerationMismatch`). That fence is a lever on every
+follower of the key, so who may move it is the rule:
+
+- An `ADVERT` comes from the origin it names, or it is dropped (`note_origin_epoch`). A relay cannot vouch for an
+  origin's claim, so a node passes no advert on: the origin sends it to every reachable member, and a node it misses
+  learns the epoch from its parent's path. An advert moves no fence either. It makes its sender the parent to ask, and
+  a sender that lacks the key answers `UnknownStream` and is asked again only at that refusal's backoff (2 s,
+  doubling), while the parent the node follows goes on feeding it.
+- The fence rises only from a path that reaches an origin (`origin` set, its first node allowed `Access::Publish`), in
+  an interest's answer or a push from a live link (`learn_path`). A parent with no origin, as a relay that lost its
+  own, passes on no epoch above the node's.
+- The fence is the highest epoch a parent shows while it is among the key's candidates and holds the key. A parent
+  that leaves the candidates, comes back at another incarnation, answers `UnknownStream`, is refused as a loop or for
+  an origin not allowed, shows a path that reaches no origin, or shows a lower epoch takes its claim with it, or
+  lowers it; the fence falls to what the others show, and the parents refused behind it are asked again at
+  once. So no epoch, `u64::MAX` among them, fences an origin for longer than a parent showing it stays.
+- Nothing else moves the fence: resets, `End` and the generation come only from the link a node follows, a handover
+  is a close and an open, and an origin on demand, `disown` and `close_stream` act on the node's own keys. The fence is
+  in memory only; a restart forgets it, and no epoch is on disk.
+
+What stays trusted: a member allowed `Access::Publish` on a key may open it at any epoch and so take it over, as it may
+open it in a newer generation; with no stream authorizer that is every member. A parent is trusted for the path and
+records it relays. Under `SharedSecret` a member can claim any node id ([cluster § Security](../crates/axon/guide/cluster.md)),
+so the first rule binds a name only under `CertificateIdentity`; the others hold either way. The cost of the third
+rule: when the newest origin leaves while an older one that never closed is still open, relays take the older one
+again, as they would with no epochs, until the newer one is back. So does the gap between a new origin's advert and
+its first answer: one round trip in which an old origin that has not closed still feeds the relays that follow it,
+where before the advert alone cut it off. A relay that has lost its origin and answers `Unavailable` keeps the claim
+it showed while it stays a candidate, since `Unavailable` is also a passing failure. The application's two rules
+above are what keep that older origin from publishing. Nodes of the previous release still take a relayed advert and pass it on; nodes of this
+one take neither, on the same wire, so a rolling upgrade needs nothing.
+
 **Model.** [tla/OriginMove.tla](tla/OriginMove.tla): two nodes that can be origin, a committed log written by one
 writer at a time, one relay, a `Live` follower and a `FollowAfter(0)` subscriber on the relay's node. The writer moves
 up to `MaxMoves` times (a lease lapsing, the old writer still running or not); a node crashes or pauses and comes back;
@@ -212,6 +246,16 @@ has no followers of its own behind the open (the fourth case above is tested in 
   `ONLY=kill,pause,leave,freeze,isolate,partition smoke 72 10` 23 times (20 closes, 11 drained and 9 fenced, and 38
   `OriginLost` on the move streams). In both every stream invariant held and no follower of a move stream was reset;
   72 passed, 71 failed only `latency-quiet` and `peer-leak`, in one window where every node stalled at once.
+- Origin epochs, each failing before the rules above: `crates/axon-stream/src/core/tests.rs::an_advert_for_an_origin_from_another_member_fences_nothing`
+  (`u64::MAX`, `u64::MAX - 1`, 1 and 0 naming the origin, and `u64::MAX` naming the receiver: before, the first
+  fenced the origin off and its follower got nothing), `::an_advert_from_a_member_that_lacks_the_key_is_asked_at_its_backoff`,
+  `::a_fence_ends_when_the_parent_that_shows_it_leaves`, `::..._restarts` and `::..._may_no_longer_publish` (an
+  origin open at `u64::MAX` fences the one at 0 while it is a parent that may publish the key, and no longer), `::a_path_that_reaches_no_origin_raises_no_fence`,
+  `::a_parent_that_no_longer_reaches_an_origin_takes_its_epoch_with_it` (a relay whose origin at `u64::MAX` closed);
+  and
+  `crates/axon-stream/tests/failover_and_views.rs::an_advert_from_a_member_that_is_not_the_origin_leaves_the_stream_flowing`,
+  the frame sent over a session, after which the leaf got no record within 5 s. No TLA model has epochs:
+  `OriginMove` moves an origin by a close and an open after, which the fence does not change.
 - TLC: `OriginMove.cfg` and every `mutations/OriginMove-*.cfg` in `scripts/check.sh tla`.
 
 ## 3. Follower positions
