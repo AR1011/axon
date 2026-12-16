@@ -487,9 +487,9 @@ async fn several_started_requests_are_answered_in_their_order() {
     };
     b.cluster.serve("log", 0xE5, 1, log).unwrap();
     let boot = b.cluster.identity().incarnation;
-    let mut pending = Vec::new();
+    let (mut pending, due) = (Vec::new(), Some(a.cluster.request_timeout()));
     for i in 0..16u8 {
-        pending.push(a.cluster.start_request_to("b", boot, "log", 0xE5, 1, Bytes::from(vec![i])).await.unwrap());
+        pending.push(a.cluster.start_request_to("b", boot, "log", 0xE5, 1, Bytes::from(vec![i]), due).await.unwrap());
     }
     eventually("b saw them all", || async { seen.lock().unwrap().len() == 16 }).await;
     assert_eq!(*seen.lock().unwrap(), (0..16).collect::<Vec<u8>>());
@@ -497,13 +497,45 @@ async fn several_started_requests_are_answered_in_their_order() {
     for (i, answer) in pending.into_iter().enumerate() {
         assert_eq!(&answer.await.unwrap()[..], [i as u8]);
     }
-    drop(a.cluster.start_request_to("b", boot, "log", 0xE5, 1, Bytes::from_static(&[16])).await.unwrap());
+    drop(a.cluster.start_request_to("b", boot, "log", 0xE5, 1, Bytes::from_static(&[16]), due).await.unwrap());
     let e = a.cluster.stats().engine;
     assert_eq!((e.pending, e.abandoned), (0, 1), "{e:?}");
     assert_eq!(e.calls, e.succeeded + e.rejected + e.timed_out + e.unknown_outcomes + e.failed + e.abandoned, "{e:?}");
     // The keepalive a session sends as it comes up has been answered by now.
     assert!(a.cluster.round_trip("b").is_some_and(|rtt| rtt < Duration::from_secs(1)));
     assert_eq!(a.cluster.round_trip("nobody"), None);
+    for n in [b, a] {
+        n.system.shutdown().await.unwrap();
+    }
+}
+
+/// A request started with no deadline waits for its answer past `request_timeout`, on a session that stays up: b
+/// answers 1.5 s after a request arrives, past a's 1 s. One started due `request_timeout` times out; the other reads
+/// the answer, and its slot is given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer() {
+    let discovery = MemoryDiscovery::new();
+    // The answers below come half as late again.
+    let a = node_with("a", discovery.clone(), |cfg| cfg.request_timeout = Duration::from_secs(1)).await;
+    let b = node("b", &discovery).await;
+    sees(&a, 2).await;
+    let late = |_: &axon_net::Identity, body: Bytes, reply: Option<axon_cluster::Reply>| {
+        let reply = reply.expect("a request");
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(reply.send(body));
+        });
+        Ok(())
+    };
+    b.cluster.serve("late", 0xE6, 1, late).unwrap();
+    let boot = b.cluster.identity().incarnation;
+    let start = |body, due| a.cluster.start_request_to("b", boot, "late", 0xE6, 1, Bytes::from_static(body), due);
+    let bounded = start(b"due", Some(a.cluster.request_timeout())).await.unwrap();
+    let open = start(b"open", None).await.unwrap();
+    assert!(matches!(bounded.await, Err(ClusterError::Call(CallError::Timeout))));
+    assert_eq!(&open.await.unwrap()[..], b"open");
+    let e = a.cluster.stats().engine;
+    assert_eq!((e.pending, e.timed_out), (0, 1), "{e:?}");
     for n in [b, a] {
         n.system.shutdown().await.unwrap();
     }

@@ -55,8 +55,12 @@
      Unbounded, a push 2 that always overtakes push 1 at a child with no channel state would
      retire every new channel in turn (§2.2's third line) and Done could not hold; one session
      never does that.
-   - A call's failure is Fail (a fault: a go-back with nothing lost) or Timeout (fair, once the
-     channel has unacked pushes and nothing of it is in flight: a push or its answer was lost).
+   - A push's call has no deadline (§2.3): it fails only with its session, or before it left. Its
+     failure is Fail (a fault: the session reset after what it carried arrived, a go-back with
+     nothing lost) or Timeout (fair, once the channel has unacked pushes and nothing of it is in
+     flight: a push or its answer was lost, and the session and its calls with it). A session that
+     is up and slow is only messages that take long, which a set of messages already allows; no
+     call ends on it (Late, under GoBackOnLate only, is the deadline that did).
      Expire is downstream_expiry, a fault, taken while pushes are unacked. A push to a child boot
      that has gone is refused StaleNode (Stale, fair); the pushes and the interest in flight to a
      child boot that has gone are lost with it, and the answers and interests in flight to a
@@ -241,13 +245,14 @@ Publish(s) ==
 \* sent. One below acked is late, unless k is above acked and of the current round: then
 \* the child went back on what it answered, and the Downstream goes (mutation IgnoreWentBack: it
 \* is ignored too). A gap goes back only for the current round. Mutation RetiredAsApplied:
-\* Retired acknowledges k.
+\* Retired acknowledges k. Mutation GoBackOnLate: an answer of an earlier round is not taken, as
+\* its call ended (Late).
 DeliverAnswer(m) ==
     /\ m \in net /\ m.t = "ans"
     /\ LET n == net \ {m}
            ap == Min(m.ap, ds.next - 1)
-       IN IF ~Up \/ m.pb # pboot \/ m.ch # ds.ch
-          THEN net' = n /\ UNCHANGED ds                            \* a channel no longer kept
+       IN IF ~Up \/ m.pb # pboot \/ m.ch # ds.ch \/ (Mutation = "GoBackOnLate" /\ ~m.cur)
+          THEN net' = n /\ UNCHANGED ds                            \* a channel no longer kept, or a call ended
           ELSE CASE m.st = "retired" /\ Mutation # "RetiredAsApplied" -> DropDs(n)
                  [] m.st = "retired" -> ds' = (IF m.seq < ds.acked THEN ds ELSE Free(ds, m.seq)) /\ net' = n
                  [] ap < ds.acked ->
@@ -259,8 +264,8 @@ DeliverAnswer(m) ==
     /\ UNCHANGED <<pboot, cboot, pub, nextCh, faults>>
     /\ UNCHANGED <<childVars, leafVars>>
 
-\* A call of the current round fails with nothing lost: the session reset, or the call timed out
-\* while its answer was on the way. A go-back from acked + 1.
+\* A call of the current round fails with nothing lost: the session reset after what it carried
+\* arrived. A go-back from acked + 1.
 Fail ==
     /\ Unacked /\ ds.cb = cboot /\ faults < MaxFaults
     /\ faults' = faults + 1
@@ -272,6 +277,19 @@ Fail ==
 Timeout ==
     /\ Unacked /\ ds.cb = cboot
     /\ ~\E m \in net : OfChannel(m, ds)
+    /\ GoBack(ds, net)
+    /\ UNCHANGED <<pboot, cboot, pub, nextCh, faults>>
+    /\ UNCHANGED <<childVars, leafVars>>
+
+\* Mutation GoBackOnLate: a call of the current round ends while its push or answer is still on
+\* the way, on a session that is up, and the parent goes back. That is a deadline counted from
+\* admission on a session slower than the window's queue: it comes as often as the session stays
+\* slow, so it is no fault. The calls it ended get no answer (DeliverAnswer). By design a push's
+\* call has no deadline, and nothing happens here.
+Late ==
+    /\ Mutation = "GoBackOnLate"
+    /\ Unacked /\ ds.cb = cboot
+    /\ \E m \in net : OfChannel(m, ds) /\ m.cur
     /\ GoBack(ds, net)
     /\ UNCHANGED <<pboot, cboot, pub, nextCh, faults>>
     /\ UNCHANGED <<childVars, leafVars>>
@@ -427,7 +445,7 @@ Lose(m) ==
 ----------------------------------------------------------------------------
 
 Next ==
-    \/ Send \/ Fail \/ Timeout \/ Expire \/ Stale \/ Interest \/ Forget \/ ParentRestart \/ ChildRestart
+    \/ Send \/ Fail \/ Timeout \/ Late \/ Expire \/ Stale \/ Interest \/ Forget \/ ParentRestart \/ ChildRestart
     \/ \E s \in Streams : Publish(s)
     \/ \E m \in net : DeliverPush(m) \/ DeliverAnswer(m) \/ DeliverInterest(m) \/ Lose(m)
 

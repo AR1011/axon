@@ -520,7 +520,7 @@ fn a_streams_charge_is_released_on_applied_on_its_end_and_on_a_retire_but_not_on
 
     let (a, bytes) = send(&mut origin, 0);
     assert_eq!(charged(&origin, one), Some(16), "taken");
-    origin.push_failed(&c, Lane::Live, a, now);
+    origin.push_failed(&c, Lane::Live, a);
     assert_eq!(charged(&origin, one), Some(16), "kept through a failed call");
     let (again, resent) = origin.next_push("c", Lane::Live, now, None).expect("sent again");
     assert_eq!((again.seq, &resent), (a.seq, &bytes), "the same bytes");
@@ -808,8 +808,8 @@ fn pushes_past_no_delay_rtt_go_again_in_order_after_a_lost_answer() {
     // The child applies the first, whose answer is lost, and the parent goes back (a failure of the second, sent before
     // that, changes nothing); the third and fourth come after a gap.
     assert_eq!(hand(&mut child, &sent[0].1, now), applied(first));
-    origin.push_failed(&c, Lane::Live, sent[0].0, now);
-    origin.push_failed(&c, Lane::Live, sent[1].0, now);
+    origin.push_failed(&c, Lane::Live, sent[0].0);
+    origin.push_failed(&c, Lane::Live, sent[1].0);
     for (push, body) in &sent[2..] {
         let answer = hand(&mut child, body, now);
         assert_eq!(answer, PushAnswer::Skipped { applied: first });

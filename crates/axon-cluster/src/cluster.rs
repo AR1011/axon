@@ -589,8 +589,9 @@ impl WeakCluster {
     }
 }
 
-/// The answer to a request [`start_request_to`](Cluster::start_request_to) admitted, due `request_timeout` after its
-/// admission. Until it ends or is dropped it holds a call slot, and the request is counted and traced as one call.
+/// The answer to a request [`start_request_to`](Cluster::start_request_to) admitted, due when that call said after its
+/// admission, or with no deadline. Until it ends or is dropped it holds a call slot, and the request is counted and
+/// traced as one call.
 #[must_use = "dropping it abandons the request"]
 pub struct PendingReply(BoxFuture<'static, Result<Bytes, ClusterError>>);
 
@@ -1214,12 +1215,16 @@ impl Cluster {
         schema: u16,
         body: Bytes,
     ) -> Result<Bytes, ClusterError> {
-        self.start_request_to(node, incarnation, name, protocol, schema, body).await?.await
+        let due = Some(self.request_timeout());
+        self.start_request_to(node, incarnation, name, protocol, schema, body, due).await?.await
     }
 
     /// A [`request_to`](Self::request_to) that returns once the session admits it, within `request_timeout`, so that
     /// the next one can follow without waiting for this one's answer. A session sends its frames in the order it
-    /// admits them.
+    /// admits them. The answer is due `due` after the admission. With `None` it has no deadline and ends with the
+    /// answer, the session, or a drop of the `PendingReply`: for a caller that bounds the wait itself, since on a
+    /// session that is up the request arrives however long its queue is.
+    #[expect(clippy::too_many_arguments, reason = "request_to's, and when the answer is due")]
     pub async fn start_request_to(
         &self,
         node: &str,
@@ -1228,12 +1233,13 @@ impl Cluster {
         protocol: u64,
         schema: u16,
         body: Bytes,
+        due: Option<Duration>,
     ) -> Result<PendingReply, ClusterError> {
         let target = self.0.route_on(&node.into(), name, protocol, schema).await?;
         if target.incarnation != incarnation {
             return Err(crate::CallError::StaleNode.into());
         }
-        let answer = self.0.engine.start_request(&target, body).await?;
+        let answer = self.0.engine.start_request(&target, body, due).await?;
         Ok(PendingReply(Box::pin(async move { Ok(answer.await?.ok_or(crate::CallError::NoReply)?) })))
     }
 

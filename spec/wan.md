@@ -745,8 +745,11 @@ rig.
 `geo rate=50`; `check.py --selftest 0` holds every plant of this section, lanes' and push-window's. A geo night on
 build-1 with `WORKLOADS=accounts,streams,eager,echo,bulk,firehose` passes with every invariant, including
 `lease-lost-quiet`, `readyz-isolated`, `live-under-bulk`, `stream-throughput` and `stream-window`; each real-binary
-plant (`isolate-early.sh`, `bulk-on-live.sh`, `window-floor.sh`, `no-window.sh`) fails its scenario. spec/fault-rig.md
-gains the class row, the scenario rows, the workload rows and the invariant rows.
+plant (`isolate-early.sh`, `bulk-on-live.sh`, `window-floor.sh`, `no-window.sh`) fails its scenario. `stream-throughput`
+also needs a slow `Bulk` session to keep delivering: a push's call has no deadline and goes back only when its session
+fails ([push-window.md §2.3](push-window.md#23-the-parents-rules)), held by `world_lanes`
+`a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend`. spec/fault-rig.md gains the class row,
+the scenario rows, the workload rows and the invariant rows.
 
 ## 13. API
 

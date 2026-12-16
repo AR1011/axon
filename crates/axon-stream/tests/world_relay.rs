@@ -938,11 +938,26 @@ fn window_faults(seed: u64) {
     w.log("reset relay-a leaf");
     w.reset("relay-a", "leaf");
     run(&mut w, 1000..2000);
-    // Pushes arrive, their answers do not, past the request timeout (1 s): every one times out and goes again, and past
-    // the downstream expiry (2 s) the relay drops the leaf, whose interests are cut too, until it is heard again.
-    w.log("cut leaf -> relay-a");
+    // Pushes arrive and their answers wait in the cut. A push's call has no deadline, so while the session holds
+    // nothing goes again on it, and the held answers end the calls once the cut heals. Past the downstream expiry
+    // (2 s) the relay may drop the leaf, whose interests are cut too, until it is heard again; a new channel then
+    // starts over.
+    let before = stream(&w, "relay-a").stats();
+    let lost = |w: &World<Node>| {
+        let told = w.read("relay-a", |n| n.cluster.events().since(0, usize::MAX)).unwrap();
+        told.iter().filter(|e| e.kind == "lane_down").count()
+    };
+    let down = lost(&w);
+    let cut = Duration::from_millis(w.pick(1500..3000));
+    w.log(format_args!("cut leaf -> relay-a {cut:?}"));
     w.cut(&["leaf"], &["relay-a"]);
-    run(&mut w, 1500..3000);
+    w.run_for(cut);
+    let after = stream(&w, "relay-a").stats();
+    let again = after.push_resent - before.push_resent;
+    assert!(
+        again == 0 || lost(&w) > down || after.downstream_expired > before.downstream_expired,
+        "seed {seed}: {again} pushes went again in a cut of {cut:?} on a live session"
+    );
     w.heal();
     run(&mut w, 1000..2000);
     // Past the request timeout: the half-open case.
@@ -956,8 +971,6 @@ fn window_faults(seed: u64) {
     run(&mut w, 2000..3000);
     w.starve("leaf", 1);
     run(&mut w, 1000..2000);
-    let resent = stream(&w, "relay-a").stats().push_resent;
-    assert!(resent > 0, "seed {seed}: the cut answers sent nothing again");
     // Its next boot's incarnation is older than the last: the leaf must not order the relay's boots by it. Memory
     // discovery refuses an older incarnation, so the dead one is expired first, as a health check would.
     let back = w.pick(1000..30_000) as i64;

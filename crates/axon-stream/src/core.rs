@@ -1185,8 +1185,9 @@ struct Channel {
     rates: VecDeque<(Instant, u64)>,
     rtt: Option<Duration>,
     window: usize,
-    /// Since when the oldest unacknowledged push has failed.
-    failing: Option<Instant>,
+    /// Since when the child has applied nothing while a push waits: since the oldest unacknowledged push went, or the
+    /// child last applied one, whichever is later. `None` while nothing is unacknowledged.
+    waiting: Option<Instant>,
     resent: u64,
     /// The hub's resets and ends when the last push went, under half full with all there was: what is published while
     /// it is in flight waits for an answer and goes in one push, not a call for each publish, unless a reset or an end
@@ -3433,6 +3434,7 @@ impl<A: Authorizer> RelayCore<A> {
         let (sent_at, delivered) = (now, entry.delivered);
         entry.unacked.push_back(Unacked { bytes: body.clone(), items, charges, sent_at, delivered });
         (entry.inflight, entry.sent) = (entry.inflight + body.len(), entry.sent + 1);
+        entry.waiting.get_or_insert(now);
         let id = PushId { channel: entry.channel, seq, round: entry.round };
         for key in done {
             self.drop_branch(node, &key);
@@ -3528,11 +3530,6 @@ impl<A: Authorizer> RelayCore<A> {
         };
         let popped = entry.acked < applied;
         let mut freed: Vec<(u64, QueueUsage)> = Vec::new();
-        // Only progress counts as heard: a child that answers each push `Skipped` without taking it is failing. What
-        // was published since may go now, one push for each answer.
-        if popped {
-            (entry.failing, entry.drained) = (None, None);
-        }
         while entry.acked < applied
             && let Some(push) = entry.unacked.pop_front()
         {
@@ -3545,15 +3542,16 @@ impl<A: Authorizer> RelayCore<A> {
                 freed.extend(push.charges);
             }
         }
+        // Only progress counts as heard: a child that answers each push `Skipped` without taking it waits on. What was
+        // published since may go now, one push for each answer.
+        if popped {
+            entry.waiting = (!entry.unacked.is_empty()).then_some(now);
+            entry.drained = None;
+        }
         match (unwanted, sample) {
             (Some(_), Some((at, delivered))) => entry.sample(now, at, delivered),
             // A push came before one it follows: they go out again, in order.
-            (None, _) if applied < id.seq && id.round == entry.round => {
-                if !popped {
-                    entry.failing.get_or_insert(now);
-                }
-                entry.go_back();
-            }
+            (None, _) if applied < id.seq && id.round == entry.round => entry.go_back(),
             _ => {}
         }
         // Bytes freed, with or without a charge (a push of paths or control events has none): this channel's window
@@ -3583,14 +3581,14 @@ impl<A: Authorizer> RelayCore<A> {
         }
     }
 
-    /// A call carrying push `id` to `peer` on `lane` failed: every unacknowledged push of the channel goes out again
-    /// from the oldest, on the next [`next_push`](Self::next_push), which a driver calls a tick later. A node whose
-    /// oldest push on a lane has failed that long is given up on by [`expire_unheard`](Self::expire_unheard). A failure
-    /// of a push sent before the last go-back changes nothing.
-    pub fn push_failed(&mut self, peer: &PeerId, lane: Lane, id: PushId, now: Instant) {
+    /// A call carrying push `id` to `peer` on `lane` failed, with the session it went on or before it went: every
+    /// unacknowledged push of the channel goes out again from the oldest, on the next [`next_push`](Self::next_push),
+    /// which a driver calls a tick later. A push's call has no deadline of its own, so a session that is only slow
+    /// fails none: what went on it arrives, in order, or the session ends. A failure of a push sent before the last
+    /// go-back changes nothing.
+    pub fn push_failed(&mut self, peer: &PeerId, lane: Lane, id: PushId) {
         let Some(entry) = self.channel(peer, lane).filter(|c| c.channel == id.channel) else { return };
         if id.round == entry.round && id.seq > entry.acked {
-            entry.failing.get_or_insert(now);
             entry.go_back();
         }
     }
@@ -3602,16 +3600,16 @@ impl<A: Authorizer> RelayCore<A> {
         }
     }
 
-    /// Gives up on the downstream nodes whose last interest arrived `after` ago or earlier, or whose oldest push on
-    /// any lane has failed for `after`. A child asks at least every `refresh`, so one this long silent is gone, or no
-    /// longer let ask: records are pushed, not asked for, and nothing else would stop them. Its interests cover every
-    /// lane, so a lane its pushes cannot reach drops all of it, and it asks again for the rest.
+    /// Gives up on the downstream nodes whose last interest arrived `after` ago or earlier, or that on any lane have
+    /// applied no push for `after` while one waits. A child asks at least every `refresh`, so one this long silent is
+    /// gone, or no longer let ask: records are pushed, not asked for, and nothing else would stop them. Its interests
+    /// cover every lane, so a lane its pushes cannot reach drops all of it, and it asks again for the rest.
     pub fn expire_unheard(&mut self, now: Instant, after: Duration) {
         let past = |at: Instant| now.saturating_duration_since(at) >= after;
         let gone: Vec<_> = self
             .downstream
             .values()
-            .filter_map(|d| match (past(d.heard), d.each().any(|(_, c)| c.failing.is_some_and(past))) {
+            .filter_map(|d| match (past(d.heard), d.each().any(|(_, c)| c.waiting.is_some_and(past))) {
                 (true, _) => Some((d.peer.clone(), "was not heard from")),
                 (false, true) => Some((d.peer.clone(), "could not be reached")),
                 _ => None,

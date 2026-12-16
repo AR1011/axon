@@ -1421,10 +1421,14 @@ impl Admitted {
         }
     }
 
-    async fn wait(mut self, engine: &Engine, deadline: Instant) -> Result<Outcome, CallError> {
+    /// Until the answer, or `deadline` where there is one: a remote one is the slot's, which `set_deadline` armed.
+    async fn wait(mut self, engine: &Engine, deadline: Option<Instant>) -> Result<Outcome, CallError> {
         match &mut self.wait {
             AdmittedWait::Local(rx) => {
-                let outcome = timeout_at(deadline, rx).await.map_err(|_| CallError::Timeout)?;
+                let outcome = match deadline {
+                    Some(deadline) => timeout_at(deadline, rx).await.map_err(|_| CallError::Timeout)?,
+                    None => rx.await,
+                };
                 outcome.map_err(|_| CallError::OutcomeUnknown)
             }
             AdmittedWait::Remote(guard) => std::future::poll_fn(|cx| guard.poll(engine, cx)).await,
@@ -3194,7 +3198,7 @@ impl Engine {
             let admitted = self.admit_local(target, kind, body, deadline, trace, None).await?;
             return Ok(Outcome::End(admitted.map_or_else(|r| r as u8, |()| ADMITTED)));
         }
-        self.start_local(target, body, deadline, told, trace).await?.wait(self, deadline).await
+        self.start_local(target, body, deadline, told, trace).await?.wait(self, Some(deadline)).await
     }
 
     /// A request admitted on this node by `deadline`.
@@ -3354,7 +3358,7 @@ impl Engine {
         }
         let admitted =
             self.send_request_cached(target, cached, (kind, compress), payload, timing, (trace, true)).await?;
-        admitted.wait(self, deadline).await
+        admitted.wait(self, Some(deadline)).await
     }
 
     /// A request's frame queued on the session to `target` by `deadline`.
@@ -3421,12 +3425,14 @@ impl Engine {
         Ok(admitted)
     }
 
-    /// A request admitted on its session, or on this node, by `request_timeout` from now: its answer is due
-    /// `request_timeout` after that. Until the answer or a drop it holds a call slot, counted and traced as one call.
+    /// A request admitted on its session, or on this node, by `request_timeout` from now: its answer is due `due` after
+    /// that, or with no deadline it ends with its answer or the session. Until then or a drop it holds a call slot,
+    /// counted and traced as one call.
     pub(crate) async fn start_request(
         self: &Arc<Self>,
         target: &Target,
         body: Bytes,
+        due: Option<Duration>,
     ) -> Result<impl Future<Output = Result<Option<Bytes>, CallError>> + Send + 'static, CallError> {
         let (counted, deadline, here) = Counted::begin(self.clone(), target, "request", None)?;
         let admitted = async {
@@ -3440,8 +3446,10 @@ impl Engine {
         };
         match admitted.await {
             Ok((permit, mut admitted)) => {
-                let due = Instant::now() + self.cfg.request_timeout;
-                admitted.set_deadline(self, due);
+                let due = due.map(|d| Instant::now() + d.min(LONGEST));
+                if let Some(due) = due {
+                    admitted.set_deadline(self, due);
+                }
                 Ok(async move {
                     let outcome = admitted.wait(&counted.engine, due).await;
                     drop(permit);

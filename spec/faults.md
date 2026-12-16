@@ -1003,7 +1003,7 @@ fault into that feature.
 | loss | `crates/axon-stream/tests/sim.rs::pushes_resent_after_a_lost_answer_are_applied_once`, `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped` |
 | duplication | `crates/axon-stream/tests/sim.rs::pushes_resent_after_a_lost_answer_are_applied_once`, `crates/axon-stream/src/core/tests.rs::a_child_applies_only_the_next_push_of_its_channel` |
 | reordering | `crates/axon-stream/tests/sim.rs::every_leaf_sees_every_record_once_while_relays_fail_and_return`, `crates/axon-stream/src/core/tests.rs::a_child_applies_only_the_next_push_of_its_channel` |
-| latency | `crates/axon-stream/tests/world_relay.rs::a_leaf_200_ms_away_reads_several_pushes_per_round_trip`, `crates/axon-stream/tests/world_relay.rs::one_stream_200_ms_away_reads_several_pushes_per_round_trip`, `crates/axon-stream/src/core/tests.rs::the_window_grows_with_the_rate_and_stops_at_its_ceiling` |
+| latency | `crates/axon-stream/tests/world_relay.rs::a_leaf_200_ms_away_reads_several_pushes_per_round_trip`, `crates/axon-stream/tests/world_relay.rs::one_stream_200_ms_away_reads_several_pushes_per_round_trip`, `crates/axon-stream/src/core/tests.rs::the_window_grows_with_the_rate_and_stops_at_its_ceiling`, `crates/axon-stream/tests/world_lanes.rs::a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend` |
 | clock skew or step | `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` |
 | CPU starvation | `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` |
 | memory limit | `crates/axon-stream/src/core/tests.rs::the_node_cap_holds_every_channel_past_its_first_push`, `crates/axon-stream/src/core/tests.rs::a_slow_reader_is_reset_with_pushes_in_flight`, `crates/axon-stream/src/core/tests.rs::a_streams_charge_is_released_on_applied_on_its_end_and_on_a_retire_but_not_on_a_go_back`, `crates/axon-stream/src/core/tests.rs::a_default_subscriber_holds_the_pushes_of_a_round_trip_applied_back_to_back` |
@@ -1011,7 +1011,7 @@ fault into that feature.
 | disk error | n/a: no disk |
 | fd exhaustion | n/a: no descriptors of its own; a redial that cannot open one is a failed call (loss) |
 | panic | n/a: no user code |
-| overload | `crates/axon-cluster/tests/cluster/remote.rs::a_request_admitted_late_counts_its_timeout_from_admission`, `crates/axon-stream/src/core/tests.rs::the_node_cap_holds_every_channel_past_its_first_push`, `crates/axon-stream/src/core/tests.rs::a_slow_reader_is_reset_with_pushes_in_flight` |
+| overload | `crates/axon-cluster/tests/cluster/remote.rs::a_request_admitted_late_counts_its_timeout_from_admission`, `crates/axon-cluster/tests/cluster/remote.rs::a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer`, `crates/axon-stream/src/core/tests.rs::the_node_cap_holds_every_channel_past_its_first_push`, `crates/axon-stream/src/core/tests.rs::a_slow_reader_is_reset_with_pushes_in_flight` |
 | hostile input | `fuzz/fuzz_targets/stream_wire.rs::fuzz_target`, `fuzz/fuzz_targets/stream_core.rs::fuzz_target`, `crates/axon-stream/src/wire/tests.rs::frames_round_trip_and_every_truncation_is_refused`, `crates/axon-stream/src/core/tests.rs::an_answer_past_the_last_push_sent_drops_the_child` |
 
 ### streams: lanes

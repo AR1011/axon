@@ -2419,12 +2419,13 @@ The rules behind it are in [spec/simulation.md](../../../spec/simulation.md), an
   without an actor, on `Live` (`cluster.endpoint(..).lane(lane).serve(handler)` for another [lane](#lanes)). The handler runs on the session's read path and must not block. `cluster.request_to(node,
   incarnation, name, ..)` reaches only that boot of the node, and is refused with `CallError::StaleNode` once another
   boot replaced it: for a request sent again that was built for the boot that asked.
-  `cluster.start_request_to(..)` returns a `PendingReply` once the session takes the request, so several can be in
-  flight on one session, sent in the order they started; each answer is due `request_timeout` after its admission,
-  not after its start, so one that waited behind others for room is not late. It holds a `max_pending` slot until
-  then, up to twice `request_timeout`: a peer that reads slowly and answers late holds slots that the node's other
-  calls share. `request_to` is
-  `start_request_to(..).await?.await`. `cluster.round_trip(node)` is the shortest of the last four keepalive round
+  `cluster.start_request_to(.., body, due)` returns a `PendingReply` once the session takes the request, so several
+  can be in flight on one session, sent in the order they started. With `due` the answer is due that long after its
+  admission, not after its start, so one that waited behind others for room is not late. With `None` it has no
+  deadline and ends only in its answer or the session's loss: for a caller that would only send the request again on
+  the same session, where it arrives anyway. It holds a `max_pending` slot until it ends: a peer that reads slowly
+  and answers late holds slots that the node's other calls share. `request_to` is
+  `start_request_to(.., Some(request_timeout)).await?.await`. `cluster.round_trip(node)` is the shortest of the last four keepalive round
   trips to the node.
 - `cluster.serve_control(service, AccessPolicy, handler)` and `cluster.control(node, service, body)`: async
   request/response for tooling. The observability crates are built on it. `AccessPolicy` defaults to `Deny`.

@@ -116,7 +116,7 @@ fuzz_target!(|data: &[u8]| {
                             PushAnswer::Skipped { applied: u64::from(*b >> 2) },
                             now,
                         ),
-                        2 => core.push_failed(&child, lane, id, now),
+                        2 => core.push_failed(&child, lane, id),
                         _ => core.push_answered(&child, lane, id, PushAnswer::Retired, now),
                     }
                 }

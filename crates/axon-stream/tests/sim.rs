@@ -278,12 +278,12 @@ impl Sim {
         }
         let sent = if duplicate { self.pushes[index].clone() } else { self.pushes.remove(index) };
         if !self.delivers(&from, &to) {
-            return self.nodes.get_mut(parent).unwrap().core.push_failed(&to, Lane::Live, sent.id, now);
+            return self.nodes.get_mut(parent).unwrap().core.push_failed(&to, Lane::Live, sent.id);
         }
         let answer = answer(&mut self.nodes.get_mut(child).unwrap().core, &from, &sent.body, now);
         let core = &mut self.nodes.get_mut(parent).unwrap().core;
         if lose_answer {
-            return core.push_failed(&to, Lane::Live, sent.id, now);
+            return core.push_failed(&to, Lane::Live, sent.id);
         }
         core.push_answered(&to, Lane::Live, sent.id, answer, now);
     }

@@ -284,8 +284,9 @@ event as a message; see the sources section of the actors guide.
 - **Self-repair.** A child sends its parent only what changed, against the revision the parent last applied. An empty
   interest every `refresh` (2 s) checks that revision; a parent that holds another one (it restarted, or dropped the
   child) answers out of sync and the child sends its set again, whole, in key-range slices. The whole set also goes
-  out every `resync` (60 s). Pushes are numbered, sent again until answered, and applied once (below). A child whose
-  pushes on one lane have failed, or none of whose interests has arrived, for `downstream_expiry` (10 s) is dropped,
+  out every `resync` (60 s). Pushes are numbered, sent again only when their session fails, and applied once (below).
+  A push on a session that is up arrives, however slow the link: its call has no deadline. A child that on one lane
+  has applied no push while one waits, or none of whose interests has arrived, for `downstream_expiry` (10 s) is dropped,
   on every lane: its interests cover them all. One lost interest leaves
   a healthy child silent for `refresh`, the cluster's `request_timeout`, `retry_failed` and two ticks, so
   `StreamNode::start` refuses an expiry that does not outlast that.

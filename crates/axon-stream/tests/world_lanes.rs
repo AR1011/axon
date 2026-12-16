@@ -1,5 +1,6 @@
 //! Streams on lanes in the World: an origin and a leaf, the namespace `bulk` on `Bulk` beside `md` on `Live`. `Bulk`
-//! filling the link, `Bulk` cut both ways and reset while `Control` stays up, and the leaf restarting.
+//! filling the link, `Bulk` cut both ways and reset while `Control` stays up, a link slowed while every session stays
+//! up, and the leaf restarting.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -18,7 +19,7 @@ use common::{SECRET, key, role};
 #[derive(Clone)]
 struct Node {
     stream: StreamNode,
-    _cluster: Cluster,
+    cluster: Cluster,
     _system: ActorSystem,
 }
 
@@ -26,34 +27,43 @@ fn bulk() -> StreamKey {
     StreamKey::new("bulk", "dump")
 }
 
-/// With the timings of `relay.rs`. Each boot of the origin opens both keys as a new generation; the leaf pulls them.
-async fn boot(host: Host, discovery: MemoryDiscovery) -> Node {
+/// What a test sets on top of the timings of `relay.rs`.
+type Set = fn(&mut ClusterConfig, &mut StreamNodeConfig);
+
+/// With the timings of `relay.rs`, then `set`. Each boot of the origin opens both keys as a new generation; the leaf
+/// pulls them.
+async fn boot(host: Host, discovery: MemoryDiscovery, set: Set) -> Node {
     let origin = host.name() == "origin";
     let transport = host.transport(SharedSecret::new(SECRET).unwrap());
-    let mut cfg = ClusterConfig::new(host.addr(), transport, discovery);
-    common::short_cluster(&mut cfg);
-    cfg.labels = role(if origin { "origin" } else { "leaf" });
-    let system = ActorSystem::builder().runtime(host.runtime()).build().unwrap();
-    let cluster = Cluster::start(&system, cfg).await.unwrap();
+    let mut cluster_cfg = ClusterConfig::new(host.addr(), transport, discovery);
+    common::short_cluster(&mut cluster_cfg);
+    cluster_cfg.labels = role(if origin { "origin" } else { "leaf" });
     let upstream = if origin { vec![] } else { vec![role("origin")] };
     let mut cfg = StreamNodeConfig::new(upstream).lane("bulk", Lane::Bulk);
     common::short_stream(&mut cfg);
     // The first test's 32 MiB backlog, past the 16 MiB default.
     cfg.core.store.max_bytes_per_stream = 40 << 20;
+    set(&mut cluster_cfg, &mut cfg);
+    let system = ActorSystem::builder().runtime(host.runtime()).build().unwrap();
+    let cluster = Cluster::start(&system, cluster_cfg).await.unwrap();
     let stream = StreamNode::start(&cluster, cfg).await.unwrap();
     if origin {
         for k in [key(), bulk()] {
             stream.open_stream(&k, u64::from(host.boot()), DeliveryPolicy::ReplayRequired).await.unwrap();
         }
     }
-    Node { stream, _cluster: cluster, _system: system }
+    Node { stream, cluster, _system: system }
 }
 
 fn world(seed: u64, wire: Wire) -> World<Node> {
+    world_with(seed, wire, |_, _| {})
+}
+
+fn world_with(seed: u64, wire: Wire, set: Set) -> World<Node> {
     let (mut w, discovery) = (World::new(WorldConfig { seed, wire, ..WorldConfig::default() }), MemoryDiscovery::new());
     for name in ["origin", "leaf"] {
         let discovery = discovery.clone();
-        w.add(name, move |host| boot(host, discovery.clone()));
+        w.add(name, move |host| boot(host, discovery.clone(), set));
     }
     w.run_until("both nodes booted", Duration::from_secs(30), |w| w.nodes().count() == 2);
     w
@@ -254,6 +264,92 @@ fn dead_bulk(seed: u64) {
 #[test]
 fn a_dead_bulk_lane_stalls_only_its_namespaces_and_they_catch_up_from_the_ring() {
     check_seeds(seeds(0..16), dead_bulk).unwrap();
+}
+
+/// spec/wan.md § 9's call and expiry timings in place of the short ones, so a push of 1 MiB on a link of 0.2 MB/s takes
+/// one `request_timeout`.
+fn wan_timings(cluster: &mut ClusterConfig, stream: &mut StreamNodeConfig) {
+    // spec/wan.md § 9.
+    cluster.request_timeout = Duration::from_secs(5);
+    // spec/wan.md § 9.
+    stream.downstream_expiry = Duration::from_secs(20);
+}
+
+/// A record of 4 KiB on `bulk` every 40 ms, 100 KB/s, and 512 more, 2 MiB, at once when `burst` is set, in batches of
+/// 128 under the hub's 1 MiB. `published` is the last record so far.
+fn publish_bulk(
+    w: &mut World<Node>,
+    stop: &Rc<Cell<bool>>,
+    burst: &Rc<Cell<bool>>,
+    published: &Rc<Cell<u64>>,
+) -> Task<u64> {
+    let (stop, burst, published) = (stop.clone(), burst.clone(), published.clone());
+    w.spawn_on("origin", move |n| async move {
+        while !stop.get() {
+            let (first, count) = (published.get() + 1, if burst.replace(false) { 512 } else { 1 });
+            for at in (first..first + count).step_by(128) {
+                let to = (at + 128).min(first + count);
+                n.stream.publish(&bulk(), (at..to).map(|s| padded(s, 4096)).collect()).unwrap();
+            }
+            published.set(first + count - 1);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        published.get()
+    })
+}
+
+/// The link from the origin to the leaf falls to 0.2 MB/s for 30 s as 2 MiB of `bulk` are published, with 100 KB/s
+/// more on: its pushes in flight queue 10 s behind each other, two `request_timeout`s. Every session stays up: each
+/// holds at most the World's 64 KiB on the link, so a keepalive waits about 0.3 s. The leaf reads on at the link's
+/// rate all through, catches up within 2 s of the link coming back, and reads every record once and in order; no push
+/// goes twice and the origin drops no child. Each push's call used to end 5 s after it was queued, and the channel then
+/// sent every unacknowledged push again on the same session, behind the first copies: the leaf read nothing new.
+fn slow_bulk(seed: u64) {
+    let fast = Wire { latency: Duration::from_millis(10), ..Wire::default() };
+    let mut w = world_with(seed, fast, wan_timings);
+    let (dump, _) = collect(&mut w, bulk(), StartPosition::First);
+    w.run_until("the leaf follows bulk", Duration::from_secs(10), |w| stream(w, "leaf").parent_of(&bulk()).is_some());
+    let (stop, burst, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let publishing = publish_bulk(&mut w, &stop, &burst, &published);
+    run(&mut w, 2000..3000);
+
+    w.log("the link to the leaf slows to 0.2 MB/s and 2 MiB are published");
+    w.wire("origin", "leaf", Wire { bandwidth: 200_000, ..fast });
+    burst.set(true);
+    let mut read = last(&dump);
+    for tens in 1..=3 {
+        w.run_for(Duration::from_secs(10));
+        let now = last(&dump);
+        // The link carries about 480 records of 4 KiB in 10 s, and 250 are published: the backlog is gone in the third.
+        let resent = stream(&w, "origin").stats().push_resent;
+        println!("seed {seed}: the leaf read {read} to {now} in 10 s number {tens}, {resent} pushes sent again");
+        assert!(now >= read + 300, "seed {seed}: the leaf read {read} to {now} in the slow link's 10 s number {tens}");
+        read = now;
+    }
+    w.wire("origin", "leaf", fast);
+    let head = published.get();
+    w.run_until("the leaf catches up once the link is back", Duration::from_secs(2), |_| last(&dump) >= head);
+    stop.set(true);
+    let published = w.join(publishing).unwrap();
+    read_through(&mut w, seed, &[(&dump, published)]);
+
+    let stats = stream(&w, "origin").stats();
+    assert_eq!(
+        (stats.push_resent, stats.downstream_expired),
+        (0, 0),
+        "seed {seed}: pushes sent again, children dropped"
+    );
+    for node in ["origin", "leaf"] {
+        let told = w.read(node, |n| n.cluster.events().since(0, usize::MAX)).unwrap();
+        let down: Vec<_> = told.iter().filter(|e| e.kind == "lane_down").collect();
+        assert!(down.is_empty(), "seed {seed}: {node} lost a session: {down:?}");
+    }
+    println!("world digest slow_bulk seed {seed}: {:016x}", w.digest());
+}
+
+#[test]
+fn a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend() {
+    check_seeds(seeds(0..4), slow_bulk).unwrap();
 }
 
 /// Both keys published at once, the origin feeding the leaf with a push task per lane. The leaf crashes: both tasks

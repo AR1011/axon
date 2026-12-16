@@ -655,8 +655,11 @@ impl Inner {
 
     /// Pushes to one node on one lane while its window and the node cap leave room, each to the boot that asked, and
     /// hands the answers to the core in seq order. After a failed call, or a push the child skipped for a gap, it sends
-    /// again from the first unanswered push a tick later. Returns once nothing is left to send or answer, or the
-    /// node's channel on the lane is gone.
+    /// again from the first unanswered push a tick later. A push's call has no deadline: on a session that is up it
+    /// arrives, in order, however slowly, so sending it again there would only queue a copy behind it. It ends with its
+    /// answer or the session, and a child that applies nothing for `downstream_expiry` is dropped
+    /// ([`RelayCore::expire_unheard`]). Returns once nothing is left to send or answer, or the node's channel on the lane
+    /// is gone.
     async fn drain(self: &Arc<Self>, node: &Arc<str>, lane: Lane, wake: &Notify) {
         let name = if lane == Lane::Bulk { BULK } else { LIVE };
         let (mut open, mut retry) = (VecDeque::<(PeerId, PushId, PendingReply)>::new(), None::<Instant>);
@@ -673,7 +676,11 @@ impl Inner {
                     Some((peer, id, body))
                 }) {
                     // Sent to the boot that asked: a push built from its interests would skip records for the next one.
-                    match self.cluster.start_request_to(node, peer.incarnation, name, PROTOCOL, SCHEMA, body).await {
+                    match self
+                        .cluster
+                        .start_request_to(node, peer.incarnation, name, PROTOCOL, SCHEMA, body, None)
+                        .await
+                    {
                         Ok(reply) => {
                             // A push of an older round went again in this one, and one to another boot or channel is
                             // not wanted: their calls go, so they hold no call slot or answer of this round up.
@@ -690,7 +697,7 @@ impl Inner {
                             return self.with(|core| core.expire_downstream(&peer, Instant::now().into_std()));
                         }
                         Err(_) => {
-                            self.with(|core| core.push_failed(&peer, lane, id, Instant::now().into_std()));
+                            self.with(|core| core.push_failed(&peer, lane, id));
                             retry.get_or_insert_with(|| Instant::now() + self.tick);
                             break;
                         }
@@ -714,7 +721,7 @@ impl Inner {
             let Some(answer) = answer else { continue };
             let (peer, id, _) = open.pop_front().expect("answered above");
             let now = Instant::now().into_std();
-            // An admitted call ends in its answer, a timeout or a lost session, never `StaleNode`.
+            // An admitted call with no deadline ends in its answer or a lost session, never `StaleNode`.
             let answer = answer.ok().as_deref().and_then(wire::decode_answer);
             let gap = |a: &PushAnswer| matches!(a, PushAnswer::Skipped { applied } if *applied < id.seq);
             if id.round == round && answer.as_ref().is_none_or(gap) {
@@ -722,7 +729,7 @@ impl Inner {
             }
             match answer {
                 Some(answer) => self.with(|core| core.push_answered(&peer, lane, id, answer, now)),
-                None => self.with(|core| core.push_failed(&peer, lane, id, now)),
+                None => self.with(|core| core.push_failed(&peer, lane, id)),
             }
         }
     }
