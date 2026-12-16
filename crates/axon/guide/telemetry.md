@@ -216,7 +216,7 @@ its first. A subject or a detail longer than 1024 bytes is cut when it is record
 |---|---|---|---|
 | `acquired` | keyed actor `kind/key` | `epoch N` | this node started the keyed actor under a lease from its ownership authority |
 | `lease_lost` | `kind/key` | `epoch N` | its lease lapsed or was taken, and the actor stops |
-| `handed_off`, `handoff_failed` | `kind/key` | `to {node}, epoch N`, the epoch it held here (none without an ownership authority, nor for an eager key a leaving node hands on after its release) | a leave or a placement change moved it (or could not) |
+| `handed_off`, `handoff_failed` | `kind/key` | `to {node}, epoch N`, the epoch it held here (none without an ownership authority) | a leave or a placement change moved it (or could not) |
 | `eager_restart` | `kind/key` | `on {node} for {gone}, epoch N` | this node restarted an eager key that `{gone}` held (this node's own id for a key it lost or held before a restart), or `a lapsed lease` nobody released; once per key and epoch in the cluster, on the node whose request started it (one that found it running records nothing) |
 | `actor_restarted` | the supervised family's name, or its type | the failure | a family restarted; one event at once, then at most one a minute with the count since, detail prefixed `N times · ` |
 | `gave_up` | the family's name, or its type | the last failure | a supervised family ran past its `RestartPolicy` and stopped for good |

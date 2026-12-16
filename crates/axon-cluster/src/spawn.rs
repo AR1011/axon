@@ -2142,12 +2142,9 @@ impl Inner {
         self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
         // An eager key stays due here, taken or not, until `restart_due` finds it running or held by a node it
         // reaches, or gives up: once released, only the owner's memory names it, which its crash loses, and its
-        // start gives up on a release that lands after it stopped waiting. A leaving node's `restart_due` would only
-        // hand a taken key to the owner again and drop it on the answer, so there it stays due only if not taken
-        // (spec/paxos-leases.md § 9). A lazy key no node took waits for a caller.
-        if !moved || self.accepting_work() {
-            self.restart_eager([subject]);
-        }
+        // start gives up on a release that lands after it stopped waiting. A lazy key no node took waits for a
+        // caller.
+        self.restart_eager([subject]);
     }
 
     /// Make-before-break migration for unleased kinds configured with [`HandoffMode::WarmBeforeCutover`].
@@ -2410,15 +2407,9 @@ impl Inner {
         let leaving = !self.accepting_work();
         let owner = leaving.then(|| self.owner(kind, key, &placement)).flatten();
         let request = SpawnRequest::new(kind, Some(key.to_owned()), placement, args);
-        // Leaving: the owner takes the key on and keeps at its start, which may outlast the leave. A refusal is tried
-        // again.
+        // Leaving: the owner takes the key on and keeps at its start, which may outlast the leave.
         if let Some(owner) = owner.filter(|o| **o != *self.local_node()) {
-            let taken = self.call_spawn(owner.clone(), HANDOFF, &request).await;
-            if taken.as_ref().is_err_and(later) {
-                return true;
-            }
-            self.count_handoff(taken.is_ok(), name, format!("to {owner}"));
-            return false;
+            return self.call_spawn(owner, HANDOFF, &request).await.is_err_and(|e| later(&e));
         }
         // `Resolve`: the owner's view differs from this one's, and the next round asks the owner again.
         match self.place_keyed(request, None, Follow::No).await {
