@@ -48,26 +48,30 @@ fn region(node: &str) -> &'static str {
     }
 }
 
-/// One way, as between these sites.
-fn latency(a: &str, b: &str) -> Duration {
+/// One way, as between these sites, and the most a chunk waits more. sin <-> us is the slowest link spec/wan.md § 9
+/// derives from: a round trip of 230 to 250 ms, as Frankfurt to Tokyo measured 231 to 250 ms (235 on average).
+fn latency(a: &str, b: &str) -> (Duration, Duration) {
     let mut regions = [region(a), region(b)];
     regions.sort_unstable();
+    let ms = Duration::from_millis;
     match regions {
-        [a, b] if a == b => Duration::from_micros(120),
-        ["eu", "us"] => Duration::from_millis(46),
-        ["eu", "sin"] => Duration::from_millis(95),
-        _ => Duration::from_micros(109_500),
+        [a, b] if a == b => (Duration::from_micros(120), ms(1)),
+        ["eu", "us"] => (ms(46), ms(1)),
+        ["eu", "sin"] => (ms(95), ms(1)),
+        _ => (ms(115), ms(10)),
     }
 }
 
+/// The link's slowest round trip.
 fn rtt(a: &str, b: &str) -> Duration {
-    2 * latency(a, b)
+    let (latency, jitter) = latency(a, b);
+    2 * (latency + jitter)
 }
 
 /// Across regions about one chunk in 200 is lost and sent again after the link's RTO, its round trip and 200 ms, and a
 /// SYN after the kernel's 1 s.
 fn wire(a: &str, b: &str) -> Wire {
-    let (latency, jitter) = (latency(a, b), Duration::from_millis(1));
+    let (latency, jitter) = latency(a, b);
     if region(a) == region(b) {
         return Wire { latency, jitter, ..Wire::default() };
     }
@@ -98,7 +102,7 @@ enum Timings {
 }
 
 const SEED_TIMINGS: SeedTimings = SeedTimings {
-    // For a slowest round trip of about 220 ms, with some loss.
+    // For a slowest round trip of up to 250 ms, with some loss.
     idle: Duration::from_secs(8),
     idle_hold: Duration::from_secs(7),
     closed_grace: Duration::from_secs(4),
@@ -107,7 +111,7 @@ const SEED_TIMINGS: SeedTimings = SeedTimings {
 
 /// Every node: the cluster, its leases and its streams.
 fn across_regions(cluster: &mut ClusterConfig, paxos: &mut PaxosConfig, streams: &mut StreamNodeConfig) {
-    // For a slowest round trip of about 220 ms, with some loss.
+    // For a slowest round trip of up to 250 ms, with some loss.
     cluster.transport.keepalive_interval = Duration::from_secs(1);
     cluster.transport.idle_timeout = Duration::from_secs(8);
     cluster.transport.connect_timeout = Duration::from_millis(3500);
@@ -115,8 +119,8 @@ fn across_regions(cluster: &mut ClusterConfig, paxos: &mut PaxosConfig, streams:
     cluster.heartbeat_interval = Duration::from_millis(500);
     cluster.heartbeat_grace = Duration::from_secs(2);
     cluster.request_timeout = Duration::from_secs(5);
-    cluster.operation_timeout = Duration::from_secs(7);
-    paxos.lease = Duration::from_secs(10);
+    cluster.operation_timeout = Duration::from_secs(8);
+    paxos.lease = Duration::from_secs(11);
     streams.downstream_expiry = Duration::from_secs(20);
     paxos.drift = 0.01;
 }
@@ -490,7 +494,7 @@ fn faults(seed: u64) {
     let fault = seed % 7;
     let (at, mut gone) = (w.now(), None);
     match fault {
-        // sin from the rest, under `lease_grace` (8.49 s) or past the lease.
+        // sin from the rest, under `lease_grace` (9.35 s) or past the lease.
         0 | 1 => {
             let rest = others("sin");
             w.partition(&["sin"], &rest);

@@ -1,6 +1,6 @@
 # Design — running across regions
 
-How one axon cluster runs across regions that are 90 to 220 ms apart. Of the shipped defaults only `ClusterConfig::new`'s
+How one axon cluster runs across regions that are 90 to 250 ms apart. Of the shipped defaults only `ClusterConfig::new`'s
 `connect_timeout` changes, to 1.5 s (§4). Status: built.
 
 The values here are worked out for an example cluster with four sites: eu-a and eu-b in one data centre, sin and us. Three of the nodes are Paxos
@@ -11,7 +11,7 @@ acceptors: eu-a, sin and us. The peak stream feed is about 13 MB/s.
 | eu-a ↔ eu-b | 0.24 ms |
 | EU ↔ us | 92 ms (91–93) |
 | EU ↔ sin | about 190 ms (185–190) |
-| sin ↔ us | 219 ms |
+| sin ↔ us | 219 ms; §9 derives the values for up to 250 ms |
 
 Two other specs cover the rest, and this file does not repeat them:
 [push-window.md](push-window.md) (several stream pushes in flight per parent and child, and the window's ceiling) and
@@ -573,47 +573,91 @@ Deletes: nothing.
 ## 9. The values across regions
 
 The shipped defaults do not change. These go in the guide (§10), in `world_wan.rs` (§11) and in the rig's WAN profile
-(§12). Each value comes from the slowest link, sin ↔ us at 219 ms, whose RTO is about 420 ms.
+(§12). Each value comes from the slowest link. First derived for sin ↔ us at 219 ms, they are derived again here for
+250 ms: across real regions Frankfurt ↔ Tokyo measured 235 ms on average (231 to 250), Singapore ↔ US 229 ms, and
+routes moved by 9 ms within an hour. In the sums, W is the slowest round trip, 250 ms; R its RTO, W + 200 ms =
+450 ms; F one fsync of an acceptor's lease log, 60 ms (what loaded cloud disks took there; idle ones 6 to 15 ms).
 
-| Setting | Shipped | WAN | Why |
+| Setting | Shipped | WAN | Why, at W 250 ms |
 |---|---|---|---|
-| `transport.keepalive_interval` | 1 s (ClusterConfig) | 1 s | a ping per second costs nothing at 219 ms. One for every lane: [lanes.md](lanes.md) leaves a keepalive per lane out |
-| `transport.idle_timeout` | 4 s | 8 s | four losses in a row of one segment, 0.42 + 0.84 + 1.68 + 3.36 = 6.3 s, then a ping |
-| `transport.connect_timeout` | 1.5 s (ClusterConfig) | 3.5 s | two lost SYNs: the third leaves at 3 s and its answer is back at 3.22 s |
+| `transport.keepalive_interval` | 1 s (ClusterConfig) | 1 s | a ping per second costs nothing at 250 ms. One for every lane: [lanes.md](lanes.md) leaves a keepalive per lane out |
+| `transport.idle_timeout` | 4 s | 8 s | a ping, then four losses in a row of one segment: 1 + 15R = 7.75 s |
+| `transport.connect_timeout` | 1.5 s (ClusterConfig) | 3.5 s | two lost SYNs: the third leaves at 3 s and its answer is back at 3 + W = 3.25 s |
 | `SeedConfig::transport.connect_timeout` | 1 s (SeedConfig) | 3.5 s | as the cluster's: a seed drops a node whose redial has not connected within `closed_grace` |
-| `transport.handshake_timeout` | 5 s | 5 s | connect 3.5 s, then TLS and the challenge, about 3 round trips, 0.66 s |
-| `PaxosConfig::lease` | 6 s | 10 s | patience 1.67 s holds an ask and two retransmits, 0.22 + 0.42 + 0.84 = 1.48 s |
+| `transport.handshake_timeout` | 5 s | 5 s | connect 3.5 s, then mutual TLS 1.3, one round trip (231 ms measured on a 235 ms link), and the hello and the challenge, two (`handshake.rs`): 3.5 + 3W = 4.25 s |
+| `PaxosConfig::lease` | 6 s | 11 s | patience 1.83 s holds an ask and two retransmits, W + 3R = 1.6 s, and the acceptor's log sync before it answers: up to two, the write out and its own (`paxos/mod.rs:55-57`), 1.72 s |
 | `PaxosConfig::drift` | 0.01 | 0.01 | no reason to change |
-| hold, `lease_grace`, renew | 5.74, 5.02, 2.0 s | 9.7, 8.49, 3.4 s | derived: two renews start inside one grace |
-| round (4 × patience) | 4 s | 6.67 s | derived |
-| acceptor warming | 6.26 s | 10.3 s | derived: lease × (1 + drift) + 200 ms |
-| `heartbeat_interval` / `heartbeat_grace` | 1 s / 5 s (500 ms / 1 s with seeds) | 500 ms / 2 s | the peer check waits half the grace: 1 s holds an ask and one retransmit, 0.64 s; 1 s grace would give 0.5 s |
-| `request_timeout` | 5 s | 5 s | a call over a live session is one RTT plus retransmits |
-| `operation_timeout` | 5 s | 7 s | it must hold a full Paxos round (6.67 s) plus a round trip. At the shipped lease the round is 4 s |
+| hold, `lease_grace`, renew | 5.74, 5.02, 2.0 s | 10.69, 9.35, 3.74 s | derived: two renews start inside one grace |
+| round (4 × patience) | 4 s | 7.33 s | derived |
+| acceptor warming | 6.26 s | 11.31 s | derived: lease × (1 + drift) + 200 ms |
+| `heartbeat_interval` / `heartbeat_grace` | 1 s / 5 s (500 ms / 1 s with seeds) | 500 ms / 2 s | the peer check waits half the grace: 1 s holds an ask and one retransmit, W + R = 0.7 s; 1 s grace would give 0.5 s |
+| `request_timeout` | 5 s | 5 s | a call over a live session: a round trip and three retransmits, W + 7R = 3.4 s |
+| `operation_timeout` | 5 s | 8 s | it must hold a full Paxos round (7.33 s) plus a round trip. At the shipped lease the round is 4 s |
 | `SeedTimings::idle` | 4 s | 8 s | as the transport's idle |
 | `SeedTimings::idle_hold` | 5 s | 7 s | `drops_after` = 7 − 2 = 5 s, above 0.5 + 2 × 3/2 = 3.5 s (§5) |
 | `SeedTimings::closed_grace` | 2 s | 4 s | a clean close's LEAVE may need retransmits too |
-| `SeedTimings::warm_up` | 5 s | 8 s | a node's redial: backoff 2 s, connect up to 3.5 s (3.22 s after two lost SYNs), handshake 0.66 s, and a register, at WAN loss |
-| `RelayTimings::upstream_timeout` (cross-region namespaces) | 3 s | 7 s | one redial: backoff 2 s, connect 3.5 s, handshake 0.9 s ≈ 6.4 s |
+| `SeedTimings::warm_up` | 5 s | 8 s | a node's redial: backoff 2 s, connect 3.25 s after two lost SYNs, handshake 3W, and a register: 6.25 s |
+| `RelayTimings::upstream_timeout` (cross-region namespaces) | 3 s | 7 s | one redial: backoff 2 s, connect 3.5 s, the handshake and a request 4W: 6.5 s |
 | `RelayTimings::hold_down` (cross-region namespaces) | 10 s | 30 s | a choice: a parent back for less than twice a dead machine's removal (2 × 15 s) is not worth a switch across regions |
-| `StreamNodeConfig::downstream_expiry` | 10 s | 20 s | a child cannot refresh through an idle-out and a redial, 8 + 6.4 s, plus one refresh 2 s ≈ 16.4 s |
+| `StreamNodeConfig::downstream_expiry` | 10 s | 20 s | a child cannot refresh through an idle-out and a redial, 8 + 6.5 s, plus one refresh 2 s: 16.5 s |
 
 The lease and drift are part of the Paxos protocol id (`paxos/mod.rs:77-89`), and the seed timings are checked in
 `SYNCED`. Going to these values on a running cluster is one stop of every node.
+
+**The margins.** Each sum against its value: at 219 ms on the values first derived (lease 10 s, `operation_timeout`
+7 s), at 250 ms on those, and at 250 ms on these. "Holds up to" is the slowest round trip at which the sum still fits
+these values.
+
+| Value | Sum | 219 ms, before | 250 ms, before | 250 ms, now | Holds up to |
+|---|---|---|---|---|---|
+| idle 8 s | 1 + 15R | 7.29 s, 0.71 s spare | 7.75 s, 0.25 s | 7.75 s, 0.25 s | 267 ms |
+| connect 3.5 s | 3 + W | 3.22 s, 0.28 s | 3.25 s, 0.25 s | 3.25 s, 0.25 s | 500 ms |
+| handshake 5 s | 3.5 + 3W | 4.16 s, 0.84 s | 4.25 s, 0.75 s | 4.25 s, 0.75 s | 500 ms |
+| patience, lease / 6 | W + 3R + 2F | 1.60 s of 1.67, 0.07 s | 1.72 s of 1.67, **0.05 s short** | 1.72 s of 1.83, 0.11 s | 278 ms |
+| peer check, grace / 2 | W + R | 0.64 s, 0.36 s | 0.70 s, 0.30 s | 0.70 s, 0.30 s | 400 ms |
+| `request_timeout` 5 s | W + 7R | 3.15 s, 1.85 s | 3.40 s, 1.60 s | 3.40 s, 1.60 s | 450 ms |
+| `operation_timeout` | round + W | 6.89 s of 7, 0.11 s | 6.92 s of 7, 0.08 s | 7.58 s of 8, 0.42 s | 667 ms |
+| `warm_up` 8 s | 5 + 5W | 6.10 s, 1.90 s | 6.25 s, 1.75 s | 6.25 s, 1.75 s | 600 ms |
+| `upstream_timeout` 7 s | 5.5 + 4W | 6.38 s, 0.62 s | 6.50 s, 0.50 s | 6.50 s, 0.50 s | 375 ms |
+| `downstream_expiry` 20 s | 8 + 5.5 + 4W + 2 | 16.4 s, 3.6 s | 16.5 s, 3.5 s | 16.5 s, 3.5 s | 1.1 s |
+
+What changed and what did not:
+
+- **The lease, 10 s to 11 s, and `operation_timeout`, 7 s to 8 s, with it.** The first derivation left the
+  acceptor's log sync out. An acceptor answers a grant or a renew only once its log holds it, and writes one at a
+  time, so an answer can wait out the write in flight and then its own. At 250 ms the ask, its two retransmits and two
+  syncs take 1.72 s, past the 1.67 s patience of a 10 s lease. 11 s gives 1.83 s, which holds to 278 ms. A round is
+  then 7.33 s, past the old 7 s `operation_timeout`, so that goes to 8 s.
+- **The idle timeout stays 8 s.** It now bounds the set: 267 ms, 17 ms over the worst round trip seen and 32 ms over
+  its average. Its sum is the rarest here: four losses in a row of one segment on a session that only pings (on a
+  busy one TCP resends after duplicate acks, well before the RTO). Past it the session closes and redials within
+  `connect_timeout`, and the peer stays reachable (§4); its calls in flight fail. Raising it would move the seed
+  timings, `SeedMembership-Wan.cfg` and every dead-machine time below by as much.
+- **Every other value keeps its margin at 250 ms.** `connect_timeout` and `handshake_timeout` hold to 500 ms, where a
+  third lost SYN, at 7 s, is the next step, and TLS 1.3 adds one round trip on each reconnect, inside the
+  handshake's 0.75 s.
+
+**A key that moves across regions.** Once a key is free, its new owner's acquire is two round trips to a majority of
+the acceptors ([paxos-leases.md](paxos-leases.md)), and the caller, sent there by a refusal or a new resolve, calls
+again: about four round trips more than between near nodes, 1 s at 250 ms. A `leave` hands its keys on before it
+lets go: each new owner's start waits out the leaving node's `Held` until its release lands, for up to
+`operation_timeout` (`spawn.rs:1455`, `:1536-1558`). So a call to a key a leaving node held is answered within
+`operation_timeout` + 2W, 8.5 s. Across real regions such calls took 4.8 to 7.4 s at the old 7 s; a LAN's take
+well under 3 s.
 
 What the values give:
 
 - A dead machine is unreachable to its peers 10.5 to 11.5 s after it died: idle 8 s from its last frame, then
   `connect_timeout` 3.5 s. At the shipped values 4.5 to 5.5 s (today 4 to 5 s, §4).
 - A node cut from everything isolates at about 11.5 s (idle 8 s, interval 0.5 s, grace 2 s, half the grace 1 s), and
-  the seeds remove it at 14 to 15 s. Its leased keys stop at 8.49 s, by their fence, before it isolates.
+  the seeds remove it at 14 to 15 s. Its leased keys stop at 9.35 s, by their fence, before it isolates.
 - A dead holder's keys run elsewhere about 14 s after it died: unreachable at 11.5 s (the lease is gone at the
-  acceptors by 10.3 s), then a redial cap and a round trip.
+  acceptors by 11.31 s), then a redial cap and a round trip.
 - Every renew crosses at least the 92 ms EU ↔ us link. Only eu-a of the three acceptors is in Europe, so a majority
   always holds a non-European one. eu-a and eu-b renew through us at 92 ms; sin and us renew through eu-a at 190 and
   92 ms.
 - Without near links (§14), eu-a ↔ eu-b, 0.24 ms apart, also waits 11.5 s for a dead machine.
-- The first call on a Live or Bulk lane to a peer waits that lane's dial, about 0.9 s on sin ↔ us
+- The first call on a Live or Bulk lane to a peer waits that lane's dial, about 1 s on sin ↔ us
   ([lanes.md §2.1](lanes.md#21-one-connection-per-lane)).
 - What crosses each pair of regions is counted for every link, by region pair, lane and protocol, and never goes
   backwards across a redial ([lanes.md §8.1](lanes.md#81-link-meters-wire-v8)): the number a transfer bill is checked
@@ -650,8 +694,9 @@ holds one program that the test suite builds.
 World, not axon, would set the stream's speed and every call's wait behind it.
 
 The World: five nodes, eu-a, eu-b, sin, us and us-b. Seeds and acceptors on eu-a, sin and us. One-way latency 46 ms
-EU ↔ us, 95 ms EU ↔ sin, 109.5 ms sin ↔ us, 0.12 ms inside a site; jitter 1 ms; on cross-region links
-`stall_every: 200`, `stall` of the link's RTO and `syn_stall` 1 s. Every timing is §9's WAN value (`//` reason: the
+EU ↔ us, 95 ms EU ↔ sin, 0.12 ms inside a site, jitter 1 ms; sin ↔ us 115 ms with jitter 10 ms, so its round trip
+is 230 to 250 ms, §9's slowest link; on cross-region links `stall_every: 200`, `stall` of the link's RTO (its slowest
+round trip and 200 ms) and `syn_stall` 1 s. Every timing is §9's WAN value (`//` reason: the
 values the guide gives for these links). An eu-a origin streams to followers on sin and us-b; keyed accounts live
 everywhere.
 
@@ -713,14 +758,14 @@ the veth's place for `fq`; BBR paces without it. `rig.sh doctor` prints the four
 ran below the window says so in its summary.
 
 **The rig's WAN profile.** `TIMINGS=wan` in `examples/rig/src/main.rs` sets §9's values. It lives in the example, not
-in axon. `T` in `library(T)` is the lease, 10 s.
+in axon. `T` in `library(T)` is the lease, 11 s.
 
 **Scenarios** in `library(T)`, each a `geo` span on the backdrop:
 
 | Scenario | Faults inside `geo` |
 |---|---|
 | `geo-quiet` | none, for 20 min |
-| `geo-partition-short` | `partition` b2 (sin) for `G − 1 s`, under `lease_grace` |
+| `geo-partition-short` | `partition` b2 (sin) for `G − 1 s`, 8.35 s, under `lease_grace`: no node that kept a majority of the acceptors loses a lease, and none isolates. b2 itself loses each lease whose last renew left more than 1 s before the cut, as its grace runs from that renew, which can be a renew interval (3.74 s) before the cut: most of them, and often all |
 | `geo-partition-long` | `partition` b2 for `3T` |
 | `geo-syndrop` | `syndrop` on b3 through a 10 s `isolate` of b5 |
 | `geo-loss` | `geo` with 2 % netem loss on b2's links for 5 min (`graylink` cannot stack with `geo`) |
@@ -735,13 +780,13 @@ in axon. `T` in `library(T)` is the lease, 10 s.
 Its plant: `@plant(want=["isolation-quiet"])` on `p_isolation_quiet`, a synthetic run with an isolation in a quiet
 window. A real-binary plant, `examples/rig/plants/isolate-early.sh`, closes a session idle after two keepalives, not
 after `idle_timeout` (`read_loop` in `crates/axon-net/src/session.rs`). In `geo-partition-short` sin's sessions,
-its seeds' too, then close about 2 s into the 7.5 s partition, it isolates under the 8.5 s bound, and the run fails
+its seeds' too, then close about 2 s into the 8.35 s partition, it isolates under the 8.5 s bound, and the run fails
 `isolation-quiet`. Calling `check_isolation` on the first failed heartbeat instead of after `heartbeat_grace` is no
 plant: with every node a seed, sin's heartbeat fails only once its seed sessions close idle, about 7 s in, and the
 check's asks then take the rest of the partition. The flap itself is held by the discovery test of §7, not by the
 rig.
 
-**Proof.** `nemesis.py selftest` checks each new scenario at T = 2, 6 and 10; `doctor faults` runs `geo` on and off, and
+**Proof.** `nemesis.py selftest` checks each new scenario at T = 2, 6 and 11; `doctor faults` runs `geo` on and off, and
 `geo rate=50`; `check.py --selftest 0` holds every plant of this section, lanes' and push-window's. A geo night on
 build-1 with `WORKLOADS=accounts,streams,eager,echo,bulk,firehose` passes with every invariant, including
 `lease-lost-quiet`, `readyz-isolated`, `live-under-bulk`, `stream-throughput` and `stream-window`; each real-binary
@@ -784,7 +829,7 @@ authority's `hold` when that is shorter, and its keepalive and connect to `hold 
 with its acceptors and holders 1 to 2 ms apart inside one region, and peers in two others, must choose. At `T` = 4 s
 every session gets idle 3.76 s and connect 0.94 s, far ones too, and one lost SYN marks a far peer unreachable
 (`world_wan.rs::the_shipped_timings_mark_a_peer_unreachable_on_a_lost_syn_and_the_wan_timings_do_not`). At the WAN
-`T` of 10 s a dead holder's keys run elsewhere after about 14 s (§9), even for callers 0.24 ms away.
+`T` of 11 s a dead holder's keys run elsewhere after about 14 s (§9), even for callers 0.24 ms away.
 
 **Design.**
 
@@ -818,7 +863,7 @@ Values for three acceptors in one region, 1 to 2 ms apart, and two far regions a
 A dead holder is unreachable to near callers 2 to 2.5 s after it died. The acceptors free its keys at most `T` after
 its last renew reached them, 4 s, and the next owner's acquire is one round at near round trips: its keys run again
 about 4.5 s after it died. Holders in a far region renew across it: at `T` = 4 s the patience, 0.67 s, holds an ask
-and one retransmit up to 219 ms (0.22 + 0.42 s).
+and one retransmit up to 233 ms (0.23 + 0.43 s), so not over §9's 250 ms link.
 
 **Wire.** None: the timings are local to each end. No TLA change: `PaxosLeases.tla` and `Handover.tla` hold for any
 timing.
@@ -832,7 +877,7 @@ shows it).
 - `crates/axon-cluster/tests/cluster/leases.rs::a_near_idle_beyond_the_hold_is_refused`
 - `crates/axon-cluster/tests/world_leases.rs::near_peers_run_the_near_timings_and_far_peers_the_transports`
 - `crates/axon-stream/tests/world_regions.rs::a_dead_holder_near_its_acceptors_is_replaced_within_5s_and_no_far_link_flaps`
-  ([fault-rig.md § Three regions](fault-rig.md#three-regions)). Fails today either way: 14 s at `T` = 10 s, and far
+  ([fault-rig.md § Three regions](fault-rig.md#three-regions)). Fails today either way: 14 s at `T` = 11 s, and far
   links marked unreachable at `T` = 4 s.
 
 ## 15. Risks

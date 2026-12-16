@@ -81,7 +81,7 @@ The header of `scripts/rig.sh` lists every command (`soak`, `night`, `replay`, `
 | `smoke [seed] [min]` | ledger load (500 keys, 5 s per node), `T` = 2 s, 1 min steady; every class once (`ONLY=a,b` those, in rounds for `min`), and from plan version 2 a mix of one pair cell per relation, two scenarios and a flap (`SMOKE_MIX=0` leaves it out); 1 min settle | 10 to 30 min |
 | `soak [min]` | serve load alone (10 000 keys at 1 s per node, `SOAK_KEYS`), the last node held to 4 cores for the second half | 30 min |
 | `night [seed] [min]` | a soak of `min/5`, then 2000 keys at 20 s per node, `T` = 6 s: 5 min steady, `min` (150) of mostly single faults far apart (a shorter night is a prefix of a longer one), 3 min settle | 3 h 25 min |
-| `chaos\|pairs\|scenarios [seed] [min]` | a smoke's phases around a schedule (§ Schedules); `TIMING=night` a night's; `TIMING=wan`, scenarios only, a night's at `T` = 10 s on the WAN profile (*Across regions* below) | `min` + 3 min; wan about 80 min |
+| `chaos\|pairs\|scenarios [seed] [min]` | a smoke's phases around a schedule (§ Schedules); `TIMING=night` a night's; `TIMING=wan`, scenarios only, a night's at `T` = 11 s on the WAN profile (*Across regions* below) | `min` + 3 min; wan about 80 min |
 | `replay <run> <i> [n]` | that run's plan version and parameters on a fresh cluster: episode `i` with the episodes whose aftermath reached it, `n` (5) times `B + 15 s` apart; prints how many repetitions some violation named | 5 + 1.5 n min |
 
 Knobs, in any mode: `WORKLOADS=` (below), `RIG_N=n` (the first n nodes), `PLAN_VERSION=v`, `TLS=1`, `SEEDS=n`,
@@ -290,9 +290,9 @@ match; an accepted own carries `prev`, its previous owner), or at `within`. A **
 | `pairs` | every feasible cell (an unordered class pair in relation `same`, `apart`, `stagger` or `cascade`, placeable legally in 50 draws) in a fixed order, `SHARD=k/m` every m-th from the k-th, two disjoint cells per episode, `B + 5 s` apart |
 | `scenarios` | named sequences from `library(T)` swept over their parameter, `SCENARIOS=a,b` to pick: ownership moves (kill after takeover, double hop), stream origin and relay kills at open, heal, pause and freeze at expiry, acceptor minority, majority down, cold start, rolling acceptors, partition switch, flaps, grey and stacked faults, whole-cluster netem, cpu and rate, correlated classes; two clock scenarios on five boxes |
 
-**Across regions** (`TIMING=wan`, [wan.md § 12](wan.md#12-the-rig-work-item-d3)). `scenarios` only, at `T` = 10 s,
+**Across regions** (`TIMING=wan`, [wan.md § 12](wan.md#12-the-rig-work-item-d3)). `scenarios` only, at `T` = 11 s,
 with `TIMINGS=wan` in every node's env: `src/main.rs` sets the WAN profile of wan.md § 9 (keepalive 1 s, idle 8 s,
-connect 3.5 s, heartbeat 500 ms and grace 2 s, operation timeout 7 s, the seed timings, the relay timings) and caps
+connect 3.5 s, heartbeat 500 ms and grace 2 s, operation timeout 8 s, the seed timings, the relay timings) and caps
 each Bulk session at 16 MB/s. `WORKLOADS` is `accounts,streams,eager,echo,bulk,firehose` unless set. It plans only these, all of them unless `SCENARIOS` picks. `geo`'s delays are on from before
 the nodes start until they stop (`nemesis.py backdrop`, wan.md § 12); each scenario's `geo` spans its fault from 30 s
 before to 30 s after (A2 is b2, sin), and one with `rate=` or `loss=` changes the bands for that span:

@@ -135,10 +135,11 @@ pub fn wan() -> bool {
 /// uploads, and under `rate-bulk`'s 150 Mbit/s on b1's links.
 const BULK_CAP: u64 = 16_000_000;
 
-/// Four lost segments' retransmits before an idle-out, from the sin <-> us round trip: the transport's and the seeds'.
+/// A ping and four lost segments' retransmits before an idle-out, up to a 267 ms round trip: the transport's and the
+/// seeds'.
 const WAN_IDLE: Duration = Duration::from_secs(8);
 
-/// spec/wan.md § 9, each value from the slowest link, sin <-> us at 219 ms. `ClusterConfig::new` sets the first three
+/// spec/wan.md § 9, each value from the slowest link, up to 250 ms. `ClusterConfig::new` sets the first three
 /// again, so a cluster's transport takes this after it.
 fn wan_transport(t: &mut axon_net::Config) {
     // a ping a second; WAN_IDLE; two lost SYNs in a connect
@@ -265,8 +266,8 @@ async fn node() -> Result<()> {
             // spec/wan.md § 9: four times it, so the peer check's half of the grace holds an ask and a retransmit
             cfg.heartbeat_grace = beat * 4;
             wan_transport(&mut cfg.transport);
-            // spec/wan.md § 9: an operation holds a whole Paxos round at lease 10 s, 6.67 s, and a round trip
-            cfg.operation_timeout = Duration::from_secs(7);
+            // spec/wan.md § 9: an operation holds a whole Paxos round at lease 11 s, 7.33 s, and a round trip
+            cfg.operation_timeout = Duration::from_secs(8);
         }
         cfg.ownership = Some(Arc::new(PaxosLeases::new(paxos)?));
         // Seeds still restarting after a cold restart: the record is not listed yet. Retry::Later says wait. Or the

@@ -13,7 +13,7 @@
 #   run.sh chaos|pairs|scenarios [seed] [min]
 #                                  a schedule (nemesis.py plan), timed as a smoke (TIMING=smoke, the default: its ledger,
 #                                  1 min steady and settle) or a night (TIMING=night: its ledger, 5 min and 3 min); or
-#                                  for scenarios, TIMING=wan: the night's ledger at lease 10 s, every node on the rig's
+#                                  for scenarios, TIMING=wan: the night's ledger at lease 11 s, every node on the rig's
 #                                  WAN profile (TIMINGS=wan, src/main.rs), and the WAN scenarios (spec/wan.md § 12),
 #                                  WORKLOADS accounts,streams,eager,echo,bulk,firehose unless set
 #
@@ -144,7 +144,7 @@ nemesis() {   # plan: its episodes applied, then every node healed
 }
 ledger() {   # smoke|night|wan [tls rotation every s]: the ledger phase around the plan, at that timing
     local steady=60 settle=60 t=6   # not `lease`: phase sets the global
-    [[ $1 != wan ]] || t=10
+    [[ $1 != wan ]] || t=11   # nemesis.py's WAN_T, spec/wan.md § 9's lease
     if [[ $1 == night || $1 == wan ]]; then phase ledger ledger 2000 20000 $t; steady=300 settle=180
     else phase ledger ledger 500 5000 2; fi
     [[ -z ${TLS:-} || -z ${2:-} ]] || { rotator "$2" 8>&- 9>&-& }

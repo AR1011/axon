@@ -2051,7 +2051,8 @@ async fn main() {
 ## Across regions
 
 The shipped timings are for round trips under about 50 ms that seldom lose a packet. Across regions, say 92 ms
-between Europe and the US, 190 ms to Singapore and 219 ms from there to the US, with one packet in 200 lost, a
+between Europe and the US, 190 ms to Singapore and up to 250 ms from there to the US (Frankfurt to Tokyo measured
+231 to 250 ms), with one packet in 200 lost, a
 session idles out after a few losses in a row, a dial whose SYN and answer are each lost once counts the peer
 unreachable, and a lease round gives up before its retransmits land. Set these values on every node instead: one
 const and one function of the application's, and the relay timings of each namespace whose origins are far away.
@@ -2072,7 +2073,7 @@ use axon_stream::{RelayTimings, StreamNode, StreamNodeConfig};
 // crates/axon-stream/tests/world_wan.rs runs five nodes in three regions on SEED_TIMINGS and across_regions, and
 // fails where its copy and this one differ.
 const SEED_TIMINGS: SeedTimings = SeedTimings {
-    // For a slowest round trip of about 220 ms, with some loss.
+    // For a slowest round trip of up to 250 ms, with some loss.
     idle: Duration::from_secs(8),
     idle_hold: Duration::from_secs(7),
     closed_grace: Duration::from_secs(4),
@@ -2081,7 +2082,7 @@ const SEED_TIMINGS: SeedTimings = SeedTimings {
 
 /// Every node: the cluster, its leases and its streams.
 fn across_regions(cluster: &mut ClusterConfig, paxos: &mut PaxosConfig, streams: &mut StreamNodeConfig) {
-    // For a slowest round trip of about 220 ms, with some loss.
+    // For a slowest round trip of up to 250 ms, with some loss.
     cluster.transport.keepalive_interval = Duration::from_secs(1);
     cluster.transport.idle_timeout = Duration::from_secs(8);
     cluster.transport.connect_timeout = Duration::from_millis(3500);
@@ -2089,8 +2090,8 @@ fn across_regions(cluster: &mut ClusterConfig, paxos: &mut PaxosConfig, streams:
     cluster.heartbeat_interval = Duration::from_millis(500);
     cluster.heartbeat_grace = Duration::from_secs(2);
     cluster.request_timeout = Duration::from_secs(5);
-    cluster.operation_timeout = Duration::from_secs(7);
-    paxos.lease = Duration::from_secs(10);
+    cluster.operation_timeout = Duration::from_secs(8);
+    paxos.lease = Duration::from_secs(11);
     streams.downstream_expiry = Duration::from_secs(20);
     paxos.drift = 0.01;
 }
@@ -2129,31 +2130,34 @@ async fn main() {
 
 Each value is a sum of round trips, retransmits and SYN resends. With other links, do it again with your slowest
 round trip (RTT) and its retransmit timeout (RTO, about RTT + 200 ms on Linux); a lost SYN is sent again after 1 s,
-then 3 s.
+then 3 s. These hold for a slowest round trip up to 267 ms; the last column is each one's own limit.
 
-| Setting | Shipped | Here | Why, at RTT 219 ms and RTO 0.42 s |
-|---|---|---|---|
-| `transport.keepalive_interval` | 1 s | 1 s | a ping a second costs nothing |
-| `transport.idle_timeout` | 4 s | 8 s | four losses in a row of one segment, 0.42 + 0.84 + 1.68 + 3.36 = 6.3 s, then a ping |
-| `transport.connect_timeout` | 1.5 s | 3.5 s | two lost SYNs: the third leaves at 3 s, its answer is back at 3.22 s |
-| `SeedConfig::transport.connect_timeout` | 1 s | 3.5 s | as the cluster's: a seed drops a node whose redial has not connected within `closed_grace` |
-| `transport.handshake_timeout` | 5 s | 5 s | the connect, then about three round trips |
-| `PaxosConfig::lease` | 6 s | 10 s | a round waits lease / 6 = 1.67 s, an ask and two retransmits take 0.22 + 0.42 + 0.84 = 1.48 s |
-| `heartbeat_interval`, `heartbeat_grace` | 1 s, 5 s (500 ms, 1 s with seeds) | 500 ms, 2 s | the peer check waits half the grace: an ask and one retransmit, 0.64 s |
-| `request_timeout` | 5 s | 5 s | a call on a live session is a round trip and its retransmits |
-| `operation_timeout` | 5 s | 7 s | a whole lease round, 4 × 1.67 s, and a round trip |
-| `SeedTimings::idle` | 4 s | 8 s | as the transport's idle timeout |
-| `SeedTimings::idle_hold` | 5 s | 7 s | a seed drops a quiet member 2 s before it, at 5 s, which must be past `heartbeat_interval` + 3/2 `heartbeat_grace`, 3.5 s ([Seed servers](#seed-servers)) |
-| `SeedTimings::closed_grace`, `warm_up` | 2 s, 5 s | 4 s, 8 s | a LEAVE may need retransmits; a redial is a 2 s backoff, the seed connect, a handshake and a register: about 4 s shipped, 6.4 s across regions |
-| `RelayTimings::upstream_timeout` | 3 s | 7 s | one redial: backoff 2 s, connect 3.5 s, handshake 0.9 s, about 6.4 s |
-| `RelayTimings::hold_down` | 10 s | 30 s | a choice: a parent back for less than twice a dead machine's removal is not worth a switch |
-| `StreamNodeConfig::downstream_expiry` | 10 s | 20 s | an idle timeout and a redial, 8 + 6.4 s, and a refresh, 2 s |
+| Setting | Shipped | Here | Why, at RTT 250 ms and RTO 0.45 s | Holds up to |
+|---|---|---|---|---|
+| `transport.keepalive_interval` | 1 s | 1 s | a ping a second costs nothing | |
+| `transport.idle_timeout` | 4 s | 8 s | a ping, then four losses in a row of one segment: 1 + 0.45 + 0.9 + 1.8 + 3.6 = 7.75 s | 267 ms |
+| `transport.connect_timeout` | 1.5 s | 3.5 s | two lost SYNs: the third leaves at 3 s, its answer is back at 3.25 s | 500 ms |
+| `SeedConfig::transport.connect_timeout` | 1 s | 3.5 s | as the cluster's: a seed drops a node whose redial has not connected within `closed_grace` | 500 ms |
+| `transport.handshake_timeout` | 5 s | 5 s | the connect, then TLS 1.3 (one round trip) and axon's hello and challenge (two): 3.5 + 0.75 s | 500 ms |
+| `PaxosConfig::lease` | 6 s | 11 s | a round waits lease / 6 = 1.83 s; an ask and two retransmits take 0.25 + 0.45 + 0.9 = 1.6 s, and the acceptor syncs its log before it answers, up to two syncs of 60 ms: 1.72 s | 278 ms |
+| `heartbeat_interval`, `heartbeat_grace` | 1 s, 5 s (500 ms, 1 s with seeds) | 500 ms, 2 s | the peer check waits half the grace: an ask and one retransmit, 0.7 s | 400 ms |
+| `request_timeout` | 5 s | 5 s | a call on a live session: a round trip and three retransmits, 3.4 s | 450 ms |
+| `operation_timeout` | 5 s | 8 s | a whole lease round, 4 × 1.83 s, and a round trip: 7.58 s | 667 ms |
+| `SeedTimings::idle` | 4 s | 8 s | as the transport's idle timeout | 267 ms |
+| `SeedTimings::idle_hold` | 5 s | 7 s | a seed drops a quiet member 2 s before it, at 5 s, which must be past `heartbeat_interval` + 3/2 `heartbeat_grace`, 3.5 s ([Seed servers](#seed-servers)) | |
+| `SeedTimings::closed_grace`, `warm_up` | 2 s, 5 s | 4 s, 8 s | a LEAVE may need retransmits; a redial is a 2 s backoff, the seed connect, a handshake and a register: about 4 s shipped, 6.25 s across regions | |
+| `RelayTimings::upstream_timeout` | 3 s | 7 s | one redial: backoff 2 s, connect 3.5 s, handshake and a request 1 s, 6.5 s | 375 ms |
+| `RelayTimings::hold_down` | 10 s | 30 s | a choice: a parent back for less than twice a dead machine's removal is not worth a switch | |
+| `StreamNodeConfig::downstream_expiry` | 10 s | 20 s | an idle timeout and a redial, 8 + 6.5 s, and a refresh, 2 s | |
 
 What changes for operators:
 
 - A dead machine is unreachable to its peers 10.5 to 11.5 s after it died (4.5 to 5.5 s shipped), and its keys run
-  elsewhere about 14 s after. A node cut off from all others stops its leased keys at 8.5 s, by their fence, isolates
-  at about 11.5 s, and the seeds remove it at 14 to 15 s. An acceptor grants nothing for 10.3 s after it starts.
+  elsewhere about 14 s after. A node cut off from all others stops its leased keys at 9.35 s, by their fence,
+  isolates at about 11.5 s, and the seeds remove it at 14 to 15 s. An acceptor grants nothing for 11.3 s after it
+  starts.
+- A key a leaving node hands on waits at its new owner for the old one's release, up to `operation_timeout`: a call to
+  it is answered within 8.5 s. Any other move across regions costs about four round trips more than near: 1 s.
 - To change the lease, the drift or the seed timings, stop every node, then start them all on the new values: the
   acceptors refuse a node with another lease or drift ([One owner per key](#one-owner-per-key)), and a node does not
   count a seed with other timings ([Seed servers](#seed-servers)) and records the event `seed_timings`
@@ -2168,6 +2172,10 @@ net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_wmem = 4096 16384 67108864      # max at least the push window's ceiling (64 MiB by default)
 net.ipv4.tcp_rmem = 4096 131072 134217728    # max at least twice it
 ```
+
+`default_qdisc` applies to qdiscs made after it is set. A cloud NIC's `mq` root keeps its `fq_codel` children until it
+is made again: `tc qdisc replace dev eth0 root handle 1: mq`, then `tc qdisc del dev eth0 root`, gives the default
+`mq` with `fq` children (`tc qdisc show dev eth0` lists them).
 
 At 219 ms, 13 MB/s needs about 2.8 MB in flight on one connection. Linux's defaults, a `tcp_wmem` maximum of 4 MiB
 and a `tcp_rmem` maximum of 6 MiB of which a receiver advertises about half, give 14 to 19 MB/s, with little room to
@@ -2220,7 +2228,7 @@ With an ownership authority, `Cluster::start` lowers every session's idle timeou
 is shorter, and its keepalive and connect to a quarter of it, so that a caller does not send a holder's keys over a
 quiet session after the lease let them go. With the acceptors and the holders of the leased keys 1 to 2 ms apart in
 one region and peers in others, one lease cannot suit both: at a 4 s lease every link idles out at 3.76 s and one lost
-SYN marks a far peer unreachable, and at the 10 s lease above a dead holder's keys wait about 14 s, also for callers
+SYN marks a far peer unreachable, and at the 11 s lease above a dead holder's keys wait about 14 s, also for callers
 0.24 ms away. `ClusterConfig::near` gives the links between peers that share a label's value timings of their own:
 
 ```rust,no_run
@@ -2251,7 +2259,8 @@ With `near` set the hold clamps the near links only, and `Cluster::start` refuse
 fence stops its actors at `lease_grace` and a far caller walks on after its idle and a connect. The lease is one value,
 part of the acceptors' protocol, so a short one pays only where a majority of the acceptors and the holders of the
 leased kinds are near each other. Its bound is a round's patience, `lease / 6`, which must hold an ask and one
-retransmit on the slowest link any holder renews over: at 4 s, 0.67 s, enough up to 219 ms (0.22 + 0.42 s).
+retransmit on the slowest link any holder renews over: at 4 s, 0.67 s, enough up to 233 ms (0.23 + 0.43 s), not
+for holders that renew over a 250 ms link.
 
 At these values a dead holder is unreachable to near callers 2 to 2.5 s after it died. The acceptors free its keys at
 most a lease after its last renew reached them, and the next owner's acquire is one round at near round trips: its
