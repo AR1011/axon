@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
@@ -24,12 +24,12 @@ readme = "crates/axon/README.md"
 # version the two could not be published one before the other.
 [workspace.dependencies]
 # The name axon is taken on crates.io; the package is axon-actors and its library is still axon.
-axon = { package = "axon-actors", path = "crates/axon", version = "0.1.1", default-features = false }
-axon-cluster = { path = "crates/axon-cluster", version = "0.1.1" }
-axon-net = { path = "crates/axon-net", version = "0.1.1" }
-axon-obs = { path = "crates/axon-obs", version = "0.1.1" }
-axon-stream = { path = "crates/axon-stream", version = "0.1.1" }
-axon-repl = { path = "crates/axon-repl", version = "0.1.1" }
+axon = { package = "axon-actors", path = "crates/axon", version = "0.2.0", default-features = false }
+axon-cluster = { path = "crates/axon-cluster", version = "0.2.0" }
+axon-net = { path = "crates/axon-net", version = "0.2.0" }
+axon-obs = { path = "crates/axon-obs", version = "0.2.0" }
+axon-stream = { path = "crates/axon-stream", version = "0.2.0" }
+axon-repl = { path = "crates/axon-repl", version = "0.2.0" }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

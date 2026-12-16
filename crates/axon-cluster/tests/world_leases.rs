@@ -779,8 +779,10 @@ fn one_key(
 fn a_key_taken_while_none_is_held_is_renewed_on_the_next_tick() {
     check_seeds(seeds(0..16), |seed| {
         // A grace ten times the interval: a renewal a tick late costs no key, so the test sees the tick.
+        // Granted at its ask: a renewal sent at that same instant does not cover the key (`renew_ok` needs the grant
+        // before the send), so the first that does comes after it.
         let (granted, renewed, lost) = one_key(seed, RENEW * 10, Slow::default(), RENEW * 3);
-        let first = renewed.iter().find(|r| **r >= granted);
+        let first = renewed.iter().find(|r| **r > granted);
         assert!(
             first.is_some_and(|r| *r - granted <= RENEW),
             "seed {seed}: granted at {granted:?}, renewed at {renewed:?}"
@@ -810,6 +812,51 @@ fn a_grant_that_answers_late_is_renewed_at_once() {
         assert_eq!(lost, 0, "seed {seed}");
         // A tick a second over `after`, the one at once, and a tick at either end.
         assert!(renewed.len() <= 7, "seed {seed}: {} renewals: {renewed:?}", renewed.len());
+    })
+    .unwrap();
+}
+
+/// Late grants that keep coming: 30 keys asked 100 ms apart, each granted 1.9 s later at a 2.5 s grace, and renewals
+/// answered in 50 ms. Each grant wants a renewal at once, and each renewal costs the acceptors a log sync. An early
+/// renewal goes at least a quarter interval after the last one sent and covers every grant before it, so while the
+/// grants come there are at most four a second and the ticks. Before, each grant had a renewal of its own, back to
+/// back: 30 in 2.9 s. No key is lost either way.
+#[test]
+fn late_grants_that_keep_coming_are_renewed_a_quarter_interval_apart() {
+    check_seeds(seeds(0..16), |seed| {
+        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(50) };
+        let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
+        w.add("a", move |host| renewing(host, RENEW * 5 / 2, slow));
+        w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
+        let starts: Vec<_> = (0..30u64)
+            .map(|k| {
+                w.spawn_on("a", move |n| async move {
+                    tokio::time::sleep(Duration::from_millis(100 * k)).await;
+                    let key = format!("k{k}");
+                    n.cluster.get_or_spawn::<Idle>("leased", &key, Bytes::new(), &Placement::default()).await.map(drop)
+                })
+            })
+            .collect();
+        for start in starts {
+            let started = w.join(start);
+            assert!(matches!(started, Ok(Ok(()))), "seed {seed}: {started:?}");
+        }
+        w.run_for(RENEW * 3);
+        let (granted, renewed) = w
+            .read("a", |n| {
+                let asked = n.asked.lock();
+                (asked.granted.clone(), asked.renewed.clone())
+            })
+            .unwrap();
+        assert_eq!(granted.len(), 30, "seed {seed}");
+        let (from, to) = (granted[0] + slow.grant, granted[29] + slow.grant);
+        let during: Vec<_> = renewed.iter().filter(|r| (from..=to).contains(*r)).map(|r| *r - from).collect();
+        // One early renewal a quarter interval, a tick an interval, and one at either end.
+        let most = (to - from).as_millis() / (RENEW / 4).as_millis() + (to - from).as_millis() / RENEW.as_millis() + 2;
+        println!("seed {seed}: {} renewals in {:?}, at most {most}", during.len(), to - from);
+        assert!(during.len() as u128 <= most, "seed {seed}: {} renewals in {:?}: {during:?}", during.len(), to - from);
+        assert_eq!(w.read("a", |n| n.cluster.stats().leases_lost).unwrap(), 0, "seed {seed}");
+        println!("world digest late_grants seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }

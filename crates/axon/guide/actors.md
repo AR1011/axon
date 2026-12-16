@@ -7,7 +7,7 @@ are no locks in your code. You talk to an actor through a handle; the handle put
 
 ```toml
 [dependencies]
-axon-actors = "0.1"
+axon-actors = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
