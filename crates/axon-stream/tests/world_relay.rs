@@ -960,7 +960,7 @@ fn window_faults(seed: u64) {
     );
     w.heal();
     run(&mut w, 1000..2000);
-    // Past the request timeout: the half-open case.
+    // A pause of over a second with the session up: the half-open case.
     let pause = Duration::from_millis(w.pick(1200..2500));
     w.log(format_args!("pause leaf {pause:?}"));
     w.pause("leaf", pause);

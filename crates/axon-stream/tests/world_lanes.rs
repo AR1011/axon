@@ -303,7 +303,8 @@ fn publish_bulk(
 /// holds at most the World's 64 KiB on the link, so a keepalive waits about 0.3 s. The leaf reads on at the link's
 /// rate all through, catches up within 2 s of the link coming back, and reads every record once and in order; no push
 /// goes twice and the origin drops no child. Each push's call used to end 5 s after it was queued, and the channel then
-/// sent every unacknowledged push again on the same session, behind the first copies: the leaf read nothing new.
+/// sent every unacknowledged push again on the same session, behind the first copies: the leaf read under half the
+/// link's rate.
 fn slow_bulk(seed: u64) {
     let fast = Wire { latency: Duration::from_millis(10), ..Wire::default() };
     let mut w = world_with(seed, fast, wan_timings);

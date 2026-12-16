@@ -134,8 +134,8 @@ This expiry is the only deadline a push has. A deadline per call would count the
 before it, and on a session that turned slow (a lost-packet recovery, a rate cap, a qdisc put on under it) a window
 sized at the old rate waits longer than any call timeout. Each call would then time out while its push is still on
 its way, the go-back would send the whole window again behind the first copies on the same session, and each answer
-would come after its call had ended: the session would carry only copies, the child would apply nothing new, and the
-parent would never see progress until the slowdown ended. Test (`crates/axon-stream/tests/world_lanes.rs`):
+would come after its call had ended: up to half the session would carry copies, the child would read under half the
+link's rate, and each round would go slower until the slowdown ended. Test (`crates/axon-stream/tests/world_lanes.rs`):
 `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend`, a Bulk link at 0.2 MB/s for 30 s
 under 2 MiB in flight: the leaf reads on at the link's rate with no resend.
 
@@ -725,7 +725,7 @@ batches), so each takes milliseconds; the figures in their rows are the scaled o
 | `one_stream_200_ms_away_reads_several_pushes_per_round_trip` | same | the same with one stream: the child gets 20 MiB in under 2 s after its first record, at least four pushes in flight once the window passes 4 MiB; every record once | 1 MiB per 200 ms: about 10 MiB |
 | `a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` | same | the test above with `reset`, a crash of each node and a restart, under `seeds()`: every leaf sees every record once and in order | one push in flight |
 | `a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer` | `crates/axon-cluster/tests/cluster/remote.rs` | an answer 1.5 s late at a `request_timeout` of 1 s: `Timeout` with that deadline, `Ok` with none; no slot left held | every answer due `request_timeout` after admission |
-| `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend` | `crates/axon-stream/tests/world_lanes.rs` | [wan.md §9](wan.md#9-the-values-across-regions)'s `request_timeout` and `downstream_expiry`; the link to the leaf at 0.2 MB/s for 30 s as 2 MiB of a Bulk namespace are published, 100 KB/s more on, every session up: the leaf reads at least 200 records of 4 KiB in each 10 s, catches up within 2 s of the link coming back, every record once and in order; no push resent, no child dropped, no lane lost | each push timed out 5 s after admission and the window went again behind itself on the same session |
+| `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend` | `crates/axon-stream/tests/world_lanes.rs` | [wan.md §9](wan.md#9-the-values-across-regions)'s `request_timeout` and `downstream_expiry`; the link to the leaf at 0.2 MB/s for 30 s as 2 MiB of a Bulk namespace are published, 100 KB/s more on, every session up: the leaf reads at least 300 records of 4 KiB in each 10 s, catches up within 2 s of the link coming back, every record once and in order; no push resent, no child dropped, no lane lost | each push timed out 5 s after admission and the window went again behind itself on the same session |
 
 The World test must set `WorldConfig::window` (bytes unacknowledged per connection, default 64 KiB,
 `crates/axon-testkit/src/world.rs:66`, 79) to 64 MiB with a `//` reason: at 64 KiB the World's own connection caps it
