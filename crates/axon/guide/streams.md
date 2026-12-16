@@ -155,11 +155,15 @@ A stream is a `StreamKey` (namespace + name) and a run of records numbered from 
 is `(generation, sequence)` and names the last record seen. Every hop keeps the origin's numbers, which is what lets
 any parent continue any child.
 
-A generation only goes up: `restart_stream` refuses one that is not above the current one, an open of a key refuses
-one older than the node relays or a follower there holds (`GenerationMismatch`), and a relay refuses a parent that
-shows a generation older than the newest it has seen, since that parent is behind the origin. A follower parked at a
-close counts: a node that closed its key still refuses an older generation while one waits there. The start time in
-milliseconds is a generation that survives a restart of the publisher; a stream kept [on disk](#history-on-disk) resumes only when it is opened with the generation its files hold instead.
+While a key is open its generation only goes up: `restart_stream` refuses one that is not above the current one, and a
+relay that follows the key refuses a parent that shows a generation older than the newest it took
+(`GenerationMismatch`), since that parent is behind the origin. A close from the parent it follows ends that, unless it
+is then joining another parent: while a local follower or a child node still wants the key, the relay pulls it again and
+follows the next open at any generation, older too, and each follower parked at the close gets a `Ready` naming that
+generation before its records (a `FollowAfter` one, held to its generation, ends `ResetRequired(GenerationChanged)` at
+another). A node's own open (`open_stream`, `open_stream_after`, `open_stream_seeded`, `open_stream_continuing`) is
+refused `GenerationMismatch` in a generation older than the node relays or a follower there holds, parked ones too,
+since there the caller sees the refusal. The start time in milliseconds is a generation that survives a restart of the publisher; a stream kept [on disk](#history-on-disk) resumes only when it is opened with the generation its files hold instead.
 
 A subscription sees `Ready`, then `Snapshot` if it started `SnapshotThenLive`, replayed batches, `CaughtUp`, live batches, and
 another `Ready` at each restart of the key it follows. It ends with exactly one `ResetRequired(reason)` (continuity

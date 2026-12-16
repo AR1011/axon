@@ -2434,7 +2434,10 @@ impl<A: Authorizer> RelayCore<A> {
     /// For a key this node has no stream of: local followers that still want it wait on an empty relay stream for it
     /// to be opened again, here or on another node. It is asked of the parents at the refusal backoff, after `last`,
     /// the position it closed at, so an open of the same generation goes on from there; then from its record 1, as
-    /// the next generation may be any number.
+    /// the next generation may be any number, older too: the generation the feed took is forgotten, so a parent is
+    /// refused as behind only within the next open, and the parked followers get a `Ready` of it before its records
+    /// (a `FollowAfter` one at another generation ends `ResetRequired(GenerationChanged)`).
+    /// The node's own open is still refused below a follower's generation (`newest_generation`): its caller sees that.
     fn repull(&mut self, key: &StreamKey, last: Option<Cursor>) {
         if self.hub.demand_count(key) == 0 || !self.cfg.relays(key) {
             if self.feeds.contains_key(key) {
