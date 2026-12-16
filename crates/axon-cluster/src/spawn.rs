@@ -2818,7 +2818,9 @@ impl Inner {
                 (a, b) => a.or(b),
             };
             let soon = self.renew_by.lock().map(|(at, _)| at);
+            // Biased so that a renewal wins over a key's deadline when both are due on one pass.
             let renew = tokio::select! {
+                biased;
                 _ = tick.tick() => true,
                 _ = sleep_until(soon.unwrap_or_else(Instant::now)), if soon.is_some() => true,
                 _ = sleep_until(wake_at.unwrap_or_else(Instant::now)), if wake_at.is_some() => false,
@@ -2828,11 +2830,12 @@ impl Inner {
                 return;
             }
             if renew {
-                // What it renews covers each key granted before now, so each early renewal is asked for once.
+                // What it renews covers each key granted before now, so each early renewal is asked for once. A
+                // grant at this very instant is not covered (`renew_ok` needs it before the send): its renewal
+                // moves 1 ms past it, so the loop parks until then instead of renewing again at once.
+                let now = Instant::now();
                 let mut soon = self.renew_by.lock();
-                if soon.is_some_and(|(_, last)| last < Instant::now()) {
-                    *soon = None;
-                }
+                *soon = soon.filter(|&(_, last)| last >= now).map(|(_, last)| (last + Duration::from_millis(1), last));
             }
             // Release any liveness-stale leases BEFORE calling `authority.renew()` so those specific
             // leases are never renewed while healthy leases on the same node continue renewing normally.

@@ -395,7 +395,8 @@ that fix (on seed 5 the first renewal came 1.94 s after the grant, at a 1 s inte
 
 That still left a grant slower than the grace less an interval and a renewal's answer: the next tick can be an
 interval after the grant, and the deadline counts from the ask. Across regions that is 9.35 - 3.74 - 1.72 = 3.89 s
-(§9 of [wan.md](wan.md) for the renewal's slowest answer), at the shipped timings 5.02 - 2.01 - 1 = 2.01 s, while one
+(§9 of [wan.md](wan.md) for the renewal's slowest answer, the modelled W + 3R + 2F; with the whole patience of
+1.83 s instead, 7.52 s and 5.69 s below, still past a round), at the shipped timings 5.02 - 2.01 - 1 = 2.01 s, while one
 acquire round may take 7.33 s and 4 s. Fixed: a grant whose deadline less an interval comes before the next tick
 could (`renew_soon` in `spawn.rs`) wakes the loop, which renews then unless a tick came first. That is one renewal
 more per such grant, at most one out at a time, and it covers every key granted before it. A key now keeps its lease
