@@ -21,7 +21,8 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
   not count in `push_resent`. A driver of `RelayCore` tells it so with the new `RelayCore::push_unsent`, and keeps
   `push_failed` for a call that failed with its session.
 - A node's first lease is renewed on the renew loop's next tick. A grant that answers late is renewed early: at its
-  deadline less one renew interval, when the next tick would come later.
+  deadline less one renew interval, when the next tick would come later, and at least a quarter interval after the
+  last renewal sent: late grants that keep coming share one early renewal each quarter interval.
 - A node that stays a member keeps a handed-off key of an eager kind due until it finds the key running, held by a
   node it reaches, or its patience ends. Before, it forgot the key once the new owner answered. A leaving node keeps
   such a key due only if no owner took it.

@@ -1939,8 +1939,9 @@ impl Inner {
 
     /// A lease granted to an ask sent at `asked` stops `lease_grace` after it, and the renew loop's next tick can be
     /// an interval away. When that tick could leave the key less than an interval of its grace, as after a grant that
-    /// answered late, the loop renews at the key's deadline less an interval instead, unless a tick comes first: one
-    /// renewal more, which covers every key granted before it is sent.
+    /// answered late, the loop renews at the key's deadline less an interval instead, or a quarter interval after the
+    /// last renewal it sent if that is later, unless a tick comes first: one renewal more, which covers every key
+    /// granted before it is sent.
     pub(crate) fn renew_soon(&self, asked: Instant) {
         let granted = Instant::now();
         let by = (asked + self.lease_grace).checked_sub(self.lease_renew).unwrap_or(granted);
@@ -2824,6 +2825,7 @@ impl Inner {
         let Some(authority) = self.ownership.clone() else { return };
         let mut tick = tokio::time::interval(self.lease_renew);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_sent = None::<Instant>;
         loop {
             let first = self.leases.min_until();
             let liveness_due = self.leases.next_liveness_check();
@@ -2831,7 +2833,11 @@ impl Inner {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            let soon = self.renew_by.lock().map(|(at, _)| at);
+            // An early renewal goes at least a quarter interval after the last one sent, which covers every grant
+            // before it: grants that keep coming late cost the acceptors a log sync each quarter interval at most,
+            // not one each (spec/paxos-leases.md § 5.1 has the bound this keeps).
+            let spaced = |at: Instant| last_sent.map_or(at, |sent| at.max(sent + self.lease_renew / 4));
+            let soon = self.renew_by.lock().map(|(at, _)| spaced(at));
             // Biased so that a renewal wins over a key's deadline when both are due on one pass.
             let renew = tokio::select! {
                 biased;
@@ -2857,6 +2863,7 @@ impl Inner {
             let mut lost = false;
             if renew && self.leases.min_until().is_some() {
                 let sent = Instant::now();
+                last_sent = Some(sent);
                 let mut renewal = std::pin::pin!(timeout(self.operation_timeout, authority.renew()));
                 // Keys come due on their own deadlines while the answer is out, and only those stop.
                 let renewed = loop {

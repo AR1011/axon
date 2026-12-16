@@ -407,6 +407,19 @@ take less than the grace less two answers, 5.91 s and 3.02 s.
 renewal that answers in 0.5 s) failed on every seed before the fix (on seed 0 the first renewal left 0.42 s after the
 grant and was answered past the deadline, and the key was lost) and passes after it.
 
+Late grants that keep coming then had an early renewal each, back to back, and each costs the acceptors a log sync
+just when they are slow. So an early renewal goes at least a quarter interval after the last renewal sent, tick or
+early, and covers every grant before it: at most four a second at a 1 s interval, and the ticks. The cost is to a grant
+that lands while no renewal is out but one went less than a quarter interval before: it must now take less than the
+grace less a renewal's answer and a quarter interval, 9.35 - 1.72 - 0.935 = 6.70 s across regions and 5.02 - 1 - 0.50
+= 3.52 s at the shipped timings, under a round, where before it was 7.63 s and 4.02 s. The worst case does not move. A
+grant that lands while a renewal is out waits for it to answer, at least a quarter interval after it went (a quarter
+interval, 0.935 s and 0.50 s, is under the slowest answer, 1.72 s and 1 s), so that grant still must take less than the
+grace less two answers, 5.91 s and 3.02 s.
+`late_grants_that_keep_coming_are_renewed_a_quarter_interval_apart` in `tests/world_leases.rs` (30 grants 100 ms
+apart, each 1.9 s late at a 2.5 s grace, renewals answered in 50 ms) saw 32 renewals in the 2.9 s of grants on every
+seed before, and 13 after, under its bound of 15; no key is lost.
+
 ### 5.2 One key fails alone
 
 `renew` answers `Ok` with the keys it could not extend, each with why; an error is the answer for
