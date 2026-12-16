@@ -935,13 +935,25 @@ fn window_faults(seed: u64) {
         w.run_for(d);
     };
     run(&mut w, 1000..2000);
+    // A push the relay sent on a session to the leaf waits for its answer. Before the relay has one, its pushes wait to
+    // be admitted: a reset then loses nothing, the next session carries them, and a cut only holds their admission up.
+    let pushing = |w: &World<Node>| {
+        let links = w.read("relay-a", |n| n.cluster.stats().engine.peers).unwrap();
+        links.iter().any(|p| p.node == "leaf" && p.lane != Lane::Control && p.pending > 0)
+    };
+    w.run_until("a push waits for its answer on a session to the leaf", Duration::from_secs(10), pushing);
+    let resent = stream(&w, "relay-a").stats().push_resent;
     w.log("reset relay-a leaf");
     w.reset("relay-a", "leaf");
     run(&mut w, 1000..2000);
+    // The reset ends the calls of those pushes: the relay goes back and sends them again on the next session.
+    let again = stream(&w, "relay-a").stats().push_resent - resent;
+    assert!(again > 0, "seed {seed}: the reset ended pushes in flight and none went again, so they would be lost");
     // Pushes arrive and their answers wait in the cut. A push's call has no deadline, so while the session holds
     // nothing goes again on it, and the held answers end the calls once the cut heals. Past the downstream expiry
     // (2 s) the relay may drop the leaf, whose interests are cut too, until it is heard again; a new channel then
     // starts over.
+    w.run_until("a push waits for its answer on the next session", Duration::from_secs(10), pushing);
     let before = stream(&w, "relay-a").stats();
     let lost = |w: &World<Node>| {
         let told = w.read("relay-a", |n| n.cluster.events().since(0, usize::MAX)).unwrap();
