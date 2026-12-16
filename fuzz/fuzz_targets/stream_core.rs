@@ -116,6 +116,8 @@ fuzz_target!(|data: &[u8]| {
                             PushAnswer::Skipped { applied: u64::from(*b >> 2) },
                             now,
                         ),
+                        // A call lost with its session, or one no session admitted.
+                        2 if b & 64 != 0 => core.push_unsent(&child, lane, id),
                         2 => core.push_failed(&child, lane, id),
                         _ => core.push_answered(&child, lane, id, PushAnswer::Retired, now),
                     }

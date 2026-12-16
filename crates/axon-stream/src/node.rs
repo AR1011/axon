@@ -654,8 +654,9 @@ impl Inner {
     }
 
     /// Pushes to one node on one lane while its window and the node cap leave room, each to the boot that asked, and
-    /// hands the answers to the core in seq order. After a failed call, or a push the child skipped for a gap, it sends
-    /// again from the first unanswered push a tick later. A push's call has no deadline: on a session that is up it
+    /// hands the answers to the core in seq order. After a call that failed with its session, or a push the child
+    /// skipped for a gap, it sends again from the first unanswered push a tick later; after a call no session admitted,
+    /// that push alone. A push's call has no deadline: on a session that is up it
     /// arrives, in order, however slowly, so sending it again there would only queue a copy behind it. It ends with its
     /// answer or the session, and a child that applies nothing for `downstream_expiry` is dropped
     /// ([`RelayCore::expire_unheard`]). Returns once nothing is left to send or answer, or the node's channel on the lane
@@ -702,8 +703,9 @@ impl Inner {
                         Err(ClusterError::Call(CallError::StaleNode)) => {
                             return self.with(|core| core.expire_downstream(&peer, Instant::now().into_std()));
                         }
+                        // Never admitted: the pushes before it may still be on a session that is up.
                         Err(_) => {
-                            self.with(|core| core.push_failed(&peer, lane, id));
+                            self.with(|core| core.push_unsent(&peer, lane, id));
                             retry.get_or_insert_with(|| Instant::now() + self.tick);
                             break;
                         }

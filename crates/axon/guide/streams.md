@@ -310,8 +310,9 @@ reply is a status and a path per wanted stream, each distinct path sent once. `P
 many streams, numbered from 1 on a channel the parent opens for each child. The child applies only the next push of
 the channel it follows, and answers `Applied` with the items it does not want, `Skipped` with the last push it
 applied, or `Retired` for a channel or a boot of the parent it no longer follows: the parent then drops the child,
-whose next interest opens a new channel from its position. A failed call or a `Skipped` push goes again, and every one
-after it, in order, as the same bytes. A push goes to the boot of the child that asked for it: once another boot of the
+whose next interest opens a new channel from its position. A push whose session failed, or that the child `Skipped`,
+goes again, and every one after it, in order, as the same bytes. A push the session did not take (`Busy`, or its outbox
+full for `request_timeout`) never left, so it alone goes again. A push goes to the boot of the child that asked for it: once another boot of the
 child is up, it is refused unsent (`CallError::StaleNode`) and the parent gives that boot up at once. The relay core
 keeps a window of pushes unanswered per child and lane, each a channel of its own, from twice `max_push_bytes` up to `core.max_push_window` (64 MiB):
 three times the child's delivery rate times the round trip. A stream's records in flight count against its branch until the

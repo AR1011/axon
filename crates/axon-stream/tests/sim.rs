@@ -239,16 +239,23 @@ impl Sim {
         }
     }
 
-    /// Every push the node's window and cap let go to each of its children.
-    fn pump(&mut self, name: &'static str) {
+    /// Every push the node's window and cap let go to each of its children. With `admits`, each session takes that many
+    /// and refuses the next, as a full outbox or `Busy` would: that one never leaves, and goes again next time.
+    fn pump(&mut self, name: &'static str, admits: Option<usize>) {
         if !self.nodes[name].up {
             return;
         }
         let (from, now) = (self.peer(name), self.now());
         for to in self.nodes[name].core.downstream_peers() {
+            let mut admitted = 0;
             while let Some((id, body)) =
                 self.nodes.get_mut(name).unwrap().core.next_push(&to.node, Lane::Live, now, Some(RTT))
             {
+                if admits == Some(admitted) {
+                    self.nodes.get_mut(name).unwrap().core.push_unsent(&to, Lane::Live, id);
+                    break;
+                }
+                admitted += 1;
                 self.pushes.push(InFlight { from: from.clone(), to: to.clone(), id, body });
             }
             let depth = self.pushes.iter().filter(|p| p.from == from && p.to == to).count();
@@ -378,7 +385,7 @@ impl Sim {
             }
             2 | 3 => {
                 let name = names[self.pick(names.len())];
-                self.pump(name);
+                self.pump(name, None);
             }
             4 | 5 if !self.interests.is_empty() => {
                 let (index, lose) = (self.pick(self.interests.len()), chaos && self.pick(8) == 0);
@@ -433,6 +440,11 @@ impl Sim {
                     self.reopen();
                 }
             }
+            14 => {
+                let name = names[self.pick(names.len())];
+                let admits = self.pick(3);
+                self.pump(name, Some(admits));
+            }
             _ => {}
         }
     }
@@ -481,7 +493,7 @@ impl Sim {
             while !self.interests.is_empty() {
                 self.deliver_interest(0, false);
             }
-            self.pump(name);
+            self.pump(name, None);
             while !self.pushes.is_empty() {
                 self.deliver_push(0, false, false);
             }

@@ -121,13 +121,14 @@ On an answer to seq `k` on channel `c`:
 | an `applied` above the last seq sent (`acked` + the unacked count) | drop the `Downstream`, as for `Retired` (`downstream_expired`, "answered past its pushes"). Only a wrong or hostile child says it: clamping it to the last seq sent would free pushes the child never applied, and their records would be lost on that channel. Its next interest makes a new channel from the position it carries. Test: `core::an_answer_past_the_last_push_sent_drops_the_child` |
 
 A push's call has no deadline (§4): it ends with its answer, or with the session it went on (`OutcomeUnknown`), or it
-is not sent (`NotSent`, `Busy`, no route, no session). So a call error means the session failed or the push never
-left, never that a live session is slow. On a call error:
+is not sent (`NotSent`, `Busy`, no route, no session, no room in the outbox within `request_timeout`). So a call error
+means the session failed or the push never left, never that a live session is slow. On a call error:
 
 | Error | Action |
 |---|---|
 | `StaleNode` (the child's boot changed) | drop the `Downstream` at once, as today (`node.rs:310`) |
-| any other | go back to `acked + 1` (`push_failed`); the driver calls `next_push` again one `tick` (200 ms) later. A failure of a push sent before the last go-back changes nothing. The same for a `Skipped { applied }` with `applied < k`: the driver waits a tick before it sends again |
+| the push was never admitted (`start_request_to` fails) | that push alone goes again (`push_unsent`), the same push with the same seq, one `tick` later, and it does not count in `push_resent`. The pushes before it are on their session, which may be up: sent again, they would queue behind themselves. If that session fails, their own calls go back. Test: `core::a_push_no_session_admitted_goes_again_alone` |
+| the call failed after admission (its session did) | go back to `acked + 1` (`push_failed`); the driver calls `next_push` again one `tick` (200 ms) later. A failure of a push sent before the last go-back changes nothing. The same for a `Skipped { applied }` with `applied < k`: the driver waits a tick before it sends again |
 | the child has applied no push for `downstream_expiry` (10 s) while one waits: since the oldest unacked push went, or since the last answer that freed one, whichever is later | drop the `Downstream`: `expire_unheard(now, downstream_expiry)`, which already drops a child whose interests stopped, drops it too. Only progress counts, so a child whose interests arrive on Control while every push fails, is answered `Skipped` without progress, or holds its pushes unanswered on a session that stays up, is dropped all the same. Tests: `core::a_child_that_skips_every_push_is_given_up_though_its_interests_arrive`, `crates/axon-stream/src/node/tests.rs::a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped` |
 
 This expiry is the only deadline a push has. A deadline per call would count the push's wait behind the pushes
@@ -138,6 +139,12 @@ would come after its call had ended: up to half the session would carry copies, 
 link's rate, and each round would go slower until the slowdown ended. Test (`crates/axon-stream/tests/world_lanes.rs`):
 `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend`, a Bulk link at 0.2 MB/s for 30 s
 under 2 MiB in flight: the leaf reads on at the link's rate with no resend.
+
+A push that waits past `request_timeout` to get into a full outbox did the same until it went alone: its failure
+counted as the session's, and the channel sent again every push still queued on a session that stayed up. With the
+defaults (a Bulk outbox of 32 MiB, a window of up to 64 MiB) a slow Bulk session can fill its outbox. Test:
+`a_push_a_slow_session_does_not_admit_goes_again_alone` (`world_lanes.rs`), a Bulk outbox of 1.19 MiB at 0.15 MB/s:
+2 pushes went again in the first 10 s on each of seeds 0 to 3 before the fix, none after.
 
 A push's id carries the channel's count of go-backs when it went out (`PushId::round`, kept in the parent only), so
 the answers and failures of the pushes a go-back already resends do not go back again.
@@ -220,7 +227,7 @@ The node-wide cap: every push beyond its channel's first takes its size from `ma
 1024 call slots (`PUSH_SLOTS`, a constant: a quarter of the cluster's default `max_pending`, 4096,
 `crates/axon-cluster/src/cluster.rs:121`, which the core does not see). It stays a constant: `Cluster` has no
 `max_pending` accessor for `StreamNode::start` to scale it by. On a cluster set to fewer slots no record goes wrong:
-a push refused `Busy` is a failed call, sent again a tick later with those after it (§2.3), and a node whose pushes
+a push refused `Busy` never left, and goes again alone a tick later (§2.3), and a node whose pushes
 keep failing for `downstream_expiry` drops the child. But the pushes, up to `PUSH_SLOTS` and each child's first, then
 take a larger share of the node's calls, and its other calls can be refused `Busy` too. Such a node sets
 `max_push_inflight` lower, or keeps the default `max_pending`. Making it
@@ -392,7 +399,8 @@ axon-cluster
   next_push(node, now, rtt) -> Option<(PushId, Bytes)>   resends first, in seq order ; None when the window or the node cap holds it, or every ready stream is at half its branch
   PushId { channel, seq, .. }   and the channel's go-backs when it went out (§2.3)
   push_answered(peer, PushId, PushAnswer, now)   replaces push_acked
-  push_failed(peer, PushId)                    the call failed (its session did, or it never left): go back at once ; the driver waits a tick before the next next_push ; expire_unheard drops a child that applied nothing for downstream_expiry while a push waits
+  push_failed(peer, PushId)                    the call failed with its session: go back at once ; the driver waits a tick before the next next_push ; expire_unheard drops a child that applied nothing for downstream_expiry while a push waits
+  push_unsent(peer, PushId)                    the call never left (no session admitted it): that push alone goes again on the next next_push, not counted resent
   handle_push(from, boot, channel, seq, push, now) -> PushAnswer   the child's rules of §2.2
   enum PushAnswer { Applied { applied: u64, unwanted: Vec<u16> }, Skipped { applied: u64 }, Retired }
   RelayStats .push_resent .push_skipped [duplicate, gap, retired] .push_capped
@@ -426,7 +434,7 @@ The split:
    change.
 
 The push driver starts each push with no deadline (§2.3). Admission keeps its `request_timeout`: a push that cannot
-get into the outbox in that time is not sent, and goes again a tick later. Test:
+get into the outbox in that time is not sent, and goes again alone a tick later (`push_unsent`, §2.3). Test:
 `a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer` (`remote.rs`).
 
 Pushes on one channel stay in seq order: the driver awaits each `start_request_to` before it starts the next, and a
@@ -451,7 +459,8 @@ holds a `Downstream` for the node:
 1. Unless a retry tick is pending: while `next_push(node, now, cluster.round_trip(node))` gives a push,
    `start_request_to` it to the child's boot with no deadline, and keep the `PendingReply` with its peer and `PushId`
    in a queue in seq order (a `VecDeque` whose front is awaited: a `FuturesOrdered` without the dependency). A
-   `StaleNode` expires the `Downstream` at once; any other error is `push_failed`, and the next send waits a tick.
+   `StaleNode` expires the `Downstream` at once; any other error means the push never left: `push_unsent`, and the
+   next send waits a tick.
 2. Return when nothing is open and no tick is pending. Else await the first of: the front's answer, a wake from the
    core (new items, a freed window, the `Downstream` gone), or the pending tick.
 3. Hand the answer to the core: `push_answered`, or `push_failed` for an error (a lost session) or an answer that
@@ -562,7 +571,9 @@ next round, releasing nothing), `Timeout` (nothing of the channel is in flight: 
 or opens the branches it lacks for the child boot it holds; it answers any other delta out of sync and drops a `ds` of
 another child boot; the child takes the answer in the same step, and out of sync forgets its channel state for the
 parent, `retired` with it), `Forget` (the parent leaves the child's view and comes back while the child follows its
-live channel: the child forgets the same, the parent keeps `ds`), `ParentRestart`, `ChildRestart`, `Lose(m)`.
+live channel: the child forgets the same, the parent keeps `ds`), `ParentRestart`, `ChildRestart`, `Lose(m)`. A push
+no session admitted is a `Send` that did not happen: the code sends that push again alone (`push_unsent`), so the
+model has no action for it.
 Answers and interests arrive in any order, and pushes across rounds, channels and boots; a push overtakes an earlier
 one of its own round only as a fault (one session keeps their order), and a push arrives twice only as a resend.
 
@@ -730,6 +741,8 @@ batches), so each takes milliseconds; the figures in their rows are the scaled o
 | `a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` | same | the test above with `reset` while a push waits for its answer on a session to the leaf (`push_resent` grows: it goes again on the next session), a crash of each node and a restart, under `seeds()`: every leaf sees every record once and in order | one push in flight |
 | `a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer` | `crates/axon-cluster/tests/cluster/remote.rs` | an answer 1.5 s late at a `request_timeout` of 1 s: `Timeout` with that deadline, `Ok` with none; no slot left held | every answer due `request_timeout` after admission |
 | `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend` | `crates/axon-stream/tests/world_lanes.rs` | [wan.md §9](wan.md#9-the-values-across-regions)'s `request_timeout` and `downstream_expiry`; the link to the leaf at 0.2 MB/s for 30 s as 2 MiB of a Bulk namespace are published, 100 KB/s more on, every session up: the leaf reads at least 300 records of 4 KiB in each 10 s, catches up within 2 s of the link coming back, every record once and in order; no push resent, no child dropped, no lane lost | each push timed out 5 s after admission and the window went again behind itself on the same session |
+| `a_push_a_slow_session_does_not_admit_goes_again_alone` | same | the test above with Bulk's frames at 1 MiB and its outbox at 1.19 MiB, at 0.15 MB/s: a push waits past `request_timeout` to be admitted; no push resent in any 10 s, at least 220 records in each, every record once and in order | the push not admitted went back over the window: 2 pushes went again in the first 10 s |
+| `a_push_no_session_admitted_goes_again_alone` | `crates/axon-stream/src/core/tests.rs` | the last of three pushes not admitted, told twice: it alone goes again, the same id and bytes, bytes in flight unchanged, `push_resent` 0, every record once; a push before the last one sent goes back as a failed call | `push_unsent` did not exist |
 
 The World test must set `WorldConfig::window` (bytes unacknowledged per connection, default 64 KiB,
 `crates/axon-testkit/src/world.rs:66`, 79) to 64 MiB with a `//` reason: at 64 KiB the World's own connection caps it
@@ -764,7 +777,7 @@ A new table `### streams: push window` goes into [faults.md](faults.md) in B1's 
 | disk error | n/a: no disk |
 | fd exhaustion | n/a: no descriptors of its own; a redial that cannot open one is a failed call (loss) |
 | panic | n/a: no user code |
-| overload | `remote::a_request_admitted_late_counts_its_timeout_from_admission`, `remote::a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer`, `core::the_node_cap_holds_every_channel_past_its_first_push`, `core::a_slow_reader_is_reset_with_pushes_in_flight` |
+| overload | `remote::a_request_admitted_late_counts_its_timeout_from_admission`, `remote::a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer`, `core::the_node_cap_holds_every_channel_past_its_first_push`, `core::a_slow_reader_is_reset_with_pushes_in_flight`, `core::a_push_no_session_admitted_goes_again_alone`, `crates/axon-stream/tests/world_lanes.rs::a_push_a_slow_session_does_not_admit_goes_again_alone` (a full outbox on a session that stays up) |
 | hostile input | `fuzz/fuzz_targets/stream_wire.rs::fuzz_target`, `fuzz/fuzz_targets/stream_core.rs::fuzz_target`, `crates/axon-stream/src/wire/tests.rs::frames_round_trip_and_every_truncation_is_refused`, `core::an_answer_past_the_last_push_sent_drops_the_child` |
 
 ## 12. Bench (D2)

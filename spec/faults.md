@@ -1011,7 +1011,7 @@ fault into that feature.
 | disk error | n/a: no disk |
 | fd exhaustion | n/a: no descriptors of its own; a redial that cannot open one is a failed call (loss) |
 | panic | n/a: no user code |
-| overload | `crates/axon-cluster/tests/cluster/remote.rs::a_request_admitted_late_counts_its_timeout_from_admission`, `crates/axon-cluster/tests/cluster/remote.rs::a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer`, `crates/axon-stream/src/core/tests.rs::the_node_cap_holds_every_channel_past_its_first_push`, `crates/axon-stream/src/core/tests.rs::a_slow_reader_is_reset_with_pushes_in_flight` |
+| overload | `crates/axon-cluster/tests/cluster/remote.rs::a_request_admitted_late_counts_its_timeout_from_admission`, `crates/axon-cluster/tests/cluster/remote.rs::a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer`, `crates/axon-stream/src/core/tests.rs::the_node_cap_holds_every_channel_past_its_first_push`, `crates/axon-stream/src/core/tests.rs::a_slow_reader_is_reset_with_pushes_in_flight`, `crates/axon-stream/src/core/tests.rs::a_push_no_session_admitted_goes_again_alone`, `crates/axon-stream/tests/world_lanes.rs::a_push_a_slow_session_does_not_admit_goes_again_alone` (a full outbox on a session that stays up) |
 | hostile input | `fuzz/fuzz_targets/stream_wire.rs::fuzz_target`, `fuzz/fuzz_targets/stream_core.rs::fuzz_target`, `crates/axon-stream/src/wire/tests.rs::frames_round_trip_and_every_truncation_is_refused`, `crates/axon-stream/src/core/tests.rs::an_answer_past_the_last_push_sent_drops_the_child` |
 
 ### streams: lanes

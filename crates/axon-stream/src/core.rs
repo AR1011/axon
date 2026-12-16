@@ -1253,6 +1253,8 @@ struct Unacked {
     sent_at: Instant,
     /// The channel's `delivered` when it was sent.
     delivered: u64,
+    /// Its last call never left (`push_unsent`): its next send is not a resend.
+    unsent: bool,
 }
 
 /// The channels a child follows of one parent's pushes in its latest boot.
@@ -3245,8 +3247,11 @@ impl<A: Authorizer> RelayCore<A> {
         entry.rtt = rtt;
         if let Some(push) = entry.unacked.get_mut(entry.sent) {
             (push.sent_at, push.delivered) = (now, entry.delivered);
-            (entry.sent, entry.resent) = (entry.sent + 1, entry.resent + 1);
-            self.stats.push_resent += 1;
+            entry.sent += 1;
+            if !std::mem::take(&mut push.unsent) {
+                entry.resent += 1;
+                self.stats.push_resent += 1;
+            }
             let id = PushId { channel: entry.channel, seq: entry.acked + entry.sent as u64, round: entry.round };
             return Some((id, push.bytes.clone()));
         }
@@ -3437,7 +3442,7 @@ impl<A: Authorizer> RelayCore<A> {
         let body = wire::encode_push(entry.channel, seq, &push);
         let items = push.items.into_iter().map(|(key, epoch, _)| (key, epoch)).collect();
         let (sent_at, delivered) = (now, entry.delivered);
-        entry.unacked.push_back(Unacked { bytes: body.clone(), items, charges, sent_at, delivered });
+        entry.unacked.push_back(Unacked { bytes: body.clone(), items, charges, sent_at, delivered, unsent: false });
         (entry.inflight, entry.sent) = (entry.inflight + body.len(), entry.sent + 1);
         entry.waiting.get_or_insert(now);
         let id = PushId { channel: entry.channel, seq, round: entry.round };
@@ -3586,15 +3591,33 @@ impl<A: Authorizer> RelayCore<A> {
         }
     }
 
-    /// A call carrying push `id` to `peer` on `lane` failed, with the session it went on or before it went: every
-    /// unacknowledged push of the channel goes out again from the oldest, on the next [`next_push`](Self::next_push),
-    /// which a driver calls a tick later. A push's call has no deadline of its own, so a session that is only slow
-    /// fails none: what went on it arrives, in order, or the session ends. A failure of a push sent before the last
-    /// go-back changes nothing.
+    /// A call carrying push `id` to `peer` on `lane` failed with the session it went on: every unacknowledged push of
+    /// the channel goes out again from the oldest, on the next [`next_push`](Self::next_push), which a driver calls a
+    /// tick later. A push's call has no deadline of its own, so a session that is only slow fails none: what went on it
+    /// arrives, in order, or the session ends. A failure of a push sent before the last go-back changes nothing.
     pub fn push_failed(&mut self, peer: &PeerId, lane: Lane, id: PushId) {
         let Some(entry) = self.channel(peer, lane).filter(|c| c.channel == id.channel) else { return };
         if id.round == entry.round && id.seq > entry.acked {
             entry.go_back();
+        }
+    }
+
+    /// The call for push `id`, the last [`next_push`](Self::next_push) gave for `peer` on `lane`, never left: no
+    /// session admitted it (`Busy`, no room in the outbox within `request_timeout`, no route or session). That push
+    /// alone goes out again, on the next `next_push`, which a driver calls a tick later, and it does not count as
+    /// resent. The pushes before it are on their session, which may be up: sending them again would queue copies
+    /// behind them. Should that session fail, their own calls go back. A push already waiting to go again changes
+    /// nothing; any other is as [`push_failed`](Self::push_failed).
+    pub fn push_unsent(&mut self, peer: &PeerId, lane: Lane, id: PushId) {
+        let Some(entry) = self.channel(peer, lane).filter(|c| c.channel == id.channel) else { return };
+        let at = id.seq.checked_sub(entry.acked + 1).map(|i| i as usize).filter(|_| id.round == entry.round);
+        match at {
+            Some(at) if at + 1 == entry.sent => {
+                entry.sent = at;
+                entry.unacked[at].unsent = true;
+            }
+            Some(at) if at >= entry.sent => {}
+            _ => self.push_failed(peer, lane, id),
         }
     }
 

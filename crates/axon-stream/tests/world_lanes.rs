@@ -306,25 +306,35 @@ fn publish_bulk(
 /// sent every unacknowledged push again on the same session, behind the first copies: the leaf read under half the
 /// link's rate.
 fn slow_bulk(seed: u64) {
+    // The link carries about 480 records of 4 KiB in 10 s, and 250 are published: the backlog is gone in the third.
+    slow_bulk_on(seed, "slow_bulk", wan_timings, 200_000, 300);
+}
+
+/// As `slow_bulk`, at `bandwidth` bytes a second with `set` on top of the timings of `relay.rs`: the leaf reads at least
+/// `least` records in each 10 s of it, and no push goes twice.
+fn slow_bulk_on(seed: u64, name: &str, set: Set, bandwidth: u64, least: u64) {
     let fast = Wire { latency: Duration::from_millis(10), ..Wire::default() };
-    let mut w = world_with(seed, fast, wan_timings);
+    let mut w = world_with(seed, fast, set);
     let (dump, _) = collect(&mut w, bulk(), StartPosition::First);
     w.run_until("the leaf follows bulk", Duration::from_secs(10), |w| stream(w, "leaf").parent_of(&bulk()).is_some());
     let (stop, burst, published) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
     let publishing = publish_bulk(&mut w, &stop, &burst, &published);
     run(&mut w, 2000..3000);
 
-    w.log("the link to the leaf slows to 0.2 MB/s and 2 MiB are published");
-    w.wire("origin", "leaf", Wire { bandwidth: 200_000, ..fast });
+    w.log(format_args!("the link to the leaf slows to {bandwidth} B/s and 2 MiB are published"));
+    w.wire("origin", "leaf", Wire { bandwidth, ..fast });
     burst.set(true);
     let mut read = last(&dump);
     for tens in 1..=3 {
         w.run_for(Duration::from_secs(10));
         let now = last(&dump);
-        // The link carries about 480 records of 4 KiB in 10 s, and 250 are published: the backlog is gone in the third.
         let resent = stream(&w, "origin").stats().push_resent;
         println!("seed {seed}: the leaf read {read} to {now} in 10 s number {tens}, {resent} pushes sent again");
-        assert!(now >= read + 300, "seed {seed}: the leaf read {read} to {now} in the slow link's 10 s number {tens}");
+        assert_eq!(resent, 0, "seed {seed}: pushes went again on a live session by 10 s number {tens}");
+        assert!(
+            now >= read + least,
+            "seed {seed}: the leaf read {read} to {now} in the slow link's 10 s number {tens}"
+        );
         read = now;
     }
     w.wire("origin", "leaf", fast);
@@ -345,12 +355,34 @@ fn slow_bulk(seed: u64) {
         let down: Vec<_> = told.iter().filter(|e| e.kind == "lane_down").collect();
         assert!(down.is_empty(), "seed {seed}: {node} lost a session: {down:?}");
     }
-    println!("world digest slow_bulk seed {seed}: {:016x}", w.digest());
+    println!("world digest {name} seed {seed}: {:016x}", w.digest());
 }
 
 #[test]
 fn a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend() {
     check_seeds(seeds(0..4), slow_bulk).unwrap();
+}
+
+/// `wan_timings`, with Bulk's frames at Live's 1 MiB and its outbox at 1.19 MiB, a push and a fifth: a push waits to
+/// get into it while the one before drains, past `request_timeout` on a link this slow.
+fn small_outbox(cluster: &mut ClusterConfig, stream: &mut StreamNodeConfig) {
+    wan_timings(cluster, stream);
+    let bulk = &mut cluster.transport.lanes.bulk.limits;
+    (bulk.max_frame, bulk.outbound_bytes) = (1 << 20, 1_250_000);
+}
+
+/// As `slow_bulk` at 0.15 MB/s, with a Bulk outbox that holds about one push: a push the session does not admit within
+/// `request_timeout` never left, so it alone goes again, a tick later. It used to count as a failed call: the channel
+/// went back and sent again every push still queued on the session, which stayed up: 2 in the first 10 s on each of
+/// seeds 0 to 3.
+fn small_outbox_bulk(seed: u64) {
+    // The link carries about 360 records of 4 KiB in 10 s.
+    slow_bulk_on(seed, "small_outbox_bulk", small_outbox, 150_000, 220);
+}
+
+#[test]
+fn a_push_a_slow_session_does_not_admit_goes_again_alone() {
+    check_seeds(seeds(0..4), small_outbox_bulk).unwrap();
 }
 
 /// Both keys published at once, the origin feeding the leaf with a push task per lane. The leaf crashes: both tasks

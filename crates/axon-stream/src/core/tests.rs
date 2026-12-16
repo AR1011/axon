@@ -833,6 +833,55 @@ fn pushes_past_no_delay_rtt_go_again_in_order_after_a_lost_answer() {
     assert_eq!(origin.stats().hub.queued_records, 0);
 }
 
+/// A push no session admitted never left: it alone goes again, as the same push, and is not counted resent. The pushes
+/// before it are on a session that may be up, and go once. It used to count as a failed call, which sent them all again
+/// behind the copies still on that session.
+#[test]
+fn a_push_no_session_admitted_goes_again_alone() {
+    let (c, now) = (PeerId::new("c", 1), Instant::now());
+    let (mut origin, mut child, id) = without_delay(CoreConfig::default(), now);
+    let mut sent = Vec::new();
+    for n in 1..=3u8 {
+        origin.publish(&key(0), vec![Bytes::from(vec![n])]).expect("publishes");
+        sent.extend(origin.next_push("c", Lane::Live, now, Some(FAR)));
+    }
+    assert_eq!(sent.len(), 3, "three pushes in flight");
+    let inflight = |origin: &RelayCore| origin.channels().next().expect("a channel").2.inflight;
+    let held = inflight(&origin);
+    // The third was not admitted; told twice, as a driver that retried the call might.
+    origin.push_unsent(&c, Lane::Live, sent[2].0);
+    origin.push_unsent(&c, Lane::Live, sent[2].0);
+    assert_eq!(inflight(&origin), held, "still held for its next send");
+    let again = origin.next_push("c", Lane::Live, now, Some(FAR)).expect("the third goes again");
+    assert_eq!(again, sent[2], "the same id and bytes");
+    assert!(origin.next_push("c", Lane::Live, now, Some(FAR)).is_none(), "nothing else goes");
+    for (push, body) in sent[..2].iter().chain([&again]) {
+        let answer = hand(&mut child, body, now);
+        assert_eq!(answer, applied(push.seq));
+        origin.push_answered(&c, Lane::Live, *push, answer, now);
+    }
+    assert_eq!(records(&mut child, id), [1, 2, 3], "each once, in order");
+    assert_eq!((origin.stats().push_resent, child.stats().push_skipped[GAP]), (0, 0));
+    assert_eq!((inflight(&origin), origin.stats().hub.queued_records), (0, 0));
+
+    // A push before the last one sent did leave: as a failed call, every unacknowledged push goes again.
+    let mut sent = Vec::new();
+    for n in 4..=5u8 {
+        origin.publish(&key(0), vec![Bytes::from(vec![n])]).expect("publishes");
+        sent.extend(origin.next_push("c", Lane::Live, now, Some(FAR)));
+    }
+    origin.push_unsent(&c, Lane::Live, sent[0].0);
+    let mut again = Vec::new();
+    while let Some(push) = origin.next_push("c", Lane::Live, now, Some(FAR)) {
+        again.push(push);
+    }
+    assert_eq!(
+        again.iter().map(|(id, body)| (id.seq, body)).collect::<Vec<_>>(),
+        [(sent[0].0.seq, &sent[0].1), (sent[1].0.seq, &sent[1].1)]
+    );
+    assert_eq!(origin.stats().push_resent, 2);
+}
+
 #[test]
 fn a_default_subscriber_holds_the_pushes_of_a_round_trip_applied_back_to_back() {
     let (o, c, now, rtt) = (PeerId::new("o", 1), PeerId::new("c", 1), Instant::now(), Duration::from_millis(200));
