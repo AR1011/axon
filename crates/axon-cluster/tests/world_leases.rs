@@ -779,8 +779,10 @@ fn one_key(
 fn a_key_taken_while_none_is_held_is_renewed_on_the_next_tick() {
     check_seeds(seeds(0..16), |seed| {
         // A grace ten times the interval: a renewal a tick late costs no key, so the test sees the tick.
+        // Granted at its ask: a renewal sent at that same instant does not cover the key (`renew_ok` needs the grant
+        // before the send), so the first that does comes after it.
         let (granted, renewed, lost) = one_key(seed, RENEW * 10, Slow::default(), RENEW * 3);
-        let first = renewed.iter().find(|r| **r >= granted);
+        let first = renewed.iter().find(|r| **r > granted);
         assert!(
             first.is_some_and(|r| *r - granted <= RENEW),
             "seed {seed}: granted at {granted:?}, renewed at {renewed:?}"
