@@ -16,8 +16,10 @@
 //! reached the relay when the relay took the parent's `End(StreamClosed)` for the key, followed at least one `End` of
 //! the push (it refused fewer `Unavailable` than the `End`s it took but `Revoked`), and the key is left with no parent,
 //! no joining link and no position, or is no longer pulled, as only the relay's repull leaves it. An `End` it refused
-//! is counted, and leaves its parent or the joining link. The one gap: an `End(SlowConsumer)` that gives up a state the
-//! relay waited for is no refusal either, so beside one a refused close of a key with no parent or position passes.
+//! is counted, and leaves its parent or the joining link. Each `End` the relay applies drops or renumbers its link, so
+//! a push applies at most one per key, and the count is shared by the two keys. The one gap: an `End` of the other key
+//! that is no refusal, a close the relay took or an `End(SlowConsumer)` that gives up a state it waited for, lets a
+//! refused close pass of a key left with no parent, no joining link and no position.
 use std::time::{Duration, Instant};
 
 use axon::Lane;
@@ -106,8 +108,9 @@ fuzz_target!(|data: &[u8]| {
                     let answer = core.handle_push(&parent, lane, u128::from(which >> 6), channel, seq, push, now);
                     if let (PushAnswer::Applied { unwanted, .. }, Some(before)) = (answer, before) {
                         ends.retain(|(i, ..)| !unwanted.contains(&(*i as u16)));
-                        // In a push only an `End` the relay took and did not follow is refused `Unavailable`, and
-                        // every one but `Revoked` is: as many refusals as those, and it followed none.
+                        // In a push only an `End` the relay applied and did not follow is refused `Unavailable`, and
+                        // every one is but `Revoked` and an `End(SlowConsumer)` that gives up a state: fewer refusals
+                        // than the others, and it followed one or gave up a state (the gap above).
                         let refusable = ends.iter().filter(|(.., r)| *r != EndReason::Revoked).count() as u64;
                         ends.retain(|(.., r)| *r == EndReason::StreamClosed);
                         if !ends.is_empty() && unavailable(&core) - before < refusable {

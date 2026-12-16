@@ -294,7 +294,8 @@ position first in each seed is not pinned by reading; the fix below does not dep
   back to `First`, then to what is wanted: `fresh` and the position become one `Feed::first`, the start asked on
   top of `wanted_from`, which each such refusal moves on. A reopen of the same generation, from disk or after a
   move, then goes on with no reset. It also forgets the generation the relay took (`Feed::generation` goes to 0), so
-  an open in any generation, older too, is followed; each parked follower gets a `Ready` of it before its records.
+  an open in any generation, older too, is followed; each parked follower gets a `Ready` of it before its records,
+  but a `FollowAfter` one at another generation ends `ResetRequired(GenerationChanged)`.
 - The class, not the instance: the `stream_core` fuzz oracle (`fuzz/fuzz_targets/stream_core.rs`) checks that each
   follower's delivered positions are contiguous within a generation, that a generation change follows a `Ready`,
   and that a follower goes back a generation only to the first one a `Ready` shows it after a close reached the relay.
