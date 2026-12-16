@@ -105,9 +105,8 @@ open "generation g after position p", but it is `pub(crate)` and only disk resum
   `Compacted` policy (its state is not in the history source), and an `after` behind the position the node already
   relays in that generation (it would number those records again, against rule 2). An `after` in a generation older
   than the node relays, or than a follower on it holds, parked ones too, is refused `GenerationMismatch`, as is an
-  `open_stream` of one: its followers would move back a generation, and the caller sees the refusal. A relay does
-  not hold a closed key to it: after a close it follows the next open at any generation, older too, and its parked
-  followers get a `Ready` of it (`repull`, §3); only while its feed is live does it refuse a parent that is behind.
+  `open_stream` of one: its followers would move back a generation, and the caller sees the refusal. A relay
+  refuses a parent that is behind only while its feed is live; after a close it follows any generation (`repull`, §3).
 - The rule the guide gives becomes: a new origin keeps the generation only when it gives every position the same
   record. The application holds it with two rules, which [tla/OriginMove.tla](tla/OriginMove.tla) checks:
   1. publish a record only once the node that may take over holds it (publish after commit);

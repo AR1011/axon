@@ -40,8 +40,9 @@ struct Seen {
 }
 
 impl Seen {
-    /// The first generation a positioned `Ready` shows after a close is the newest from then, older or not.
-    fn shown_after_close(&mut self, generation: u64) {
+    /// A positioned `Ready` of `generation`. The first after a close is the newest from then, older or not.
+    fn ready(&mut self, generation: u64) {
+        self.announced = Some(generation);
         if std::mem::take(&mut self.closed) {
             self.newest = generation;
         }
@@ -108,15 +109,14 @@ fuzz_target!(|data: &[u8]| {
                         // In a push only an `End` the relay took and did not follow is refused `Unavailable`, and
                         // every one but `Revoked` is: as many refusals as those, and it followed none.
                         let refusable = ends.iter().filter(|(.., r)| *r != EndReason::Revoked).count() as u64;
-                        let (streams, _) = core.streams(usize::MAX, now);
-                        let repulled = |key: &StreamKey| {
-                            let named = |s: &&StreamInfo| (&*s.namespace, &*s.name) == (key.namespace(), key.name());
-                            let info = streams.iter().find(named);
-                            info.is_none_or(|s| (&s.parent, &s.joining, s.generation) == (&None, &None, None))
-                        };
-                        if unavailable(&core) - before < refusable {
-                            for (_, k, reason) in ends {
-                                closes[k] |= reason == EndReason::StreamClosed && repulled(&keys[k]);
+                        ends.retain(|(.., r)| *r == EndReason::StreamClosed);
+                        if !ends.is_empty() && unavailable(&core) - before < refusable {
+                            // Repulled: no parent, no joining link and no position, or no longer pulled.
+                            let bare = |s: &StreamInfo| (&s.parent, &s.joining, s.generation) == (&None, &None, None);
+                            let (streams, _) = core.streams(usize::MAX, now);
+                            for (_, k, _) in ends {
+                                let key = (keys[k].namespace(), keys[k].name());
+                                closes[k] |= streams.iter().find(|s| (&*s.namespace, &*s.name) == key).is_none_or(bare);
                             }
                         }
                     }
@@ -181,15 +181,13 @@ fuzz_target!(|data: &[u8]| {
                     StreamEvent::Ready { start: Some(start) } if s.from_first => {
                         assert_eq!(start.sequence, 0, "a First start began at {start:?}");
                         (s.from_first, s.last) = (false, Some((start.generation, 0)));
-                        s.announced = Some(start.generation);
-                        s.shown_after_close(start.generation);
+                        s.ready(start.generation);
                     }
                     StreamEvent::Ready { start: Some(start) } => {
                         if let Some((_, sequence)) = s.last.filter(|(g, _)| *g == start.generation) {
                             assert!(start.sequence <= sequence, "{key:?} moved past {sequence} to {start:?}");
                         }
-                        s.announced = Some(start.generation);
-                        s.shown_after_close(start.generation);
+                        s.ready(start.generation);
                     }
                     StreamEvent::Batch(batch) => {
                         s.closed = false;
