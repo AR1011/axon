@@ -552,10 +552,15 @@ past its deadline until `lose()` ran, so a starved renew loop showed epoch 1 aft
 so the released key of an eager kind waited for a caller, and `CrashLosesRequest`, `respawn` releasing
 before it asked, so a crash in between lost the request however it was retried, both before 71fe559, which
 holds the lease until the owner has admitted the request, asking the owner the view names again after each
-refusal for up to `operation_timeout`; the model's request follows the key with no such deadline, and outlives
-a crash of the owner that took it on, between its answer and its acquire, which the code's does not
-(`a_leave_cut_short_by_a_crash_loses_no_eager_key` in `tests/world_eager.rs` failed
-before it). Each is opened by `Open` in its config.
+refusal for up to `operation_timeout` (`a_leave_cut_short_by_a_crash_loses_no_eager_key` in
+`tests/world_eager.rs` failed before it). The model's request follows the key with no such deadline, and outlives a
+crash of the owner that took it on, between its answer and its acquire. For an eager kind the code's does too: once
+it has released the key, the old node keeps it due and asks the owner its view names again, as any eager restart does,
+until a try finds it running. Before, the owner's memory alone named the key once it had answered: its crash lost it,
+and so did a release that landed late or not at all, since the owner's own restart, refused `Held` by the old node it
+still reached, took the key as running there
+(`an_eager_key_handed_back_to_an_owner_that_does_not_take_it_runs_on_one_node` failed on each of its 16 seeds, both
+ways). Each is opened by `Open` in its config.
 
 **Simulation.** `paxos/sim.rs`, seeded like `seed/sim.rs`: the real cores under virtual time with
 per-node drift and clock offsets, drops, duplicates, slow links, partitions, crashes and restarts.

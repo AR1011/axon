@@ -910,9 +910,10 @@ async fn main() {
   once the start has a place there, then waits for the lease), the release of the lease, then the new actor's start.
   The old node keeps the lease until the new owner has answered, asking the owner its view names again after a
   refusal, for at most `operation_timeout`, so a move cut short by a crash leaves the key listed as the crashed
-  node's, and an eager kind's survivors start it as after any crash. A key of an eager kind that no owner took on
-  starts again from the old node, and one whose new owner answered and then could not start it (its lease did not
-  come within `operation_timeout`) starts again from the new owner, as after a lost lease (below). Without a lease
+  node's, and an eager kind's survivors start it as after any crash. After the release, the old node keeps a key of
+  an eager kind due and asks its owner again until it finds it running, so a key no owner took on, or whose new owner
+  answered and then did not start it (its lease came after `operation_timeout`, or it crashed), starts again, on the
+  owner or the next node its view names. Without a lease
   authority, a caller whose view already names the new owner can start the key there while the old actor still drains.
 - Three caps bound a node's keyed actors: `RuntimeConfig::max_actors` (65 536, every actor the node runs) and
   `ClusterConfig::max_spawned` (65 536, the actors other nodes asked it for), past which a start is refused

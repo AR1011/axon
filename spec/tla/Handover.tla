@@ -59,8 +59,8 @@
      "CrashLosesRequest"  before 71fe559, respawn released the lease (vacate) before it asked the owner: a crash in
                           between lost the request. Now the key stays listable (held_by) until the owner has taken
                           the request on (it answers once the start has its place) or respawn gave up. The model's
-                          request outlives a crash of the owner that took it on, which the code's does not: an owner
-                          that crashes between that answer and its acquire leaves an eager key to a caller.
+                          request outlives a crash of the owner that took it on, and for an eager kind the code's does
+                          too: after its release the old node keeps the key due until a try finds it running.
      "OrphanHold"         before 6e8a979, get_or_spawn gave up its acquire at operation_timeout while the round
                           went on: the proposer kept a key no one waited for, and the next start there was
                           answered from that hold with a fresh lease_grace fence.

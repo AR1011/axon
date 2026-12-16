@@ -1241,8 +1241,9 @@ impl Inner {
         (if leased { &self.sweeps } else { &self.unleased_sweeps }).load(SeqCst)
     }
 
-    /// Starts again, without a caller, the keys of eager kinds among `names` that ended here, or were taken on here and
-    /// did not start, while this node stays a member: no survivor would, since the acceptors may list them as nobody's.
+    /// Starts again, without a caller, the keys of eager kinds among `names` that ended here, were handed on from here,
+    /// or were taken on here and did not start, while this node stays a member: no survivor would, since the acceptors
+    /// may list them as nobody's. A key found running is done.
     fn restart_eager(self: &Arc<Self>, names: impl IntoIterator<Item = String>) {
         self.due(names, self.local_node(), true);
     }
@@ -2114,10 +2115,10 @@ impl Inner {
             counter.fetch_add(1, Relaxed);
         }
         self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
-        // No node took it: it waits for a caller, or starts again from here if its kind is eager.
-        if !moved {
-            self.restart_eager([subject]);
-        }
+        // An eager key stays due here until a try finds it running, taken or not: once released, only the owner's
+        // memory names it, which its crash loses, and its start gives up on a release that lands after it stopped
+        // waiting. A lazy key no node took waits for a caller.
+        self.restart_eager([subject]);
     }
 
     /// Make-before-break migration for unleased kinds configured with [`HandoffMode::WarmBeforeCutover`].

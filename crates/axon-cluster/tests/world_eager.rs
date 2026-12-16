@@ -1,9 +1,10 @@
 //! An eager kind in the World: the node holding its keys crashes, is partitioned off, pauses or restarts, and every key
 //! it held runs again with nobody calling it, on a survivor or on itself once back, while the keys of a lazy kind wait
 //! for a caller; a leave cut short by a crash loses none, a key fenced on a node that stays a member starts again, and
-//! so does a key handed back to a node whose start then fails, and one lost just before its node leaves. A holder no
-//! node saw go has its keys run again by a node that asks which leases lapsed, a question the authority does not answer
-//! ends, and each restart of a key is recorded once, by the node whose request started it, whatever listed it.
+//! so does a key handed back to a node whose start then fails, gives up before the old node's release lands, or crashes
+//! before its acquire, and one lost just before its node leaves. A holder no node saw go has its keys run again by a
+//! node that asks which leases lapsed, a question the authority does not answer ends, and each restart of a key is
+//! recorded once, by the node whose request started it, whatever listed it.
 //! Tickers write a ledger fenced by the lease epoch every 100 ms, so two holders of one key show as a stale write.
 mod accounts;
 
@@ -11,8 +12,8 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use accounts::{
-    Ledger, NODES, Node, five_tickers, hosted_on, hosts, leave, lists, no_stale_write, running, start_ticker, tickers,
-    tickers_in_memory, told,
+    Ledger, NODES, Node, five_tickers, hosted_on, hosts, leave, lists, no_stale_write, placed_on, running,
+    start_ticker, tickers, tickers_in_memory, told,
 };
 use axon_testkit::world::{Crash, Wire, World, WorldConfig};
 use axon_testkit::{check_seeds, seeds};
@@ -274,6 +275,87 @@ fn an_eager_key_handed_back_to_a_node_whose_start_then_fails_starts_again() {
         running(&mut w, &ledger, &eager, seed);
         no_stale_write(&w, &ledger, seed);
         println!("world digest eager-handback seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
+/// Whether `from`'s timeline says it handed each of `keys` to `to`.
+fn handed(w: &mut World<Node>, from: &str, to: &str, keys: &[(String, Option<u64>)]) -> bool {
+    let told = told(w, from);
+    let to = format!("to {to}");
+    keys.iter().all(|(key, _)| {
+        told.iter().any(|(kind, k, detail)| *kind == "handed_off" && k == key && detail.starts_with(&to))
+    })
+}
+
+/// d hands e, their owner, the keys it started while e was cut off, and e answers but does not take their leases: d's
+/// releases land only after e has stopped waiting for them, d reachable from e all the while, or e crashes before its
+/// acquires are granted and comes back at once. Every key runs on one node after, and again after a cold restart.
+#[test]
+fn an_eager_key_handed_back_to_an_owner_that_does_not_take_it_runs_on_one_node() {
+    check_seeds(seeds(0..16), |seed| {
+        // Longer than d's renewals are cut off below, so d keeps the keys it does not hand back.
+        let lease = Duration::from_secs(20);
+        let (mut w, ledger) = five_tickers(WorldConfig { seed, ..WorldConfig::default() }, lease);
+        // Past the sweep of lapsed leases each node's start arms, which would start a key whose lease lapsed: it asks
+        // for a minute and a lease after the acceptors first answer, a lease after their own start.
+        w.run_for(lease * 2 + Duration::from_secs(70));
+        w.partition(&["e"], &["a", "b", "c", "d"]);
+        w.run_until("d sees e cut off", Duration::from_secs(30), |w| !lists(w, "d", "e", "eager"));
+        let started = start_from(&mut w, "d", "eager");
+        w.heal();
+        w.run_until("d lists e again", Duration::from_secs(30), |w| lists(w, "d", "e", "eager"));
+        let home: Vec<_> = on(&started, "d")
+            .into_iter()
+            .filter(|(name, _)| {
+                let (kind, key) = name.split_once('/').expect("kind/key");
+                placed_on(&mut w, "d", kind, key).as_deref() == Some("e")
+            })
+            .collect();
+        assert!(!home.is_empty(), "seed {seed}: no key placed on e: {started:?}");
+        let acceptors = ["a", "b", "c"];
+        let late = seed.is_multiple_of(2);
+        w.cut(&[if late { "d" } else { "e" }], &acceptors);
+        let until = w.now() + Duration::from_secs(15);
+        while !handed(&mut w, "d", "e", &home) {
+            assert!(w.now() < until, "seed {seed}: d never handed {home:?} to e\n{}", w.trace_tail(40));
+            w.run_for(Duration::from_millis(50));
+        }
+        if late {
+            // Past e's patience with the hand-off (`operation_timeout`, 3 s here) and its first try after.
+            w.run_for(Duration::from_secs(4));
+            w.heal();
+        } else {
+            w.crash("e", Crash::Process);
+            w.heal();
+            w.restart("e");
+        }
+        let how = if late { "d's releases held 4 s" } else { "e crashed after answering" };
+        w.log(format!("{how}, d handed back {home:?}"));
+        w.run_until("every key handed back runs on e", lease + Duration::from_secs(20), |w| {
+            home.iter().all(|(key, epoch)| ledger.epoch(key) > *epoch && hosts(w, "e", key, ledger.epoch(key)))
+        });
+        let one_node = |w: &mut World<Node>, why: &str| {
+            let keys: Vec<_> = all(&started).into_iter().map(|(key, _)| (key.clone(), ledger.epoch(&key))).collect();
+            running(w, &ledger, &keys, seed);
+            for (key, _) in &keys {
+                let on = hosted_on(w, key);
+                assert_eq!(on.len(), 1, "seed {seed}: {why}: {key} runs on {on:?}\n{}", w.trace_tail(40));
+            }
+            no_stale_write(w, &ledger, seed);
+            keys
+        };
+        let keys = one_node(&mut w, how);
+        let five = ["a", "b", "c", "d", "e"];
+        five.iter().for_each(|n| w.crash(n, Crash::Machine));
+        five.iter().for_each(|n| w.restart(n));
+        w.log(format!("cold restart, the keys {keys:?}"));
+        // The acceptors wait out a lease, then each node restarts what it held.
+        w.run_until("every key runs again after a cold restart", lease * 2 + Duration::from_secs(20), |_| {
+            newer(&ledger, &keys)
+        });
+        one_node(&mut w, "after a cold restart");
+        println!("world digest eager-handback-untaken seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }
