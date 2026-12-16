@@ -1,0 +1,38 @@
+# Changelog
+
+Every axon crate has the same version. Before 0.3, a minor version may break the API.
+
+## 0.2.0
+
+### Breaking changes
+
+- `Cluster::start_request_to` takes one more argument, `due: Option<Duration>`: when the answer is due after the
+  session admits the request. `None` means no deadline: the call ends with its answer, the loss of its session, or a
+  drop of the `PendingReply`. To keep the old behaviour, pass `Some(cluster.request_timeout())`. `request_to` is
+  unchanged.
+- `RelayCore::push_failed` no longer takes `now`.
+
+### Behaviour changes
+
+- A stream push's call has no deadline. On a session that is up, a push arrives in order however slow the session is,
+  so it is never sent again there. A child that applies no push for `downstream_expiry` while one waits is dropped, as
+  before, and asks again.
+- A node's first lease is renewed on the renew loop's next tick. A grant that answers late is renewed early: at its
+  deadline less one renew interval, when the next tick would come later.
+- A node that stays a member keeps a handed-off key of an eager kind due until it finds the key running, held by a
+  node it reaches, or its patience ends. Before, it forgot the key once the new owner answered.
+- The WAN recipe in the cluster guide ([spec/wan.md](spec/wan.md) section 9) now holds up to a 250 ms worst link:
+  `PaxosConfig::lease` is 11 s (was 10 s) and `operation_timeout` 8 s (was 7 s).
+
+### Bug fixes
+
+- A Bulk push on a slow session that stayed up timed out after `request_timeout`, and the parent sent its whole
+  window again behind the copies still queued. The child then read under half the link's rate.
+- A node that held no lease and then took one renewed it one tick late. A grant that took more than half a renew
+  interval could then lose every key the node held, with no fault.
+- A grant that answered later than the grace less an interval and a renewal's answer lost its key, with no fault.
+- A grant at the same instant as a renewal made the renew loop renew again at once, without end, on a paused clock.
+- An eager key handed to an owner that crashed before its start, or that gave up before the old node's release
+  landed, was lost.
+- When a child was dropped and asked again before its push task saw the drop, the calls of its old channel held
+  their call slots until the new channel sent its first push.

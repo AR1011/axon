@@ -125,11 +125,12 @@ The figures use data from the spec and `spec/faults.md`. To draw them again, run
 Rust 1.99 or newer. `ActorSystem` and everything above it run on tokio.
 
 The name `axon` is taken on crates.io, so the main crate is `axon-actors`; its library is still `axon`. Use the same
-version for every axon crate:
+version for every axon crate. What each version changed, and what an upgrade must change, is in
+[CHANGELOG.md](CHANGELOG.md).
 
 ```toml
-axon-actors = "0.1"
-axon-cluster = { version = "0.1", features = ["consul"] }
+axon-actors = "0.2"
+axon-cluster = { version = "0.2", features = ["consul"] }
 ```
 
 

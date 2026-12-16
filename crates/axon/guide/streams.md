@@ -9,7 +9,7 @@ One node publishes, another subscribes. This program is compiled and run by `car
 
 ```toml
 [dependencies]
-axon-stream = { version = "0.1", features = ["cluster"] }
+axon-stream = { version = "0.2", features = ["cluster"] }
 ```
 
 ```rust

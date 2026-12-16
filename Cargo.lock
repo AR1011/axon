@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "axon-actors"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "core_affinity",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "axon-cluster"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axon-actors",
  "axon-net",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "axon-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "axon-actors",
@@ -158,7 +158,7 @@ dependencies = [
 
 [[package]]
 name = "axon-obs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "axon-actors",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "axon-repl"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axon-actors",
  "axon-cluster",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "axon-stream"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axon-actors",
  "axon-cluster",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "axon-testkit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axon-actors",
  "axon-cluster",
