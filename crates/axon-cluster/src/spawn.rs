@@ -2115,9 +2115,10 @@ impl Inner {
             counter.fetch_add(1, Relaxed);
         }
         self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
-        // An eager key stays due here until a try finds it running, taken or not: once released, only the owner's
-        // memory names it, which its crash loses, and its start gives up on a release that lands after it stopped
-        // waiting. A lazy key no node took waits for a caller.
+        // An eager key stays due here, taken or not, until `restart_due` finds it running or held by a node it
+        // reaches, or gives up: once released, only the owner's memory names it, which its crash loses, and its
+        // start gives up on a release that lands after it stopped waiting. A lazy key no node took waits for a
+        // caller.
         self.restart_eager([subject]);
     }
 

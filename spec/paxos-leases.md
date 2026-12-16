@@ -554,9 +554,12 @@ before it asked, so a crash in between lost the request however it was retried, 
 holds the lease until the owner has admitted the request, asking the owner the view names again after each
 refusal for up to `operation_timeout` (`a_leave_cut_short_by_a_crash_loses_no_eager_key` in
 `tests/world_eager.rs` failed before it). The model's request follows the key with no such deadline, and outlives a
-crash of the owner that took it on, between its answer and its acquire. For an eager kind the code's does too: once
-it has released the key, the old node keeps it due and asks the owner its view names again, as any eager restart does,
-until a try finds it running. Before, the owner's memory alone named the key once it had answered: its crash lost it,
+crash of the owner that took it on, between its answer and its acquire. For an eager kind on a node that stays a
+member the code's does too: once it has released the key, the old node keeps it due and asks the owner its view names
+again, as any eager restart does, until it finds the key running or held by a node it reaches, or its patience runs
+out. A leaving node does not yet: its `restart_due` drops the key once the owner answers, or on any reply other than
+`Later`, so a crash of that owner before its start still loses the key. This gap is open, and it is the case the
+model's hand-off covers. Before, the owner's memory alone named the key once it had answered: its crash lost it,
 and so did a release that landed late or not at all, since the owner's own restart, refused `Held` by the old node it
 still reached, took the key as running there
 (`an_eager_key_handed_back_to_an_owner_that_does_not_take_it_runs_on_one_node` failed on each of its 16 seeds, both
