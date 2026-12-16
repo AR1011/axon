@@ -25,6 +25,8 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
   last renewal sent: late grants that keep coming share one early renewal each quarter interval.
 - A node that stays a member keeps a handed-off key of an eager kind due until it finds the key running, held by a
   node it reaches, or its patience ends. Before, it forgot the key once the new owner answered.
+- A leaving node hands each eager key on a second time after its release, so a leave waits one more round trip per
+  eager key. When the owner's start stopped waiting before the release landed, that second hand-off starts the key.
 - The WAN recipe in the cluster guide ([spec/wan.md](spec/wan.md) section 9) now holds up to a 250 ms worst link:
   `PaxosConfig::lease` is 11 s (was 10 s) and `operation_timeout` 8 s (was 7 s).
 

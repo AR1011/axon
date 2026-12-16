@@ -412,10 +412,13 @@ just when they are slow. So an early renewal goes at least a quarter interval af
 early, and covers every grant before it: at most four a second at a 1 s interval, and the ticks. The cost is to a grant
 that lands while no renewal is out but one went less than a quarter interval before: it must now take less than the
 grace less a renewal's answer and a quarter interval, 9.35 - 1.72 - 0.935 = 6.70 s across regions and 5.02 - 1 - 0.50
-= 3.52 s at the shipped timings, under a round, where before it was 7.63 s and 4.02 s. The worst case does not move. A
-grant that lands while a renewal is out waits for it to answer, at least a quarter interval after it went (a quarter
-interval, 0.935 s and 0.50 s, is under the slowest answer, 1.72 s and 1 s), so that grant still must take less than the
-grace less two answers, 5.91 s and 3.02 s.
+= 3.52 s at the shipped timings, under a round, where before it was 7.63 s and 4.02 s. The worst case does not move
+while a quarter interval is under the slowest renewal answer, as it is at both timings here. A grant that lands while a
+renewal is out waits for it to answer, at least a quarter interval after it went (a quarter interval, 0.935 s and
+0.50 s, is under the slowest answer, 1.72 s and 1 s), so that grant still must take less than the grace less two
+answers, 5.91 s and 3.02 s. At a long interval with fast answers the quarter interval is the larger term, and the worst
+case becomes the grace less one answer and a quarter interval: at a 4 s interval with 0.5 s answers, the grace less
+1.5 s, where before it was the grace less 1 s.
 `late_grants_that_keep_coming_are_renewed_a_quarter_interval_apart` in `tests/world_leases.rs` (30 grants 100 ms
 apart, each 1.9 s late at a 2.5 s grace, renewals answered in 50 ms) saw 32 renewals in the 2.9 s of grants on every
 seed before, and 13 after, under its bound of 15; no key is lost.
