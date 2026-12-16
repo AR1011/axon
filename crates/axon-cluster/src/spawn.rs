@@ -2798,7 +2798,8 @@ impl Inner {
                 (a, b) => a.or(b),
             };
             let renew = tokio::select! {
-                _ = tick.tick() => first.is_some(),
+                // Read again: a key taken while the loop waited, with nothing held before, is renewed on this tick.
+                _ = tick.tick() => self.leases.min_until().is_some(),
                 _ = sleep_until(wake_at.unwrap_or_else(Instant::now)), if wake_at.is_some() => false,
                 _ = self.lease_wake.notified() => false,
             };

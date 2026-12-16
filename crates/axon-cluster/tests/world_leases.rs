@@ -2,7 +2,7 @@
 //! owners paused past their leases, an owner that restarts inside its own lease, a grant that arrives after its start
 //! gave up, a holder suspended past its lease, reads of a restarted acceptor's warm-up from the test's thread, and a
 //! lease watch across an acceptor's restart.
-//! Then near links, and kinds that are leased beside kinds that are not.
+//! Then near links, kinds that are leased beside kinds that are not, and the first renewal of a node's first lease.
 //! Keyed accounts write to a ledger fenced by the lease epoch, and a client keeps depositing throughout; tickers write
 //! it on their own.
 mod accounts;
@@ -18,9 +18,9 @@ use accounts::{
 };
 use axon::{Actor, ActorSystem, Context};
 use axon_cluster::{
-    ActorProtocol, CallError, Cluster, ClusterConfig, ClusterError, LeaseSnapshot, MemoryDiscovery, Near,
-    OwnershipAuthority, PaxosConfig, PaxosLeases, Placement, Rejection, Reply, SpawnContext, SpawnRefusal,
-    WireProtocol,
+    ActorProtocol, BoxFuture, CallError, Cluster, ClusterConfig, ClusterError, LeaseSnapshot, MemoryAuthority,
+    MemoryDiscovery, MemoryLeases, Near, OwnershipAuthority, OwnershipError, PaxosConfig, PaxosLeases, Placement,
+    Rejection, Reply, SpawnContext, SpawnRefusal, WireProtocol,
 };
 use axon_net::{LinkTimings, SharedSecret};
 use axon_testkit::world::{Crash, Host, Wire, World, WorldConfig};
@@ -667,6 +667,95 @@ fn fenced_lease_metadata_survives_failover_and_rejects_paused_stale_holder() {
         let release_a = w.spawn_on("a", move |_| async move { guard_a.release().await.unwrap() });
         w.join(release_a).unwrap();
         println!("world digest fenced_lease_meta seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
+/// When the cluster asked for each grant and each renewal, on the node's clock.
+#[derive(Default)]
+struct Asked {
+    granted: Vec<tokio::time::Instant>,
+    renewed: Vec<tokio::time::Instant>,
+}
+
+struct Timed {
+    leases: MemoryAuthority,
+    asked: Arc<parking_lot::Mutex<Asked>>,
+}
+
+impl OwnershipAuthority for Timed {
+    fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        self.asked.lock().granted.push(tokio::time::Instant::now());
+        self.leases.acquire(key)
+    }
+
+    fn renew(&self) -> BoxFuture<'_, Result<Vec<(String, OwnershipError)>, OwnershipError>> {
+        self.asked.lock().renewed.push(tokio::time::Instant::now());
+        self.leases.renew()
+    }
+
+    fn release(&self, key: &str, epoch: u64) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        self.leases.release(key, epoch)
+    }
+}
+
+#[derive(Clone)]
+struct Renewing {
+    cluster: Cluster,
+    asked: Arc<parking_lot::Mutex<Asked>>,
+    _system: ActorSystem,
+}
+
+/// Well inside the 10 s grace below, so only the renew loop decides when a renewal goes out.
+const RENEW: Duration = Duration::from_secs(1);
+
+async fn renewing(host: Host) -> Renewing {
+    let transport = host.transport(SharedSecret::new("at-least-16-bytes-long").unwrap());
+    let system = ActorSystem::builder().runtime(host.runtime()).build().unwrap();
+    let mut cfg = ClusterConfig::new(host.addr(), transport, MemoryDiscovery::new());
+    let asked = Arc::new(parking_lot::Mutex::new(Asked::default()));
+    cfg.ownership = Some(Arc::new(Timed { leases: MemoryLeases::new().authority(), asked: asked.clone() }));
+    // A renewal a second, and a grace ten times that: a renewal a tick late costs no key, so the test sees the tick.
+    cfg.lease_renew_interval = Some(RENEW);
+    cfg.lease_grace = Some(Duration::from_secs(10));
+    let cluster = Cluster::start(&system, cfg).await.unwrap();
+    cluster.kind::<Idle>("leased").register(|_: &SpawnContext, _: Bytes| Ok(Still)).await.unwrap();
+    Renewing { cluster, asked, _system: system }
+}
+
+/// A node that holds no lease waits for its renew loop's next tick. A key it takes meanwhile is renewed on that tick,
+/// within one renew interval of its grant. Before the fix the tick went by what the loop had read before it waited,
+/// nothing held, and the first renewal came one tick later, between one and two intervals after the grant. A lease's
+/// deadline is `lease_grace` from its ask, 2.5 intervals, so a grant that took more than half an interval could lose
+/// every key at that deadline: across regions at an 11 s lease, a node whose first grants took 2 s lost them all.
+#[test]
+fn a_key_taken_while_none_is_held_is_renewed_on_the_next_tick() {
+    check_seeds(seeds(0..16), |seed| {
+        let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
+        w.add("a", renewing);
+        w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
+        // At a point of the loop's interval that each seed picks.
+        let wait = w.pick(0..1000);
+        w.run_for(Duration::from_millis(wait));
+        let start = w.block_on("a", |n| async move {
+            n.cluster.get_or_spawn::<Idle>("leased", "k", Bytes::new(), &Placement::default()).await.map(|_| ())
+        });
+        assert!(matches!(start, Ok(Ok(()))), "seed {seed}: {start:?}");
+        w.run_for(RENEW * 3);
+        let (granted, renewed) = w
+            .read("a", |n| {
+                let asked = n.asked.lock();
+                (asked.granted.clone(), asked.renewed.clone())
+            })
+            .unwrap();
+        let [granted] = granted[..] else { panic!("seed {seed}: one grant, not {granted:?}") };
+        let first = renewed.iter().find(|r| **r >= granted);
+        assert!(
+            first.is_some_and(|r| *r - granted <= RENEW),
+            "seed {seed}: granted at {granted:?}, renewed at {renewed:?}"
+        );
+        assert_eq!(w.read("a", |n| n.cluster.stats().leases_lost), Some(0), "seed {seed}");
+        println!("world digest first_renewal seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }

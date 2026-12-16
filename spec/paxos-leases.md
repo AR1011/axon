@@ -384,6 +384,15 @@ Fixed for every authority: the loop takes the time before sending a renew, and s
 `a_renewal_that_hangs_stops_strictly_owned_actors_when_the_grace_is_spent` in `tests/cluster/leases.rs`
 failed before the fix (the actor ran 5.03 s past a 400 ms grace) and passes after it.
 
+A node that held no lease skipped the first tick after it took one. The loop read what it held before it waited for
+the tick, and a keyed lease does not wake it, so the tick found nothing to renew and the first renewal came one tick
+later, between one and two intervals after the grant. A lease stops `lease_grace` after its ask, 2.5 intervals, so a
+grant that took more than half an interval could lose every key the node held. Across regions at an 11 s lease, a
+node whose first grants took 2 s lost them all at 9.35 s with no fault (`world_wan.rs` quiet seeds 5 and 23). Fixed:
+the loop reads what it holds again when the tick fires.
+`a_key_taken_while_none_is_held_is_renewed_on_the_next_tick` in `tests/world_leases.rs` failed on every seed before
+the fix (on seed 5 the first renewal came 1.94 s after the grant, at a 1 s interval) and passes after it.
+
 ### 5.2 One key fails alone
 
 `renew` answers `Ok` with the keys it could not extend, each with why; an error is the answer for
