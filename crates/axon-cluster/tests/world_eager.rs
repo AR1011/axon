@@ -195,6 +195,42 @@ fn a_leave_cut_short_by_a_crash_loses_no_eager_key() {
     .unwrap();
 }
 
+/// A clean leave hands each eager key it holds to its owner once, and the key runs there. The leave waits for its
+/// hand-offs, so each one more is a round trip more per key. `respawn` kept every eager key due after its hand-off, and
+/// on a leaving node `restart_due` then handed it to the owner again and dropped it on the answer, which the first
+/// hand-off had already had: two `handed_off` per key.
+#[test]
+fn a_leave_hands_each_eager_key_on_once() {
+    check_seeds(seeds(0..16), |seed| {
+        let (mut w, ledger) = tickers(WorldConfig { seed, ..WorldConfig::default() }, lease_for(seed));
+        let eager = start(&mut w, "eager");
+        w.run_for(Duration::from_secs(1));
+        let (leaver, _) = busiest(&eager);
+        let eager = on(&eager, leaver);
+        w.log(format!("{leaver} leaves, holding {eager:?}"));
+        let leaving = leave(&mut w, leaver);
+        w.join(leaving).unwrap();
+        w.run_until("every eager key the leaver held runs again", Duration::from_secs(10), |_| newer(&ledger, &eager));
+        running(&mut w, &ledger, &eager, seed);
+        let told = w.read(leaver, |n| n.cluster.events().since(0, usize::MAX)).unwrap();
+        for (key, _) in &eager {
+            let handed: Vec<_> = (told.iter())
+                .filter(|e| e.subject == *key && e.kind.starts_with("hand"))
+                .map(|e| format!("{} {}", e.kind, e.detail))
+                .collect();
+            assert!(
+                handed.len() == 1 && handed[0].starts_with("handed_off"),
+                "seed {seed}: {key} left {leaver} as {handed:?}"
+            );
+        }
+        let stats = w.read(leaver, |n| n.cluster.stats()).unwrap();
+        assert_eq!((stats.handoffs, stats.handoffs_failed), (eager.len() as u64, 0), "seed {seed}");
+        no_stale_write(&w, &ledger, seed);
+        println!("world digest eager-leave-once seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
 #[test]
 fn an_eager_key_fenced_on_a_node_that_stays_a_member_starts_again() {
     fenced_on_a_member("eager-fenced", false);

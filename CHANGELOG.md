@@ -23,7 +23,10 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
 - A node's first lease is renewed on the renew loop's next tick. A grant that answers late is renewed early: at its
   deadline less one renew interval, when the next tick would come later.
 - A node that stays a member keeps a handed-off key of an eager kind due until it finds the key running, held by a
-  node it reaches, or its patience ends. Before, it forgot the key once the new owner answered.
+  node it reaches, or its patience ends. Before, it forgot the key once the new owner answered. A leaving node keeps
+  such a key due only if no owner took it.
+- A leaving node that hands an eager key on again after its release records `handed_off` or `handoff_failed`, with no
+  epoch, and counts it in `handoffs` or `handoffs_failed`.
 - The WAN recipe in the cluster guide ([spec/wan.md](spec/wan.md) section 9) now holds up to a 250 ms worst link:
   `PaxosConfig::lease` is 11 s (was 10 s) and `operation_timeout` 8 s (was 7 s).
 
@@ -39,5 +42,6 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
 - A grant at the same instant as a renewal made the renew loop renew again at once, without end, on a paused clock.
 - An eager key handed to an owner that crashed before its start, or that gave up before the old node's release
   landed, was lost.
+- A leave handed each eager key to its owner twice, and waited a round trip more per key for the second.
 - When a child was dropped and asked again before its push task saw the drop, the calls of its old channel held
   their call slots until the new channel sent its first push.

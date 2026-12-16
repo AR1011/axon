@@ -582,7 +582,10 @@ member the code's does too: once it has released the key, the old node keeps it 
 again, as any eager restart does, until it finds the key running or held by a node it reaches, or its patience runs
 out. A leaving node does not yet: its `restart_due` drops the key once the owner answers, or on any reply other than
 `Later`, so a crash of that owner before its start still loses the key. This gap is open, and it is the case the
-model's hand-off covers. Before, the owner's memory alone named the key once it had answered: its crash lost it,
+model's hand-off covers. So a leaving node keeps a key due after `respawn` only when no owner took it: for one the
+owner took, `restart_due` could only hand it on again and drop it on the answer, a round trip more per eager key that
+the leave waited for (`a_leave_hands_each_eager_key_on_once` in `tests/world_eager.rs` saw two `handed_off` per key
+on each of its 16 seeds before, one after). Before, the owner's memory alone named the key once it had answered: its crash lost it,
 and so did a release that landed late or not at all, since the owner's own restart, refused `Held` by the old node it
 still reached, took the key as running there
 (`an_eager_key_handed_back_to_an_owner_that_does_not_take_it_runs_on_one_node` failed on each of its 16 seeds, both
