@@ -719,6 +719,147 @@ async fn abrupt_primary_crash_failover_preserves_committed_prefix() {
     }
 }
 
+/// A request to a replica's peer endpoint as the crate's wire lays it out, from a member that is not in the group.
+async fn send_as_member(from: &Cluster, to: &str, group: &str, body: Vec<u8>) {
+    const PROTOCOL: u64 = 0x4158_4f4e_5245_504c;
+    let endpoint = format!("axon-repl/{group}/peer");
+    let call = from.request(to, &endpoint, PROTOCOL, 1, Bytes::from(body));
+    let _ = tokio::time::timeout(Duration::from_secs(2), call).await;
+}
+
+fn vote_body(epoch: u64, candidate_id: u32) -> Vec<u8> {
+    let mut b = vec![2];
+    b.extend_from_slice(&epoch.to_le_bytes());
+    b.extend_from_slice(&candidate_id.to_le_bytes());
+    b.extend_from_slice(&1u64.to_le_bytes());
+    b.extend_from_slice(&u64::MAX.to_le_bytes());
+    b.extend_from_slice(&u64::MAX.to_le_bytes());
+    b
+}
+
+fn append_body(epoch: u64, primary_id: u32, prev: (u64, u64), leader_commit: u64, payload: &[u8]) -> Vec<u8> {
+    let mut b = vec![3];
+    b.extend_from_slice(&epoch.to_le_bytes());
+    b.extend_from_slice(&primary_id.to_le_bytes());
+    for v in [1u64, prev.0, prev.1, leader_commit] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(prev.0 + 1).to_le_bytes());
+    b.extend_from_slice(&epoch.to_le_bytes());
+    b.push(0);
+    b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    b.extend_from_slice(payload);
+    b
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_outside_the_group_neither_appends_to_a_follower_nor_fences_the_group() {
+    let (_disc, mut nodes) = start_cluster_nodes(&["a1", "a2", "a3", "x4"], Duration::from_secs(2)).await;
+    let outsider = nodes.pop().unwrap();
+    let voters = make_voters(&nodes);
+    let apps = [LogApp::default(), LogApp::default(), LogApp::default()];
+    let mut groups = Vec::new();
+    for (n, app) in nodes.iter().zip(&apps) {
+        let cfg = test_repl_cfg("outside", n.node_id, 1, Some(voters.clone()));
+        let leases = n.cluster.leases().unwrap();
+        groups
+            .push(ReplGroup::start(&n.cluster, &leases, Arc::new(MemoryFiles::new()), cfg, app.clone()).await.unwrap());
+    }
+    let (p, epoch) = wait_for_primary(&groups).await;
+    let last = groups[p].propose(epoch, Bytes::from_static(b"honest-1")).await.unwrap().seq;
+    for g in &groups {
+        wait_commit(g, last).await;
+    }
+
+    // As a primary of a far later epoch, under an id that is no voter's, with an entry right after the follower's log
+    // and committed by it; then votes at the largest epoch for that id, three to each voter.
+    let follower = (p + 1) % 3;
+    let forged = append_body(epoch + 1_000_000_000, 99, (last, epoch), last + 1, b"not-proposed");
+    send_as_member(&outsider.cluster, &nodes[follower].name, "outside", forged).await;
+    for _ in 0..3 {
+        for n in &nodes {
+            send_as_member(&outsider.cluster, &n.name, "outside", vote_body(u64::MAX, 99)).await;
+        }
+    }
+
+    for g in &groups {
+        assert!(g.current_epoch() < epoch + 1_000_000_000, "node {} took a forged epoch", g.node_id());
+    }
+    let (p, epoch) = wait_for_primary(&groups).await;
+    let last = groups[p].propose(epoch, Bytes::from_static(b"honest-2")).await.unwrap().seq;
+    for g in &groups {
+        wait_commit(g, last).await;
+    }
+    let payloads = |app: &LogApp| app.snapshot().into_iter().map(|(_, _, b)| b).collect::<Vec<_>>();
+    for app in &apps {
+        assert_eq!(payloads(app), [Bytes::from_static(b"honest-1"), Bytes::from_static(b"honest-2")]);
+    }
+    for g in groups {
+        let _ = g.leave().await;
+    }
+}
+
+/// A WAL whose stored hard state holds `epoch`, voted for a node that is no voter, as a replica could have written
+/// before epochs were bounded by the lease.
+async fn wal_at_epoch(group: &str, epoch: u64) -> Arc<dyn Files> {
+    let files = Arc::new(MemoryFiles::new());
+    let log_cfg = LogConfig {
+        name: format!("repl-{group}"),
+        segment_bytes: 16 << 20,
+        fill_ahead: 64 << 10,
+        max_record: 2 << 20,
+        max_write_bytes: 4 << 20,
+        max_unwritten_bytes: 16 << 20,
+        max_bytes: 1 << 30,
+        max_keys: 64,
+        ..LogConfig::default()
+    };
+    let mut log = Log::open(files.clone(), log_cfg).await.unwrap();
+    // Hard state layout: [version 1][current_epoch][has vote][voted_for: u32][incarnation][snapshot_seq][epoch].
+    let mut hard = vec![1];
+    hard.extend_from_slice(&epoch.to_le_bytes());
+    hard.push(1);
+    hard.extend_from_slice(&99u32.to_le_bytes());
+    for v in [1u64, 0, 0] {
+        hard.extend_from_slice(&v.to_le_bytes());
+    }
+    log.put_meta(b"repl:meta", Bytes::from(hard)).unwrap();
+    while let Some(w) = log.take_write(1) {
+        let res = w.await;
+        log.written(res);
+    }
+    files
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voters_that_stored_the_largest_epoch_elect_a_primary_after_a_restart() {
+    let (_disc, nodes) = start_cluster_nodes(&["w1", "w2", "w3"], Duration::from_secs(2)).await;
+    let voters = make_voters(&nodes);
+    let apps = [LogApp::default(), LogApp::default(), LogApp::default()];
+    let mut groups = Vec::new();
+    for (n, app) in nodes.iter().zip(&apps) {
+        let files = wal_at_epoch("wedged", u64::MAX).await;
+        let cfg = test_repl_cfg("wedged", n.node_id, 1, Some(voters.clone()));
+        let leases = n.cluster.leases().unwrap();
+        groups.push(ReplGroup::start(&n.cluster, &leases, files, cfg, app.clone()).await.unwrap());
+    }
+
+    let (p, epoch) = wait_for_primary(&groups).await;
+    assert!(epoch < u64::MAX);
+    let last = groups[p].propose(epoch, Bytes::from_static(b"after")).await.unwrap().seq;
+    for g in &groups {
+        wait_commit(g, last).await;
+        assert_eq!(g.current_epoch(), epoch, "node {}", g.node_id());
+    }
+    for app in &apps {
+        assert_eq!(app.snapshot().into_iter().map(|(_, _, b)| b).collect::<Vec<_>>(), [Bytes::from_static(b"after")]);
+    }
+    for g in groups {
+        let _ = g.leave().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn propose_batch_and_ergonomic_accessors_commit_contiguously() {
     let (_disc, nodes) = start_cluster_nodes(&["b1", "b2", "b3"], Duration::from_secs(2)).await;
