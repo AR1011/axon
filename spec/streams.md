@@ -105,7 +105,9 @@ open "generation g after position p", but it is `pub(crate)` and only disk resum
   `Compacted` policy (its state is not in the history source), and an `after` behind the position the node already
   relays in that generation (it would number those records again, against rule 2). An `after` in a generation older
   than the node relays, or than a follower on it holds, parked ones too, is refused `GenerationMismatch`, as is an
-  `open_stream` of one: its followers would move back a generation.
+  `open_stream` of one: its followers would move back a generation, and the caller sees the refusal. A relay does
+  not hold a closed key to it: after a close it follows the next open at any generation, older too, and its parked
+  followers get a `Ready` of it (`repull`, §3); only while its feed is live does it refuse a parent that is behind.
 - The rule the guide gives becomes: a new origin keeps the generation only when it gives every position the same
   record. The application holds it with two rules, which [tla/OriginMove.tla](tla/OriginMove.tla) checks:
   1. publish a record only once the node that may take over holds it (publish after commit);
@@ -292,9 +294,11 @@ position first in each seed is not pinned by reading; the fix below does not dep
 - Core: `repull` keeps the stream's last position and asks `After(position)` first; on `GenerationMismatch` it falls
   back to `First`, then to what is wanted: `fresh` and the position become one `Feed::first`, the start asked on
   top of `wanted_from`, which each such refusal moves on. A reopen of the same generation, from disk or after a
-  move, then goes on with no reset.
+  move, then goes on with no reset. It also forgets the generation the relay took (`Feed::generation` goes to 0), so
+  an open in any generation, older too, is followed; each parked follower gets a `Ready` of it before its records.
 - The class, not the instance: the `stream_core` fuzz oracle (`fuzz/fuzz_targets/stream_core.rs`) checks that each
-  follower's delivered positions are contiguous within a generation and that a generation change follows a `Ready`.
+  follower's delivered positions are contiguous within a generation, that a generation change follows a `Ready`,
+  and that a follower goes back a generation only to the first one a `Ready` shows it after a close reached the relay.
 
 **Wire.** None. **API.** None.
 
