@@ -186,13 +186,33 @@ async fn a_watch_shows_a_key_stopped_once_its_lease_is_lost_before_its_actor_end
     system.shutdown().await.unwrap();
 }
 
+/// Leases whose renewal holds the thread that asks for it, as a starved runtime holds the renew loop.
+struct Starved(MemoryAuthority);
+
+impl OwnershipAuthority for Starved {
+    fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
+        self.0.acquire(key)
+    }
+
+    fn renew(&self) -> BoxFuture<'_, Result<Vec<(String, OwnershipError)>, OwnershipError>> {
+        // Handing the worker's other tasks on first, so only the renew loop waits.
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_secs(2)));
+        self.0.renew()
+    }
+
+    fn release(&self, key: &str, epoch: u64) -> BoxFuture<'_, Result<(), OwnershipError>> {
+        self.0.release(key, epoch)
+    }
+}
+
 /// A renew loop that is late, as on a starved runtime, has not yet taken out a lease past its grace. Its actor is fenced,
 /// and the acceptors may already have granted the key elsewhere: a watch shows it stopped, not running under it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_shows_a_key_stopped_once_its_grace_is_spent_before_the_renew_loop_sees_it() {
     let a = node_with("a", MemoryDiscovery::new(), |cfg| {
-        cfg.ownership = Some(Arc::new(MemoryLeases::new().authority()));
-        // The renew loop, finding no lease at its first tick, sleeps an hour: nothing renews or loses the key.
+        // The key's first renewal, at once, holds the renew loop's thread for 2 s: nothing renews or loses the key.
+        cfg.ownership = Some(Arc::new(Starved(MemoryLeases::new().authority())));
+        // A tick an hour, so only that first renewal runs.
         cfg.lease_renew_interval = Some(Duration::from_secs(3600));
         // The grace the key outlives while the test runs.
         cfg.lease_grace = Some(Duration::from_millis(200));

@@ -388,10 +388,23 @@ A node that held no lease skipped the first tick after it took one. The loop rea
 the tick, and a keyed lease does not wake it, so the tick found nothing to renew and the first renewal came one tick
 later, between one and two intervals after the grant. A lease stops `lease_grace` after its ask, 2.5 intervals, so a
 grant that took more than half an interval could lose every key the node held. Across regions at an 11 s lease, a
-node whose first grants took 2 s lost them all at 9.35 s with no fault (`world_wan.rs` quiet seeds 5 and 23). Fixed:
-the loop reads what it holds again when the tick fires.
+node whose first grants took 2 s lost them all at 9.35 s with no fault (`world_wan.rs` quiet seeds 5 and 23). The
+loop now reads what it holds again when the tick fires.
 `a_key_taken_while_none_is_held_is_renewed_on_the_next_tick` in `tests/world_leases.rs` failed on every seed before
-the fix (on seed 5 the first renewal came 1.94 s after the grant, at a 1 s interval) and passes after it.
+that fix (on seed 5 the first renewal came 1.94 s after the grant, at a 1 s interval) and passes after it.
+
+That still left a grant slower than the grace less an interval and a renewal's answer: the next tick can be an
+interval after the grant, and the deadline counts from the ask. Across regions that is 9.35 - 3.74 - 1.72 = 3.89 s
+(§9 of [wan.md](wan.md) for the renewal's slowest answer), at the shipped timings 5.02 - 2.01 - 1 = 2.01 s, while one
+acquire round may take 7.33 s and 4 s. Fixed: a grant whose deadline less an interval comes before the next tick
+could (`renew_soon` in `spawn.rs`) wakes the loop, which renews then unless a tick came first. That is one renewal
+more per such grant, at most one out at a time, and it covers every key granted before it. A key now keeps its lease
+through a grant of up to the grace less a renewal's answer, 7.63 s and 4.02 s, past a whole round at both. The bound
+left: a renewal already out when the grant lands does not cover the key and is waited for, so then the grant must
+take less than the grace less two answers, 5.91 s and 3.02 s.
+`a_grant_that_answers_late_is_renewed_at_once` in `tests/world_leases.rs` (a grant 1.9 s late at a 2.5 s grace, a
+renewal that answers in 0.5 s) failed on every seed before the fix (on seed 0 the first renewal left 0.42 s after the
+grant and was answered past the deadline, and the key was lost) and passes after it.
 
 ### 5.2 One key fails alone
 

@@ -495,6 +495,9 @@ pub(crate) struct Inner {
     pub leases: LeaseShards,
     pub lease_wake: Notify,
     pub lease_grace: Duration,
+    pub lease_renew: Duration,
+    /// Set by a grant that answered late (`renew_soon`): when to renew, and the last such grant, for the renew loop.
+    pub renew_by: Mutex<Option<(Instant, Instant)>>,
     /// One per shard of keys: a key is started, and cleared after it ends, under its gate.
     pub gates: Box<[Arc<tokio::sync::Mutex<()>>]>,
     /// Bumped under `unique` whenever every keyed actor is told to stop, so a start in flight notices.
@@ -715,6 +718,8 @@ impl Cluster {
             leases: LeaseShards::default(),
             lease_wake: Notify::new(),
             lease_grace,
+            lease_renew: renew_every,
+            renew_by: Mutex::default(),
             gates: (0..1024).map(|_| Arc::new(tokio::sync::Mutex::new(()))).collect(),
             sweeps: AtomicU64::new(0),
             unleased_sweeps: AtomicU64::new(0),
@@ -798,7 +803,7 @@ impl Cluster {
                 tasks.push(tokio::spawn(crate::view_file::keep(files, inner.engine.membership.clone(), poll)));
             }
             if inner.ownership.is_some() {
-                tasks.push(tokio::spawn(inner.clone().renew_loop(renew_every)));
+                tasks.push(tokio::spawn(inner.clone().renew_loop()));
                 tasks.push(tokio::spawn(inner.clone().eager_loop()));
             }
             *inner.tasks.lock() = tasks;
@@ -1464,6 +1469,7 @@ impl LeaseClient {
                 return Err(err);
             }
         };
+        self.cluster.0.renew_soon(asked);
         if has_liveness {
             self.cluster.0.lease_wake.notify_one();
         }

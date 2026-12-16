@@ -2,7 +2,8 @@
 //! owners paused past their leases, an owner that restarts inside its own lease, a grant that arrives after its start
 //! gave up, a holder suspended past its lease, reads of a restarted acceptor's warm-up from the test's thread, and a
 //! lease watch across an acceptor's restart.
-//! Then near links, kinds that are leased beside kinds that are not, and the first renewal of a node's first lease.
+//! Then near links, kinds that are leased beside kinds that are not, and the first renewal of a node's first lease and
+//! of a grant that answers late.
 //! Keyed accounts write to a ledger fenced by the lease epoch, and a client keeps depositing throughout; tickers write
 //! it on their own.
 mod accounts;
@@ -678,20 +679,36 @@ struct Asked {
     renewed: Vec<tokio::time::Instant>,
 }
 
+/// How late the authority answers a grant, and each renewal.
+#[derive(Clone, Copy, Default)]
+struct Slow {
+    grant: Duration,
+    renew: Duration,
+}
+
 struct Timed {
     leases: MemoryAuthority,
     asked: Arc<parking_lot::Mutex<Asked>>,
+    slow: Slow,
 }
 
 impl OwnershipAuthority for Timed {
     fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
         self.asked.lock().granted.push(tokio::time::Instant::now());
-        self.leases.acquire(key)
+        let answer = self.leases.acquire(key);
+        Box::pin(async move {
+            tokio::time::sleep(self.slow.grant).await;
+            answer.await
+        })
     }
 
     fn renew(&self) -> BoxFuture<'_, Result<Vec<(String, OwnershipError)>, OwnershipError>> {
         self.asked.lock().renewed.push(tokio::time::Instant::now());
-        self.leases.renew()
+        let answer = self.leases.renew();
+        Box::pin(async move {
+            tokio::time::sleep(self.slow.renew).await;
+            answer.await
+        })
     }
 
     fn release(&self, key: &str, epoch: u64) -> BoxFuture<'_, Result<(), OwnershipError>> {
@@ -706,21 +723,51 @@ struct Renewing {
     _system: ActorSystem,
 }
 
-/// Well inside the 10 s grace below, so only the renew loop decides when a renewal goes out.
+/// A renewal a second: only the renew loop decides when one goes out.
 const RENEW: Duration = Duration::from_secs(1);
 
-async fn renewing(host: Host) -> Renewing {
+async fn renewing(host: Host, grace: Duration, slow: Slow) -> Renewing {
     let transport = host.transport(SharedSecret::new("at-least-16-bytes-long").unwrap());
     let system = ActorSystem::builder().runtime(host.runtime()).build().unwrap();
     let mut cfg = ClusterConfig::new(host.addr(), transport, MemoryDiscovery::new());
     let asked = Arc::new(parking_lot::Mutex::new(Asked::default()));
-    cfg.ownership = Some(Arc::new(Timed { leases: MemoryLeases::new().authority(), asked: asked.clone() }));
-    // A renewal a second, and a grace ten times that: a renewal a tick late costs no key, so the test sees the tick.
+    cfg.ownership = Some(Arc::new(Timed { leases: MemoryLeases::new().authority(), asked: asked.clone(), slow }));
+    // A renewal a second, and the grace each test picks against it.
     cfg.lease_renew_interval = Some(RENEW);
-    cfg.lease_grace = Some(Duration::from_secs(10));
+    cfg.lease_grace = Some(grace);
     let cluster = Cluster::start(&system, cfg).await.unwrap();
     cluster.kind::<Idle>("leased").register(|_: &SpawnContext, _: Bytes| Ok(Still)).await.unwrap();
     Renewing { cluster, asked, _system: system }
+}
+
+/// Node a takes one key at a point of its renew loop's interval that the seed picks, then runs for `after`. Returns
+/// when it asked for the grant, when it sent each renewal, and the leases it lost.
+fn one_key(
+    seed: u64,
+    grace: Duration,
+    slow: Slow,
+    after: Duration,
+) -> (tokio::time::Instant, Vec<tokio::time::Instant>, u64) {
+    let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
+    w.add("a", move |host| renewing(host, grace, slow));
+    w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
+    let wait = w.pick(0..1000);
+    w.run_for(Duration::from_millis(wait));
+    let start = w.block_on("a", |n| async move {
+        n.cluster.get_or_spawn::<Idle>("leased", "k", Bytes::new(), &Placement::default()).await.map(|_| ())
+    });
+    assert!(matches!(start, Ok(Ok(()))), "seed {seed}: {start:?}");
+    w.run_for(after);
+    let (granted, renewed) = w
+        .read("a", |n| {
+            let asked = n.asked.lock();
+            (asked.granted.clone(), asked.renewed.clone())
+        })
+        .unwrap();
+    let [asked] = granted[..] else { panic!("seed {seed}: one grant, not {granted:?}") };
+    let lost = w.read("a", |n| n.cluster.stats().leases_lost).unwrap();
+    println!("world digest one_key seed {seed}: {:016x}", w.digest());
+    (asked, renewed, lost)
 }
 
 /// A node that holds no lease waits for its renew loop's next tick. A key it takes meanwhile is renewed on that tick,
@@ -731,31 +778,38 @@ async fn renewing(host: Host) -> Renewing {
 #[test]
 fn a_key_taken_while_none_is_held_is_renewed_on_the_next_tick() {
     check_seeds(seeds(0..16), |seed| {
-        let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
-        w.add("a", renewing);
-        w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
-        // At a point of the loop's interval that each seed picks.
-        let wait = w.pick(0..1000);
-        w.run_for(Duration::from_millis(wait));
-        let start = w.block_on("a", |n| async move {
-            n.cluster.get_or_spawn::<Idle>("leased", "k", Bytes::new(), &Placement::default()).await.map(|_| ())
-        });
-        assert!(matches!(start, Ok(Ok(()))), "seed {seed}: {start:?}");
-        w.run_for(RENEW * 3);
-        let (granted, renewed) = w
-            .read("a", |n| {
-                let asked = n.asked.lock();
-                (asked.granted.clone(), asked.renewed.clone())
-            })
-            .unwrap();
-        let [granted] = granted[..] else { panic!("seed {seed}: one grant, not {granted:?}") };
+        // A grace ten times the interval: a renewal a tick late costs no key, so the test sees the tick.
+        let (granted, renewed, lost) = one_key(seed, RENEW * 10, Slow::default(), RENEW * 3);
         let first = renewed.iter().find(|r| **r >= granted);
         assert!(
             first.is_some_and(|r| *r - granted <= RENEW),
             "seed {seed}: granted at {granted:?}, renewed at {renewed:?}"
         );
-        assert_eq!(w.read("a", |n| n.cluster.stats().leases_lost), Some(0), "seed {seed}");
-        println!("world digest first_renewal seed {seed}: {:016x}", w.digest());
+        assert_eq!(lost, 0, "seed {seed}");
+    })
+    .unwrap();
+}
+
+/// A lease's deadline counts from its ask, so a grant that answers late leaves its key little of its grace: here
+/// 0.6 s of 2.5 s, at a renewal a second that takes 0.5 s to answer. The key's first renewal goes out as soon as it is
+/// granted, not at the loop's next tick, which can be an interval away. Before the fix it waited for that tick, and a
+/// tick more than 0.1 s after the grant was answered past the deadline: the key was lost with no fault. Across regions
+/// at an 11 s lease the same holds for a grant slower than 9.35 - 3.74 - 1.72 = 3.89 s (grace, an interval and a
+/// renewal's slowest answer), inside one acquire round of 7.33 s. The early renewal is one, not one per tick.
+#[test]
+fn a_grant_that_answers_late_is_renewed_at_once() {
+    check_seeds(seeds(0..16), |seed| {
+        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(500) };
+        let after = RENEW * 5;
+        let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, after);
+        let first = renewed.first().map(|r| *r - asked);
+        assert!(
+            first.is_some_and(|r| r <= slow.grant + Duration::from_millis(10)),
+            "seed {seed}: asked at {asked:?}, renewed at {renewed:?}"
+        );
+        assert_eq!(lost, 0, "seed {seed}");
+        // A tick a second over `after`, the one at once, and a tick at either end.
+        assert!(renewed.len() <= 7, "seed {seed}: {} renewals: {renewed:?}", renewed.len());
     })
     .unwrap();
 }

@@ -1932,7 +1932,27 @@ impl Inner {
 
     /// The fence of `lease` at `epoch`, which the authority just granted to an acquire sent at `asked`.
     fn hold(&self, lease: &Arc<str>, epoch: u64, asked: Instant, clock: &axon::Clock) -> Result<Fence, OwnershipError> {
-        self.leases.hold(lease, epoch, asked, self.lease_grace, clock)
+        let fence = self.leases.hold(lease, epoch, asked, self.lease_grace, clock)?;
+        self.renew_soon(asked);
+        Ok(fence)
+    }
+
+    /// A lease granted to an ask sent at `asked` stops `lease_grace` after it, and the renew loop's next tick can be
+    /// an interval away. When that tick could leave the key less than an interval of its grace, as after a grant that
+    /// answered late, the loop renews at the key's deadline less an interval instead, unless a tick comes first: one
+    /// renewal more, which covers every key granted before it is sent.
+    pub(crate) fn renew_soon(&self, asked: Instant) {
+        let granted = Instant::now();
+        let by = (asked + self.lease_grace).checked_sub(self.lease_renew).unwrap_or(granted);
+        if by >= granted + self.lease_renew {
+            return;
+        }
+        // Not at the grant's own instant: `renew_ok` extends only keys granted before the renewal was sent.
+        let by = by.max(granted + Duration::from_millis(1));
+        let mut soon = self.renew_by.lock();
+        *soon = Some(soon.map_or((by, granted), |(at, last)| (at.min(by), last.max(granted))));
+        drop(soon);
+        self.lease_wake.notify_one();
     }
 
     async fn release(&self, lease: Option<&str>, epoch: Option<u64>) {
@@ -2786,9 +2806,9 @@ impl Inner {
     /// A strictly-owned actor stops as soon as its lease is known lost, or `lease_grace` after the last renew
     /// that extended it was sent, answered or not: the authority last heard from this node then. The grace must
     /// stay inside the authority's lease. One key that fails costs only its own actor.
-    pub(crate) async fn renew_loop(self: Arc<Self>, every: Duration) {
+    pub(crate) async fn renew_loop(self: Arc<Self>) {
         let Some(authority) = self.ownership.clone() else { return };
-        let mut tick = tokio::time::interval(every);
+        let mut tick = tokio::time::interval(self.lease_renew);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let first = self.leases.min_until();
@@ -2797,14 +2817,22 @@ impl Inner {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            let soon = self.renew_by.lock().map(|(at, _)| at);
             let renew = tokio::select! {
-                // Read again: a key taken while the loop waited, with nothing held before, is renewed on this tick.
-                _ = tick.tick() => self.leases.min_until().is_some(),
+                _ = tick.tick() => true,
+                _ = sleep_until(soon.unwrap_or_else(Instant::now)), if soon.is_some() => true,
                 _ = sleep_until(wake_at.unwrap_or_else(Instant::now)), if wake_at.is_some() => false,
                 _ = self.lease_wake.notified() => false,
             };
             if self.engine.is_closed() {
                 return;
+            }
+            if renew {
+                // What it renews covers each key granted before now, so each early renewal is asked for once.
+                let mut soon = self.renew_by.lock();
+                if soon.is_some_and(|(_, last)| last < Instant::now()) {
+                    *soon = None;
+                }
             }
             // Release any liveness-stale leases BEFORE calling `authority.renew()` so those specific
             // leases are never renewed while healthy leases on the same node continue renewing normally.
