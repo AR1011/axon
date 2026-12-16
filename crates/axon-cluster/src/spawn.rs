@@ -1939,9 +1939,8 @@ impl Inner {
 
     /// A lease granted to an ask sent at `asked` stops `lease_grace` after it, and the renew loop's next tick can be
     /// an interval away. When that tick could leave the key less than an interval of its grace, as after a grant that
-    /// answered late, the loop renews at the key's deadline less an interval instead, or a quarter interval after the
-    /// last renewal it sent if that is later, unless a tick comes first: one renewal more, which covers every key
-    /// granted before it is sent.
+    /// answered late, the loop renews at the key's deadline less an interval instead (spaced as `renew_loop` says),
+    /// unless a tick comes first: one renewal more, which covers every key granted before it is sent.
     pub(crate) fn renew_soon(&self, asked: Instant) {
         let granted = Instant::now();
         let by = (asked + self.lease_grace).checked_sub(self.lease_renew).unwrap_or(granted);
@@ -2093,6 +2092,17 @@ impl Inner {
         }
     }
 
+    /// Records and counts a hand-off of `subject` the owner took on (`moved`) or did not.
+    fn count_handoff(&self, moved: bool, subject: &str, detail: String) {
+        let (counter, kind) = if moved {
+            (&self.counters.handoffs, "handed_off")
+        } else {
+            (&self.counters.handoffs_failed, "handoff_failed")
+        };
+        self.events.record(kind, subject, detail);
+        counter.fetch_add(1, Relaxed);
+    }
+
     /// Asks the current owner to run a keyed actor that has ended here, and then releases its lease. The lease is held
     /// until the owner has taken the request on, looked up again after each refusal, or `operation_timeout` passed:
     /// should this node crash meanwhile, the key is still listed as its, for an eager kind's survivors to restart. The
@@ -2127,13 +2137,7 @@ impl Inner {
         let (subject, moved) = (lease_of(&slot.0, &slot.1), asked.as_ref().is_some_and(|(_, moved)| *moved));
         // Before the release, which a leave out of time cuts short: the owner's answer stands either way.
         if let Some((owner, _)) = &asked {
-            let (counter, kind) = if moved {
-                (&self.counters.handoffs, "handed_off")
-            } else {
-                (&self.counters.handoffs_failed, "handoff_failed")
-            };
-            self.events.record(kind, subject.as_str(), format!("to {owner}{}", epoch_suffix(entry.epoch)));
-            counter.fetch_add(1, Relaxed);
+            self.count_handoff(moved, subject.as_str(), format!("to {owner}{}", epoch_suffix(entry.epoch)));
         }
         self.vacate(&slot.0, &slot.1, entry.endpoint(), entry.epoch, true, true).await;
         // An eager key stays due here, taken or not, until `restart_due` finds it running or held by a node it
@@ -2196,13 +2200,7 @@ impl Inner {
         let subject = lease_of(&slot.0, &slot.1);
         let moved = asked.as_ref().is_some_and(|(_, ok)| *ok);
         if let Some((owner, _)) = &asked {
-            let (counter, kind) = if moved {
-                (&self.counters.handoffs, "handed_off")
-            } else {
-                (&self.counters.handoffs_failed, "handoff_failed")
-            };
-            self.events.record(kind, subject.as_str(), format!("warm to {owner}"));
-            counter.fetch_add(1, Relaxed);
+            self.count_handoff(moved, subject.as_str(), format!("warm to {owner}"));
         }
         if !moved && !on_drain {
             if let Some(state) = self.kind_state(&slot.0)
@@ -2412,19 +2410,14 @@ impl Inner {
         let leaving = !self.accepting_work();
         let owner = leaving.then(|| self.owner(kind, key, &placement)).flatten();
         let request = SpawnRequest::new(kind, Some(key.to_owned()), placement, args);
-        // Leaving: the owner takes the key on and keeps at its start, which may outlast the leave. Counted as
-        // `respawn`'s hand-off is, but for a refusal that is tried again.
+        // Leaving: the owner takes the key on and keeps at its start, which may outlast the leave. A refusal is tried
+        // again.
         if let Some(owner) = owner.filter(|o| **o != *self.local_node()) {
             let taken = self.call_spawn(owner.clone(), HANDOFF, &request).await;
             if taken.as_ref().is_err_and(later) {
                 return true;
             }
-            let (counter, kind) = match taken {
-                Ok(_) => (&self.counters.handoffs, "handed_off"),
-                Err(_) => (&self.counters.handoffs_failed, "handoff_failed"),
-            };
-            self.events.record(kind, name, format!("to {owner}"));
-            counter.fetch_add(1, Relaxed);
+            self.count_handoff(taken.is_ok(), name, format!("to {owner}"));
             return false;
         }
         // `Resolve`: the owner's view differs from this one's, and the next round asks the owner again.
@@ -2836,8 +2829,8 @@ impl Inner {
             // An early renewal goes at least a quarter interval after the last one sent, which covers every grant
             // before it: grants that keep coming late cost the acceptors a log sync each quarter interval at most,
             // not one each (spec/paxos-leases.md § 5.1 has the bound this keeps).
-            let spaced = |at: Instant| last_sent.map_or(at, |sent| at.max(sent + self.lease_renew / 4));
-            let soon = self.renew_by.lock().map(|(at, _)| spaced(at));
+            let soon =
+                self.renew_by.lock().map(|(at, _)| last_sent.map_or(at, |sent| at.max(sent + self.lease_renew / 4)));
             // Biased so that a renewal wins over a key's deadline when both are due on one pass.
             let renew = tokio::select! {
                 biased;

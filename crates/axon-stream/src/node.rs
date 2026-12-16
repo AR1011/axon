@@ -656,9 +656,9 @@ impl Inner {
     /// Pushes to one node on one lane while its window and the node cap leave room, each to the boot that asked, and
     /// hands the answers to the core in seq order. After a call that failed with its session, or a push the child
     /// skipped for a gap, it sends again from the first unanswered push a tick later; after a call no session admitted,
-    /// that push alone. A push's call has no deadline: on a session that is up it
-    /// arrives, in order, however slowly, so sending it again there would only queue a copy behind it. It ends with its
-    /// answer or the session, and a child that applies nothing for `downstream_expiry` is dropped
+    /// that push alone. A push's call has no deadline: on a session that is up it arrives, in order, however slowly,
+    /// so sending it again there would only queue a copy behind it. It ends with its answer or the session, and a child
+    /// that applies nothing for `downstream_expiry` is dropped
     /// ([`RelayCore::expire_unheard`]). Returns once nothing is left to send or answer, or the node's channel on the lane
     /// is gone.
     async fn drain(self: &Arc<Self>, node: &Arc<str>, lane: Lane, wake: &Notify) {

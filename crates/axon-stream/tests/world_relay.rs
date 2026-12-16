@@ -963,12 +963,11 @@ fn window_faults(seed: u64) {
     let cut = Duration::from_millis(w.pick(1500..3000));
     w.log(format_args!("cut leaf -> relay-a {cut:?}"));
     w.cut(&["leaf"], &["relay-a"]);
-    // Checked every 50 ms, until the relay drops the leaf or loses the session: then the pushes go again on a new
-    // channel or session. The idle timeout (4 s) outlasts the cut, so the expiry ends the check, which counts from the
-    // leaf's last progress, up to the cut's 2 s or more before it.
-    let cut_at = w.now();
-    while w.now() < cut_at + cut {
-        w.run_for(Duration::from_millis(50).min(cut_at + cut - w.now()));
+    // Checked every 50 ms until the relay drops the leaf or loses the session. The expiry counts from the leaf's last
+    // progress, which can come well before the cut.
+    let (cut_at, end) = (w.now(), w.now() + cut);
+    while w.now() < end {
+        w.run_for(Duration::from_millis(50).min(end - w.now()));
         let now = stream(&w, "relay-a").stats();
         if lost(&w) > down || now.downstream_expired > before.downstream_expired {
             break;
@@ -977,7 +976,7 @@ fn window_faults(seed: u64) {
         let into = w.now() - cut_at;
         assert_eq!(again, 0, "seed {seed}: pushes went again {into:?} into a cut, on a live session to a kept leaf");
     }
-    w.run_for((cut_at + cut).saturating_sub(w.now()));
+    w.run_for(end.saturating_sub(w.now()));
     w.heal();
     run(&mut w, 1000..2000);
     // A pause of over a second with the session up: the half-open case.
