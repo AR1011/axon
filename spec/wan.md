@@ -862,8 +862,9 @@ Values for three acceptors in one region, 1 to 2 ms apart, and two far regions a
 
 A dead holder is unreachable to near callers 2 to 2.5 s after it died. The acceptors free its keys at most `T` after
 its last renew reached them, 4 s, and the next owner's acquire is one round at near round trips: its keys run again
-about 4.5 s after it died. Holders in a far region renew across it: at `T` = 4 s the patience, 0.67 s, holds an ask
-and one retransmit up to 233 ms (0.23 + 0.43 s), so not over §9's 250 ms link.
+about 4.5 s after it died. Holders in a far region renew across it: at `T` = 4 s the patience, 0.67 s, holds an ask,
+one retransmit and the acceptor's two log syncs (W + R + 2F, as in §9) up to 173 ms (0.17 + 0.37 + 0.12 s), so not
+over §9's 250 ms link.
 
 **Wire.** None: the timings are local to each end. No TLA change: `PaxosLeases.tla` and `Handover.tla` hold for any
 timing.

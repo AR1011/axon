@@ -2258,9 +2258,9 @@ With `near` set the hold clamps the near links only, and `Cluster::start` refuse
 (`ClusterError::Config`). Far links keep their idle above it: there that costs liveness, not safety, as the holder's
 fence stops its actors at `lease_grace` and a far caller walks on after its idle and a connect. The lease is one value,
 part of the acceptors' protocol, so a short one pays only where a majority of the acceptors and the holders of the
-leased kinds are near each other. Its bound is a round's patience, `lease / 6`, which must hold an ask and one
-retransmit on the slowest link any holder renews over: at 4 s, 0.67 s, enough up to 233 ms (0.23 + 0.43 s), not
-for holders that renew over a 250 ms link.
+leased kinds are near each other. Its bound is a round's patience, `lease / 6`, which must hold an ask, one
+retransmit and the acceptor's two log syncs on the slowest link any holder renews over: at 4 s, 0.67 s, enough up to
+173 ms (0.17 + 0.37 + 0.12 s), not for holders that renew over a 250 ms link.
 
 At these values a dead holder is unreachable to near callers 2 to 2.5 s after it died. The acceptors free its keys at
 most a lease after its last renew reached them, and the next owner's acquire is one round at near round trips: its
