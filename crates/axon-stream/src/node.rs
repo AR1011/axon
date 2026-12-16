@@ -666,7 +666,13 @@ impl Inner {
         // The go-back count of the last push sent: the core does not go back for a push of an older round, so neither
         // does a failure of one hold the resent pushes a tick.
         let mut round = 0;
-        while self.core.lock().downstream_peer(node, lane).is_some() {
+        loop {
+            let Some(channel) = self.core.lock().downstream_channel(node, lane) else { return };
+            // The node was dropped and asked again before this task saw it: the old channel's calls have no deadline, so
+            // they go now, not with the new channel's first push, which a branch waiting for an open on demand delays.
+            while open.front().is_some_and(|(_, o, _)| o.channel != channel) {
+                open.pop_front();
+            }
             if retry.is_none_or(|at| at <= Instant::now()) {
                 retry = None;
                 let rtt = self.cluster.round_trip(node);

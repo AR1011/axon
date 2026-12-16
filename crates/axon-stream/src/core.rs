@@ -3220,6 +3220,11 @@ impl<A: Authorizer> RelayCore<A> {
         self.downstream.get(node).filter(|d| d.lanes[lane as usize].is_some()).map(|d| &d.peer)
     }
 
+    /// The number of a downstream node's channel on `lane`: a new one each time the node is dropped and asks again.
+    pub fn downstream_channel(&self, node: &str, lane: Lane) -> Option<u64> {
+        self.downstream.get(node)?.lanes[lane as usize].as_ref().map(|c| c.channel)
+    }
+
     pub fn downstream_peers(&self) -> Vec<PeerId> {
         self.downstream.values().map(|d| d.peer.clone()).collect()
     }

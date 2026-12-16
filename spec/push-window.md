@@ -463,8 +463,12 @@ holds a `Downstream` for the node:
 The pushes it has open when the `Downstream` goes are dropped with the task's queue, which abandons their calls. A push
 of a new round, boot or channel first lets go of the calls before it of another: their pushes went again or are not
 wanted, and their calls would hold call slots past `PUSH_SLOTS` (a child that answers each round's first push at once
-and holds the rest could keep two windows of calls) and hold the answers behind them. The loop that retried one push
-with `failing_since` went; the core counts how long the child has applied nothing while a push waits.
+and holds the rest could keep two windows of calls) and hold the answers behind them. A `Downstream` that went and
+came back before the task woke, as when the task waited for a slow session to admit a push, has a new channel: each
+turn of the loop first lets go of the calls of another channel, since the new channel's first push, which would do it,
+waits as long as its branches wait for an open on demand. Test:
+`crates/axon-stream/src/node/tests.rs::the_calls_of_a_dropped_channel_go_when_its_child_asks_again`. The loop that
+retried one push with `failing_since` went; the core counts how long the child has applied nothing while a push waits.
 
 The start checks (`node.rs:408-414`) stay as they are: `max_push_bytes` counts the push header already (`next_push`
 starts its count at `PUSH_HEADER`, `core.rs:1210`), so `max_push_bytes <= cluster.max_frame(lane)` of each lane in use
@@ -745,7 +749,7 @@ A new table `### streams: push window` goes into [faults.md](faults.md) in B1's 
 | Fault | Covered by |
 |---|---|
 | crash | `wr::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` (parent and child, each seed `Crash::Process` or `Crash::Machine`) |
-| restart | `core::a_parent_boot_retired_stays_retired`, `core::a_downstream_made_again_gets_a_new_channel_and_its_old_pushes_are_retired`, `wr::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_push_for_a_child_that_restarted_is_not_sent_to_its_next_boot` |
+| restart | `core::a_parent_boot_retired_stays_retired`, `core::a_downstream_made_again_gets_a_new_channel_and_its_old_pushes_are_retired`, `wr::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_push_for_a_child_that_restarted_is_not_sent_to_its_next_boot`, `crates/axon-stream/src/node/tests.rs::the_calls_of_a_dropped_channel_go_when_its_child_asks_again` |
 | pause | `wr::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` (a `pause` of the child past `request_timeout`, and a `cut` of its answers past it: the half-open case, where the calls wait) |
 | partition | `sim::every_leaf_sees_every_record_once_while_relays_fail_and_return` |
 | one-way cut | `wr::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` (`cut` of the answers only: pushes arrive, answers wait, and nothing goes again while the session holds), `crates/axon-stream/src/node/tests.rs::a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped` (pushes refused while interests arrive) |

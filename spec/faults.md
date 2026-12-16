@@ -996,7 +996,7 @@ fault into that feature.
 | Fault | Covered by |
 |---|---|
 | crash | `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` |
-| restart | `crates/axon-stream/src/core/tests.rs::a_parent_boot_retired_stays_retired`, `crates/axon-stream/src/core/tests.rs::a_downstream_made_again_gets_a_new_channel_and_its_old_pushes_are_retired`, `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_push_for_a_child_that_restarted_is_not_sent_to_its_next_boot` |
+| restart | `crates/axon-stream/src/core/tests.rs::a_parent_boot_retired_stays_retired`, `crates/axon-stream/src/core/tests.rs::a_downstream_made_again_gets_a_new_channel_and_its_old_pushes_are_retired`, `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_push_for_a_child_that_restarted_is_not_sent_to_its_next_boot`, `crates/axon-stream/src/node/tests.rs::the_calls_of_a_dropped_channel_go_when_its_child_asks_again` |
 | pause | `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` |
 | partition | `crates/axon-stream/tests/sim.rs::every_leaf_sees_every_record_once_while_relays_fail_and_return` |
 | one-way cut | `crates/axon-stream/tests/world_relay.rs::a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides`, `crates/axon-stream/src/node/tests.rs::a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped` |

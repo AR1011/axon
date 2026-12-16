@@ -1155,6 +1155,65 @@ async fn a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped() {
     origin_system.shutdown().await.unwrap();
 }
 
+/// A child dropped for applying nothing that asks again before its pump task sees the drop, as when the task waits for
+/// a slow session to admit a push, gets a new channel on the same task. The old channel's calls have no deadline. Kept
+/// until the new channel sent its first push, they held their call slots for as long as it had nothing to send: a
+/// branch that waits for an open on demand sends nothing until the open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_calls_of_a_dropped_channel_go_when_its_child_asks_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use crate::{Interest, StartPosition, Want};
+    let discovery = MemoryDiscovery::new();
+    let (origin_system, origin) = start_cluster("o", &discovery).await;
+    // An origin on demand for `jobs`: a key of it waits for its open, however long that takes.
+    let mut cfg = StreamNodeConfig::new(vec![]).on_demand("jobs", Duration::from_secs(5));
+    // Long, so the child is dropped only by the test.
+    cfg.downstream_expiry = Duration::from_secs(600);
+    let node = StreamNode::start(&origin, cfg).await.unwrap();
+    let held_here = StreamKey::new("md", "btc");
+    node.open_stream(&held_here, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+
+    // The child takes every push and answers none.
+    let (system, child) = start_cluster("c", &discovery).await;
+    let (pushes, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::<axon_cluster::Reply>::new())));
+    let (counted, holding) = (pushes.clone(), held.clone());
+    child
+        .serve(LIVE, PROTOCOL, SCHEMA, move |_, _, reply| {
+            counted.fetch_add(1, SeqCst);
+            holding.lock().extend(reply);
+            Ok(())
+        })
+        .unwrap();
+    axon_testkit::eventually("the child sees the origin", async || child.view().members.len() == 2).await;
+    let want = |key: &StreamKey| Want { key: key.clone(), epoch: 1, start: StartPosition::First, snapshot: false };
+    let interest =
+        wire::encode_interest(&Interest { revision: 1, wants: vec![want(&held_here)], ..Default::default() });
+    child.request("o", ENDPOINT, PROTOCOL, SCHEMA, interest).await.unwrap();
+    let pending = || {
+        let peers = origin.stats().engine.peers;
+        peers.iter().filter(|p| p.node == "c" && p.lane == Lane::Live).map(|p| p.pending).sum::<usize>()
+    };
+    axon_testkit::eventually("the push waits for its answer", async || pending() == 1).await;
+
+    // Dropped, and asked again for a key that waits for its open, under one lock: the pump task wakes to a new channel
+    // with nothing to send.
+    let peer = node.0.core.lock().downstream_peer("c", Lane::Live).cloned().unwrap();
+    node.0.with(|core| {
+        let now = Instant::now().into_std();
+        core.expire_unheard(now + Duration::from_secs(600), Duration::from_secs(600));
+        assert!(core.downstream_peer("c", Lane::Live).is_none(), "the child was not dropped");
+        let interest = Interest { revision: 1, wants: vec![want(&StreamKey::new("jobs", "j0"))], ..Default::default() };
+        core.handle_interest(&peer, interest, now).unwrap();
+    });
+    assert!(node.0.core.lock().downstream_peer("c", Lane::Live).is_some(), "the child has no new channel");
+    axon_testkit::eventually("the old channel's call is let go", async || pending() == 0).await;
+    assert_eq!(pushes.load(SeqCst), 1, "the new channel sent a push, which lets the old call go anyway");
+    drop((node, origin, child, held));
+    system.shutdown().await.unwrap();
+    origin_system.shutdown().await.unwrap();
+}
+
 fn host(wmem_max: u64, rmem_max: u64) -> axon_net::HostTcp {
     axon_net::HostTcp { wmem_max, rmem_max, congestion: "cubic".into(), slow_start_after_idle: true }
 }
