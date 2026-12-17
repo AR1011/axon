@@ -430,7 +430,9 @@ an interval after the grant and so after the deadline: the key was lost with no 
 failure asks for the early renewal again, spaced as above, so it goes a quarter interval after the failed one unless a
 tick comes first, until the latest deadline of the grants it covers. Those deadlines are under two intervals after
 their grants, so a failing authority sees at most eight more renewals for each run of late grants, and fewer the later
-they answered. With one refusal answered at once, a grant must take less than the grace less a quarter interval and a
+they answered. `an_early_renewal_that_keeps_failing_is_tried_again_only_until_its_deadline` checks that the tries stop
+there: a late key refused in every renewal beside a key held on time, and the 4 s after its deadline see the ticks
+alone, at most 5, where tries with no end would make 16. With one refusal answered at once, a grant must take less than the grace less a quarter interval and a
 renewal's answer, the bound above for a renewal sent a quarter interval before.
 `an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later` in `tests/world_leases.rs` (a grant 2.1 s late at
 a 2.5 s grace, its early renewal refused, renewals answered in 50 ms) lost the key on 10 of 16 seeds before the fix (on

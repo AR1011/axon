@@ -680,22 +680,26 @@ struct Asked {
     keys: Vec<String>,
 }
 
-/// How late the authority answers a grant, and each renewal, and how many of the first renewals it refuses and how.
+/// How late the authority answers a grant (the first one at once when `first_on_time`), and each renewal, and how many
+/// of the first renewals it refuses and how.
 #[derive(Clone, Copy, Default)]
 struct Slow {
     grant: Duration,
     renew: Duration,
     refused: usize,
     refuse: Refuse,
+    first_on_time: bool,
 }
 
 /// A refused renewal is an error for every key, or an `Ok` that names each key with its error, as `PaxosLeases` answers
-/// when a key's own round fails.
-#[derive(Clone, Copy, Debug, Default)]
+/// when a key's own round fails, or an `Ok` that renews every key but the last one asked for after the first, which it
+/// names.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Refuse {
     #[default]
     Call,
     Keys,
+    Last,
 }
 
 struct Timed {
@@ -709,10 +713,11 @@ impl OwnershipAuthority for Timed {
         let mut asked = self.asked.lock();
         asked.granted.push(tokio::time::Instant::now());
         asked.keys.push(key.to_owned());
+        let grant = if self.slow.first_on_time && asked.granted.len() == 1 { Duration::ZERO } else { self.slow.grant };
         drop(asked);
         let answer = self.leases.acquire(key);
         Box::pin(async move {
-            tokio::time::sleep(self.slow.grant).await;
+            tokio::time::sleep(grant).await;
             answer.await
         })
     }
@@ -723,14 +728,20 @@ impl OwnershipAuthority for Timed {
         // Refused as `PaxosLeases` refuses a renewal while another is still out: the next one may land.
         let refused = (asked.renewed.len() <= self.slow.refused).then(|| asked.keys.clone());
         drop(asked);
-        let answer = refused.is_none().then(|| self.leases.renew());
+        let answer = (refused.is_none() || self.slow.refuse == Refuse::Last).then(|| self.leases.renew());
         Box::pin(async move {
             tokio::time::sleep(self.slow.renew).await;
             let why = || OwnershipError::Unavailable("a renewal is still out".into());
             match (answer, refused, self.slow.refuse) {
+                (Some(answer), Some(keys), Refuse::Last) => answer.await.map(|mut failed| {
+                    failed.extend(keys.into_iter().skip(1).last().map(|key| (key, why())));
+                    failed
+                }),
                 (Some(answer), ..) => answer.await,
                 (None, _, Refuse::Call) => Err(why()),
-                (None, keys, Refuse::Keys) => Ok(keys.into_iter().flatten().map(|key| (key, why())).collect()),
+                (None, keys, Refuse::Keys | Refuse::Last) => {
+                    Ok(keys.into_iter().flatten().map(|key| (key, why())).collect())
+                }
             }
         })
     }
@@ -850,7 +861,7 @@ fn an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later() {
     check_seeds(seeds(0..16), |seed| {
         for refuse in [Refuse::Call, Refuse::Keys] {
             let grant = Duration::from_millis(2100);
-            let slow = Slow { grant, renew: Duration::from_millis(50), refused: 1, refuse };
+            let slow = Slow { grant, renew: Duration::from_millis(50), refused: 1, refuse, ..Slow::default() };
             let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, RENEW * 5);
             let after: Vec<_> = renewed.iter().map(|r| *r - asked).collect();
             let why = format!("seed {seed}, {refuse:?} refused: renewed at {after:?} after the ask");
@@ -859,6 +870,51 @@ fn an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later() {
             assert!(refused <= grant + Duration::from_millis(10), "{why}");
             assert!(next - refused <= RENEW / 4 + Duration::from_millis(10), "{why}");
         }
+    })
+    .unwrap();
+}
+
+/// A key held on time keeps the renew loop renewing, and a second key granted 2.1 s late at a 2.5 s grace has its own
+/// round refused in every renewal, as `PaxosLeases` names a key whose round fails. Its early renewal is tried again a
+/// quarter interval apart only until its deadline, 2.5 s after it was asked; the key is lost then. In the 4 s after, the
+/// loop renews on its ticks alone: at most 5 at a 1 s interval, where tries a quarter interval apart with no end would
+/// make 16.
+#[test]
+fn an_early_renewal_that_keeps_failing_is_tried_again_only_until_its_deadline() {
+    check_seeds(seeds(0..16), |seed| {
+        let grant = Duration::from_millis(2100);
+        let slow = Slow {
+            grant,
+            renew: Duration::from_millis(50),
+            refused: usize::MAX,
+            refuse: Refuse::Last,
+            first_on_time: true,
+        };
+        let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
+        w.add("a", move |host| renewing(host, RENEW * 5 / 2, slow));
+        w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
+        for key in ["held", "late"] {
+            let start = w.block_on("a", move |n| async move {
+                n.cluster.get_or_spawn::<Idle>("leased", key, Bytes::new(), &Placement::default()).await.map(drop)
+            });
+            assert!(matches!(start, Ok(Ok(()))), "seed {seed}, {key}: {start:?}");
+            w.run_for(RENEW * 3 / 2);
+        }
+        w.run_for(RENEW * 5);
+        let (granted, renewed) = w
+            .read("a", |n| {
+                let asked = n.asked.lock();
+                (asked.granted.clone(), asked.renewed.clone())
+            })
+            .unwrap();
+        let [_, late] = granted[..] else { panic!("seed {seed}: two grants, not {granted:?}") };
+        let deadline = late + RENEW * 5 / 2;
+        let (from, to) = (deadline + Duration::from_millis(100), deadline + RENEW * 4 + Duration::from_millis(100));
+        let after: Vec<_> = renewed.iter().filter(|r| (from..=to).contains(*r)).map(|r| *r - deadline).collect();
+        println!("seed {seed}: {} renewals in the 4 s after the late key's deadline: {after:?}", after.len());
+        assert!(after.len() <= 5, "seed {seed}: {} renewals after the deadline: {after:?}", after.len());
+        assert_eq!(w.read("a", |n| n.cluster.stats().leases_lost).unwrap(), 1, "seed {seed}");
+        println!("world digest early_until seed {seed}: {:016x}", w.digest());
     })
     .unwrap();
 }

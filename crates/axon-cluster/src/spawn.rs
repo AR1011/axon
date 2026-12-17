@@ -1940,7 +1940,8 @@ impl Inner {
     /// A lease granted to an ask sent at `asked` stops `lease_grace` after it, and the renew loop's next tick can be
     /// an interval away. When that tick could leave the key less than an interval of its grace, as after a grant that
     /// answered late, the loop renews at the key's deadline less an interval instead (spaced as `renew_loop` says),
-    /// unless a tick comes first: one renewal more, which covers every key granted before it is sent.
+    /// unless a tick comes first: one renewal more, which covers every key granted before it is sent, and tried again
+    /// while it fails, until the latest deadline of the grants it covers.
     pub(crate) fn renew_soon(&self, asked: Instant) {
         let granted = Instant::now();
         let until = asked + self.lease_grace;
