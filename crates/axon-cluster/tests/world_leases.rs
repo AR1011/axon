@@ -677,14 +677,25 @@ fn fenced_lease_metadata_survives_failover_and_rejects_paused_stale_holder() {
 struct Asked {
     granted: Vec<tokio::time::Instant>,
     renewed: Vec<tokio::time::Instant>,
+    keys: Vec<String>,
 }
 
-/// How late the authority answers a grant, and each renewal, and how many of the first renewals it refuses.
+/// How late the authority answers a grant, and each renewal, and how many of the first renewals it refuses and how.
 #[derive(Clone, Copy, Default)]
 struct Slow {
     grant: Duration,
     renew: Duration,
     refused: usize,
+    refuse: Refuse,
+}
+
+/// A refused renewal is an error for every key, or an `Ok` that names each key with its error, as `PaxosLeases` answers
+/// when a key's own round fails.
+#[derive(Clone, Copy, Debug, Default)]
+enum Refuse {
+    #[default]
+    Call,
+    Keys,
 }
 
 struct Timed {
@@ -695,7 +706,10 @@ struct Timed {
 
 impl OwnershipAuthority for Timed {
     fn acquire(&self, key: &str) -> BoxFuture<'_, Result<u64, OwnershipError>> {
-        self.asked.lock().granted.push(tokio::time::Instant::now());
+        let mut asked = self.asked.lock();
+        asked.granted.push(tokio::time::Instant::now());
+        asked.keys.push(key.to_owned());
+        drop(asked);
         let answer = self.leases.acquire(key);
         Box::pin(async move {
             tokio::time::sleep(self.slow.grant).await;
@@ -707,13 +721,16 @@ impl OwnershipAuthority for Timed {
         let mut asked = self.asked.lock();
         asked.renewed.push(tokio::time::Instant::now());
         // Refused as `PaxosLeases` refuses a renewal while another is still out: the next one may land.
-        let answer = (asked.renewed.len() > self.slow.refused).then(|| self.leases.renew());
+        let refused = (asked.renewed.len() <= self.slow.refused).then(|| asked.keys.clone());
         drop(asked);
+        let answer = refused.is_none().then(|| self.leases.renew());
         Box::pin(async move {
             tokio::time::sleep(self.slow.renew).await;
-            match answer {
-                Some(answer) => answer.await,
-                None => Err(OwnershipError::Unavailable("a renewal is still out".into())),
+            let why = || OwnershipError::Unavailable("a renewal is still out".into());
+            match (answer, refused, self.slow.refuse) {
+                (Some(answer), ..) => answer.await,
+                (None, _, Refuse::Call) => Err(why()),
+                (None, keys, Refuse::Keys) => Ok(keys.into_iter().flatten().map(|key| (key, why())).collect()),
             }
         })
     }
@@ -823,27 +840,25 @@ fn a_grant_that_answers_late_is_renewed_at_once() {
     .unwrap();
 }
 
-/// A grant 2.1 s late at a 2.5 s grace leaves its key 0.4 s, and its early renewal is refused, answered in 50 ms. The
-/// key's renewal is tried again a quarter interval after the refused one went, 0.25 s, unless a tick comes first, and
-/// is answered 0.1 s before the deadline. Before the fix nothing armed it again: the key waited for the next tick,
-/// anywhere in the interval after the grant, and a tick more than 0.35 s after the grant was answered past the
-/// deadline, so the key was lost with no fault that lasted.
+/// A grant 2.1 s late at a 2.5 s grace leaves its key 0.4 s, and its early renewal is refused, for the whole call or
+/// for the key alone, answered in 50 ms. The key's renewal is tried again a quarter interval after the refused one
+/// went, 0.25 s, unless a tick comes first, and is answered 0.1 s before the deadline. Before the fix nothing armed it
+/// again: the key waited for the next tick, anywhere in the interval after the grant, and a tick more than 0.35 s after
+/// the grant was answered past the deadline, so the key was lost with no fault that lasted.
 #[test]
 fn an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later() {
     check_seeds(seeds(0..16), |seed| {
-        let slow = Slow { grant: Duration::from_millis(2100), renew: Duration::from_millis(50), refused: 1 };
-        let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, RENEW * 5);
-        let at = |r: &tokio::time::Instant| *r - asked;
-        let after: Vec<_> = renewed.iter().map(at).collect();
-        assert_eq!(lost, 0, "seed {seed}: renewed at {after:?} after the ask");
-        let [refused, next, ..] = renewed[..] else { panic!("seed {seed}: renewed at {after:?} after the ask") };
-        assert!(at(&refused) <= slow.grant + Duration::from_millis(10), "seed {seed}: refused at {:?}", at(&refused));
-        assert!(
-            next - refused <= RENEW / 4 + Duration::from_millis(10),
-            "seed {seed}: refused at {:?}, the next at {:?}",
-            at(&refused),
-            at(&next)
-        );
+        for refuse in [Refuse::Call, Refuse::Keys] {
+            let grant = Duration::from_millis(2100);
+            let slow = Slow { grant, renew: Duration::from_millis(50), refused: 1, refuse };
+            let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, RENEW * 5);
+            let after: Vec<_> = renewed.iter().map(|r| *r - asked).collect();
+            let why = format!("seed {seed}, {refuse:?} refused: renewed at {after:?} after the ask");
+            assert_eq!(lost, 0, "{why}");
+            let [refused, next, ..] = after[..] else { panic!("{why}") };
+            assert!(refused <= grant + Duration::from_millis(10), "{why}");
+            assert!(next - refused <= RENEW / 4 + Duration::from_millis(10), "{why}");
+        }
     })
     .unwrap();
 }

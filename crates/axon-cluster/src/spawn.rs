@@ -1943,19 +1943,21 @@ impl Inner {
     /// unless a tick comes first: one renewal more, which covers every key granted before it is sent.
     pub(crate) fn renew_soon(&self, asked: Instant) {
         let granted = Instant::now();
-        let by = (asked + self.lease_grace).checked_sub(self.lease_renew).unwrap_or(granted);
+        let until = asked + self.lease_grace;
+        let by = until.checked_sub(self.lease_renew).unwrap_or(granted);
         if by >= granted + self.lease_renew {
             return;
         }
         // Not at the grant's own instant: `renew_ok` extends only keys granted before the renewal was sent.
-        self.renew_early(by.max(granted + Duration::from_millis(1)), granted);
+        self.renew_early((by.max(granted + Duration::from_millis(1)), granted, until));
         self.lease_wake.notify_one();
     }
 
-    /// Asks the renew loop for an early renewal at `at` for the grants up to `last`, merged with any asked already.
-    fn renew_early(&self, at: Instant, last: Instant) {
+    /// Asks the renew loop for an early renewal `(at, last, until)` (as `renew_by`), merged with any asked already.
+    fn renew_early(&self, early: (Instant, Instant, Instant)) {
+        let (at, last, until) = early;
         let mut soon = self.renew_by.lock();
-        *soon = Some(soon.map_or((at, last), |(a, l)| (a.min(at), l.max(last))));
+        *soon = Some(soon.map_or(early, |(a, l, u)| (a.min(at), l.max(last), u.max(until))));
     }
 
     async fn release(&self, lease: Option<&str>, epoch: Option<u64>) {
@@ -2824,7 +2826,7 @@ impl Inner {
             // before it: grants that keep coming late cost the acceptors a log sync each quarter interval at most,
             // not one each (spec/paxos-leases.md § 5.1 has the bound this keeps).
             let soon =
-                self.renew_by.lock().map(|(at, _)| last_sent.map_or(at, |sent| at.max(sent + self.lease_renew / 4)));
+                self.renew_by.lock().map(|(at, ..)| last_sent.map_or(at, |sent| at.max(sent + self.lease_renew / 4)));
             // Biased so that a renewal wins over a key's deadline when both are due on one pass.
             let renew = tokio::select! {
                 biased;
@@ -2836,15 +2838,16 @@ impl Inner {
             if self.engine.is_closed() {
                 return;
             }
-            // What it renews covers each key granted before now, so each early renewal is asked for once. A grant at
-            // this very instant is not covered (`renew_ok` needs it before the send): its renewal moves 1 ms past it,
-            // so the loop parks until then instead of renewing again at once.
+            // What it renews covers each key granted before now, so an early renewal is asked for again only when it
+            // fails. A grant at this very instant is not covered (`renew_ok` needs it before the send): its renewal
+            // moves 1 ms past it, so the loop parks until then instead of renewing again at once.
             let early = if renew {
                 let now = Instant::now();
                 let mut soon = self.renew_by.lock();
-                let early = *soon;
-                *soon = soon.filter(|&(_, last)| last >= now).map(|(_, last)| (last + Duration::from_millis(1), last));
-                early
+                let next = soon
+                    .filter(|&(_, last, _)| last >= now)
+                    .map(|(_, last, until)| (last + Duration::from_millis(1), last, until));
+                std::mem::replace(&mut *soon, next)
             } else {
                 None
             };
@@ -2867,22 +2870,22 @@ impl Inner {
                     }
                 };
                 let now = Instant::now();
-                match renewed {
+                let failed = match renewed {
                     Some(Ok(failed)) => {
                         lost = self.leases.renew_ok(sent, now, self.lease_grace, &failed);
+                        failed.iter().any(|(_, e)| *e != OwnershipError::Lost)
                     }
                     Some(Err(OwnershipError::Lost)) => {
                         self.leases.renew_lost_all(sent, now);
                         lost = true;
+                        false
                     }
-                    // Refused or unanswered: the late grants an early renewal was for may come due before the next
-                    // tick, so it is asked for again, spaced as above. Not past the last one's deadline, which
-                    // `renew_soon` puts under two intervals after its grant: by then it is renewed or lost.
-                    _ => {
-                        if let Some((at, last)) = early.filter(|&(_, last)| now < last + self.lease_renew * 2) {
-                            self.renew_early(at, last);
-                        }
-                    }
+                    _ => true,
+                };
+                // Refused or unanswered, for every key or some: the late grants an early renewal was for may come due
+                // before the next tick, so it is asked for again, spaced as above, until their deadlines.
+                if failed && let Some(early) = early.filter(|&(.., until)| now < until) {
+                    self.renew_early(early);
                 }
             }
             // A key taken since `first` was read and already due is stopped on the next pass.

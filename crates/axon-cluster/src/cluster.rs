@@ -496,8 +496,9 @@ pub(crate) struct Inner {
     pub lease_wake: Notify,
     pub lease_grace: Duration,
     pub lease_renew: Duration,
-    /// Set by a grant that answered late (`renew_soon`): when to renew, and the last such grant, for the renew loop.
-    pub renew_by: Mutex<Option<(Instant, Instant)>>,
+    /// Set by a grant that answered late (`renew_soon`), for the renew loop: when to renew, the last such grant, and
+    /// the latest deadline of those grants.
+    pub renew_by: Mutex<Option<(Instant, Instant, Instant)>>,
     /// One per shard of keys: a key is started, and cleared after it ends, under its gate.
     pub gates: Box<[Arc<tokio::sync::Mutex<()>>]>,
     /// Bumped under `unique` whenever every keyed actor is told to stop, so a start in flight notices.

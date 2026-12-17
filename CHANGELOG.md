@@ -39,9 +39,9 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
 - A node that held no lease and then took one renewed it one tick late. A grant that took more than half a renew
   interval could then lose every key the node held, with no fault.
 - A grant that answered later than the grace less an interval and a renewal's answer lost its key, with no fault.
-- When the early renewal of a grant that answered late failed with an error other than `Lost`, it was not tried again
-  before the next tick, and the key could be lost at its deadline with no fault that lasted. It is now tried again a
-  quarter interval later, until that grant's deadline.
+- When the early renewal of a grant that answered late failed with an error other than `Lost`, for the whole call or
+  for some keys, it was not tried again before the next tick, and the key could be lost at its deadline with no fault
+  that lasted. It is now tried again a quarter interval later, until that grant's deadline.
 - A grant at the same instant as a renewal made the renew loop renew again at once, without end, on a paused clock.
 - An eager key that a node staying a member handed to an owner that crashed before its start, or that gave up before
   the old node's release landed, was lost. A leaving node's hand-off still loses the key if the owner crashes before
