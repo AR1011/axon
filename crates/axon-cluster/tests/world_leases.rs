@@ -3,7 +3,7 @@
 //! gave up, a holder suspended past its lease, reads of a restarted acceptor's warm-up from the test's thread, and a
 //! lease watch across an acceptor's restart.
 //! Then near links, kinds that are leased beside kinds that are not, and the first renewal of a node's first lease and
-//! of a grant that answers late.
+//! of a grant that answers late, and an early renewal that fails.
 //! Keyed accounts write to a ledger fenced by the lease epoch, and a client keeps depositing throughout; tickers write
 //! it on their own.
 mod accounts;
