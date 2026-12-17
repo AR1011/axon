@@ -1948,11 +1948,14 @@ impl Inner {
             return;
         }
         // Not at the grant's own instant: `renew_ok` extends only keys granted before the renewal was sent.
-        let by = by.max(granted + Duration::from_millis(1));
-        let mut soon = self.renew_by.lock();
-        *soon = Some(soon.map_or((by, granted), |(at, last)| (at.min(by), last.max(granted))));
-        drop(soon);
+        self.renew_early(by.max(granted + Duration::from_millis(1)), granted);
         self.lease_wake.notify_one();
+    }
+
+    /// Asks the renew loop for an early renewal at `at` for the grants up to `last`, merged with any asked already.
+    fn renew_early(&self, at: Instant, last: Instant) {
+        let mut soon = self.renew_by.lock();
+        *soon = Some(soon.map_or((at, last), |(a, l)| (a.min(at), l.max(last))));
     }
 
     async fn release(&self, lease: Option<&str>, epoch: Option<u64>) {
@@ -2833,14 +2836,18 @@ impl Inner {
             if self.engine.is_closed() {
                 return;
             }
-            if renew {
-                // What it renews covers each key granted before now, so each early renewal is asked for once. A
-                // grant at this very instant is not covered (`renew_ok` needs it before the send): its renewal
-                // moves 1 ms past it, so the loop parks until then instead of renewing again at once.
+            // What it renews covers each key granted before now, so each early renewal is asked for once. A grant at
+            // this very instant is not covered (`renew_ok` needs it before the send): its renewal moves 1 ms past it,
+            // so the loop parks until then instead of renewing again at once.
+            let early = if renew {
                 let now = Instant::now();
                 let mut soon = self.renew_by.lock();
+                let early = *soon;
                 *soon = soon.filter(|&(_, last)| last >= now).map(|(_, last)| (last + Duration::from_millis(1), last));
-            }
+                early
+            } else {
+                None
+            };
             // Release any liveness-stale leases BEFORE calling `authority.renew()` so those specific
             // leases are never renewed while healthy leases on the same node continue renewing normally.
             self.expire_stale_liveness(&authority).await;
@@ -2868,7 +2875,14 @@ impl Inner {
                         self.leases.renew_lost_all(sent, now);
                         lost = true;
                     }
-                    _ => {}
+                    // Refused or unanswered: the late grants an early renewal was for may come due before the next
+                    // tick, so it is asked for again, spaced as above. Not past the last one's deadline, which
+                    // `renew_soon` puts under two intervals after its grant: by then it is renewed or lost.
+                    _ => {
+                        if let Some((at, last)) = early.filter(|&(_, last)| now < last + self.lease_renew * 2) {
+                            self.renew_early(at, last);
+                        }
+                    }
                 }
             }
             // A key taken since `first` was read and already due is stopped on the next pass.

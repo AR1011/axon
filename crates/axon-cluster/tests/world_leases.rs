@@ -679,11 +679,12 @@ struct Asked {
     renewed: Vec<tokio::time::Instant>,
 }
 
-/// How late the authority answers a grant, and each renewal.
+/// How late the authority answers a grant, and each renewal, and how many of the first renewals it refuses.
 #[derive(Clone, Copy, Default)]
 struct Slow {
     grant: Duration,
     renew: Duration,
+    refused: usize,
 }
 
 struct Timed {
@@ -703,11 +704,17 @@ impl OwnershipAuthority for Timed {
     }
 
     fn renew(&self) -> BoxFuture<'_, Result<Vec<(String, OwnershipError)>, OwnershipError>> {
-        self.asked.lock().renewed.push(tokio::time::Instant::now());
-        let answer = self.leases.renew();
+        let mut asked = self.asked.lock();
+        asked.renewed.push(tokio::time::Instant::now());
+        // Refused as `PaxosLeases` refuses a renewal while another is still out: the next one may land.
+        let answer = (asked.renewed.len() > self.slow.refused).then(|| self.leases.renew());
+        drop(asked);
         Box::pin(async move {
             tokio::time::sleep(self.slow.renew).await;
-            answer.await
+            match answer {
+                Some(answer) => answer.await,
+                None => Err(OwnershipError::Unavailable("a renewal is still out".into())),
+            }
         })
     }
 
@@ -801,7 +808,7 @@ fn a_key_taken_while_none_is_held_is_renewed_on_the_next_tick() {
 #[test]
 fn a_grant_that_answers_late_is_renewed_at_once() {
     check_seeds(seeds(0..16), |seed| {
-        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(500) };
+        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(500), ..Slow::default() };
         let after = RENEW * 5;
         let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, after);
         let first = renewed.first().map(|r| *r - asked);
@@ -816,6 +823,31 @@ fn a_grant_that_answers_late_is_renewed_at_once() {
     .unwrap();
 }
 
+/// A grant 2.1 s late at a 2.5 s grace leaves its key 0.4 s, and its early renewal is refused, answered in 50 ms. The
+/// key's renewal is tried again a quarter interval after the refused one went, 0.25 s, unless a tick comes first, and
+/// is answered 0.1 s before the deadline. Before the fix nothing armed it again: the key waited for the next tick,
+/// anywhere in the interval after the grant, and a tick more than 0.35 s after the grant was answered past the
+/// deadline, so the key was lost with no fault that lasted.
+#[test]
+fn an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later() {
+    check_seeds(seeds(0..16), |seed| {
+        let slow = Slow { grant: Duration::from_millis(2100), renew: Duration::from_millis(50), refused: 1 };
+        let (asked, renewed, lost) = one_key(seed, RENEW * 5 / 2, slow, RENEW * 5);
+        let at = |r: &tokio::time::Instant| *r - asked;
+        let after: Vec<_> = renewed.iter().map(at).collect();
+        assert_eq!(lost, 0, "seed {seed}: renewed at {after:?} after the ask");
+        let [refused, next, ..] = renewed[..] else { panic!("seed {seed}: renewed at {after:?} after the ask") };
+        assert!(at(&refused) <= slow.grant + Duration::from_millis(10), "seed {seed}: refused at {:?}", at(&refused));
+        assert!(
+            next - refused <= RENEW / 4 + Duration::from_millis(10),
+            "seed {seed}: refused at {:?}, the next at {:?}",
+            at(&refused),
+            at(&next)
+        );
+    })
+    .unwrap();
+}
+
 /// Late grants that keep coming: 30 keys asked 100 ms apart, each granted 1.9 s later at a 2.5 s grace, and renewals
 /// answered in 50 ms. Each grant wants a renewal at once, and each renewal costs the acceptors a log sync. An early
 /// renewal goes at least a quarter interval after the last one sent and covers every grant before it, so while the
@@ -824,7 +856,7 @@ fn a_grant_that_answers_late_is_renewed_at_once() {
 #[test]
 fn late_grants_that_keep_coming_are_renewed_a_quarter_interval_apart() {
     check_seeds(seeds(0..16), |seed| {
-        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(50) };
+        let slow = Slow { grant: Duration::from_millis(1900), renew: Duration::from_millis(50), ..Slow::default() };
         let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
         w.add("a", move |host| renewing(host, RENEW * 5 / 2, slow));
         w.run_until("a starts", Duration::from_secs(10), |w| w.nodes().count() == 1);
