@@ -423,6 +423,22 @@ case becomes the grace less one answer and a quarter interval: at a 4 s interval
 apart, each 1.9 s late at a 2.5 s grace, renewals answered in 50 ms) saw 32 renewals in the 2.9 s of grants on every
 seed before, and 13 after, under its bound of 15; no key is lost.
 
+An early renewal was asked for once. When it failed with an error other than `Lost`, for the whole call (a refusal
+such as `PaxosLeases`' "a renewal is still out", or no answer within `operation_timeout`) or for some keys in an `Ok`
+answer (a key whose own round failed), nothing asked for it again, and the key waited for the next tick, which can come
+an interval after the grant and so after the deadline: the key was lost with no fault that lasted. Fixed: such a
+failure asks for the early renewal again, spaced as above, so it goes a quarter interval after the failed one unless a
+tick comes first, until the latest deadline of the grants it covers. Those deadlines are under two intervals after
+their grants, so a failing authority sees at most eight more renewals for each run of late grants, and fewer the later
+they answered. `an_early_renewal_that_keeps_failing_is_tried_again_only_until_its_deadline` checks that the tries stop
+there: a late key refused in every renewal beside a key held on time, and the 4 s after its deadline see the ticks
+alone, at most 5, where tries with no end would make 16. With one refusal answered at once, a grant must take less than the grace less a quarter interval and a
+renewal's answer, the bound above for a renewal sent a quarter interval before.
+`an_early_renewal_that_fails_is_tried_again_a_quarter_interval_later` in `tests/world_leases.rs` (a grant 2.1 s late at
+a 2.5 s grace, its early renewal refused, renewals answered in 50 ms) lost the key on 10 of 16 seeds before the fix (on
+seed 10 the refused renewal went 2.101 s after the ask and the next tick came past the 2.5 s deadline; on seed 8 the
+tick went at 2.494 s and was answered past it) and passes on every seed after it.
+
 ### 5.2 One key fails alone
 
 `renew` answers `Ok` with the keys it could not extend, each with why; an error is the answer for
