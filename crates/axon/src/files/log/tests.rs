@@ -366,6 +366,45 @@ fn append_at_refuses_a_gap_and_numbers_go_on_after_a_checkpoint_and_a_trim() {
     assert_eq!((info.checkpoint, info.trimmed, info.epochs), (Some(at(3, 5)), Some(at(3, 5)), vec![(3, 6)]));
 }
 
+/// A body given in two parts is the frame of the same body in one, wherever it is split: the pinned bytes of
+/// `frames_and_headers_keep_their_bytes`, so a replica that streams a header and a payload writes what one that joins
+/// them first does, and what open reads back. It is refused as the whole body is, and a write of it cut short is cut
+/// on open like any other. A second encoder for the parts would let the two part ways.
+#[test]
+fn a_body_in_two_parts_is_framed_byte_for_byte_as_the_whole_body() {
+    let cfg = small(false);
+    let pinned = hex("1e00000040ff64dc0100000000000000010100020000000000000001000000000000006b6869");
+    let name = segment_name("log", 1);
+    let frame = |files: &MemoryFiles| now(files.read(&name)).expect("read")[HEADER as usize..].to_vec();
+    let whole = MemoryFiles::new();
+    let mut log = open(&whole, &cfg).expect("opened");
+    assert_eq!(log.append_at(b"k", at(2, 1), Bytes::from_static(b"hi")), Ok(Lsn(1)));
+    flush(&mut log);
+    assert_eq!(frame(&whole), pinned);
+    for (head, tail) in [(&b""[..], &b"hi"[..]), (b"h", b"i"), (b"hi", b"")] {
+        let files = MemoryFiles::new();
+        let mut log = open(&files, &cfg).expect("opened");
+        assert_eq!(log.append_at_parts(b"k", at(2, 3), head, tail), Err(LogError::Gap { have: 0 }));
+        assert_eq!(log.append_at_parts(b"k", at(2, 1), head, tail), Ok(Lsn(1)));
+        assert_eq!(log.append_at_parts(b"k", at(2, 1), head, tail), Err(LogError::Gap { have: 1 }));
+        assert_eq!(log.append_at_parts(b"k", at(1, 1), head, tail), Err(LogError::Fenced { fence: 2 }));
+        // 1024 bytes is the largest record: one more in either part is over it.
+        assert_eq!(log.append_at_parts(b"k", at(2, 2), &[0; 1000], &[0; 25]), Err(LogError::TooLarge));
+        assert_eq!(log.append_at_parts(b"k", at(2, 2), &[0; 1025], &[]), Err(LogError::TooLarge));
+        flush(&mut log);
+        assert_eq!(frame(&files), pinned, "{head:?} then {tail:?}");
+        assert_eq!(entries(&reopen(&files, &log), b"k"), [record(2, 1, "hi")]);
+        // The write cut one byte short of its 38: open cuts the 37, and the record goes again.
+        let torn = copy(&files);
+        now(torn.apply(vec![FileOp::Truncate(name.clone(), HEADER + 37)])).expect("cut");
+        let mut again = open(&torn, &cfg).expect("opened");
+        assert_eq!((again.stats().truncated_bytes, entries(&again, b"k")), (37, vec![]));
+        assert_eq!(again.append_at_parts(b"k", at(2, 1), head, tail), Ok(Lsn(1)));
+        flush(&mut again);
+        assert_eq!(frame(&torn), pinned, "{head:?} then {tail:?} after the cut");
+    }
+}
+
 /// A replica that took a snapshot moves a key's numbers past its last record, or starts a key there, and goes on
 /// from them across an open; the records it passed go, and their segment with them.
 #[test]

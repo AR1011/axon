@@ -60,6 +60,7 @@ Log::open(files: Arc<dyn Files>, cfg: LogConfig) -> FileFuture<Log>
               max_unwritten_bytes 64 MiB, max_write_bytes 8 MiB, max_bytes 4 GiB, max_keys 1 << 20 }
 log.append(key, epoch, body) -> Result<Appended { lsn, at: Address { epoch, seq } }, LogError>
 log.append_at(key, at, body) -> Result<Lsn, LogError>          a replica's write: Gap { have } unless at.seq is the next
+log.append_at_parts(key, at, head, tail) -> Result<Lsn, LogError>   the same frame, its body given in two parts
 log.fence(key, epoch) -> Result<(Lsn, Vec<(epoch, length)>), LogError>
 log.checkpoint(key, through, state) / trim(key, through) / remove(key) -> Result<Lsn, LogError>
 log.skip_to(key, through) -> Result<Lsn, LogError>             a trim frame past the last record: a replica's snapshot

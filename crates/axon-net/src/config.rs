@@ -415,7 +415,8 @@ pub struct Limits {
     pub outbound_frames: usize,
     pub outbound_bytes: usize,
     pub inbound_frames: usize,
-    /// Charged per delivered payload and held until the application drops the frame.
+    /// Charged per delivered payload and held until the application drops the frame, or takes it in a batch
+    /// ([`Receiver::recv_batch`](crate::Receiver::recv_batch)).
     pub inbound_bytes: usize,
     pub write_batch_frames: usize,
     pub write_batch_bytes: usize,

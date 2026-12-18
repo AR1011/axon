@@ -21,7 +21,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
-use super::{AnswerCore, Link, Outcome, OwnedBudgetPermit, Reply, ReplyCore, Sink, end, ended};
+use super::{Link, Outcome, OwnedBudgetPermit, Reply, ReplyCore, ReplyRef, Sink, end, ended};
 use crate::wire::{ADMITTED, BODY, CREDIT, END, NO_REPLY, PART, WireProtocol};
 use crate::{CallError, Rejection};
 
@@ -505,27 +505,19 @@ where
 {
     let Reply { mut answer, encode } = reply;
     answer.answered = true;
-    let (refused, mut cut) = match &answer.core {
-        AnswerCore::Pooled { link, slot } => {
-            let s = link.reply_slab().slot(*slot);
-            if s.state.reply() {
-                s.finish(link, Outcome::End(Rejection::InvalidMessage as u8));
-            }
-            drop(answer);
-            (true, None)
-        }
-        AnswerCore::Heap(core) => {
-            let core = core.clone();
-            let claimed = core.state.reply();
-            drop(answer);
-            let refused = core.flow().is_none();
-            if refused && claimed {
-                core.finish(Outcome::End(Rejection::InvalidMessage as u8));
-            }
-            // Made now, so that a future dropped unpolled cuts the reply.
-            (refused, (claimed && !refused).then(|| Cut { core, code: Some(NO_REPLY) }))
-        }
+    let claimed = answer.core.state().reply();
+    // Only a reply on the heap can be one in parts.
+    let core = match &answer.core {
+        ReplyRef::Heap(core) if core.flow().is_some() => Some(core.clone()),
+        _ => None,
     };
+    let refused = core.is_none();
+    if refused && claimed {
+        answer.core.finish(Outcome::End(Rejection::InvalidMessage as u8));
+    }
+    drop(answer);
+    // Made now, so that a future dropped unpolled cuts the reply.
+    let mut cut = core.filter(|_| claimed).map(|core| Cut { core, code: Some(NO_REPLY) });
     async move {
         if refused {
             return Err(CallError::Rejected(Rejection::InvalidMessage).into());

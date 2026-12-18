@@ -90,8 +90,9 @@ impl<R> Drop for ReplyTo<R> {
 #[must_use = "futures do nothing unless polled"]
 pub struct Request<M: Send + 'static, R> {
     mailbox: Arc<Mailbox<M>>,
-    /// Unsent message for the fast inline `admit` path (avoids a second `Arc<Mailbox>` clone in `SendMessage`).
+    /// The message and its weight until the first poll, which admits it at once when there is room.
     pending: Option<(M, usize)>,
+    /// The message waiting for room.
     send: Option<SendMessage<M>>,
     reply: Arc<Slot<R>>,
     deadline: Option<Duration>,
@@ -176,17 +177,18 @@ impl<M: Send + 'static, R> Future for Request<M, R> {
             return Poll::Ready(Err(RequestError::RequestLimit));
         }
         if let Some((msg, bytes)) = this.pending.take() {
-            if bytes <= this.mailbox.limits.max_message_bytes {
-                let res = if this.spin {
-                    crate::runtime::run_here(|| this.mailbox.admit(msg, bytes))
-                } else {
-                    this.mailbox.admit(msg, bytes)
-                };
-                if let Err(reject) = res {
-                    this.send = Some(ActorRef(this.mailbox.clone()).send(reject.message, this.deadline));
-                }
+            let mailbox = &this.mailbox;
+            let admit = |msg| mailbox.admit(msg, bytes).map_err(|reject| reject.message);
+            // A message over the limit is refused, and counted, by the send.
+            let refused = if bytes > mailbox.limits.max_message_bytes {
+                Err(msg)
+            } else if this.spin {
+                crate::runtime::run_here(|| admit(msg))
             } else {
-                this.send = Some(ActorRef(this.mailbox.clone()).send(msg, this.deadline));
+                admit(msg)
+            };
+            if let Err(msg) = refused {
+                this.send = Some(ActorRef(mailbox.clone()).send_weighed(msg, bytes, this.deadline));
             }
         }
         if let Some(send) = &mut this.send {

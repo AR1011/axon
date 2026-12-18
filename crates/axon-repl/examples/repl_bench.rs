@@ -53,6 +53,42 @@ async fn start_cluster(names: &[&str]) -> Vec<Node> {
     nodes
 }
 
+/// The payloads of one proposal in the `batch64` rows.
+const BATCH: usize = 64;
+
+/// Runs `per` proposals one after another on each of `inflight` tasks. Returns the seconds all of them took and the
+/// time of one in microseconds at p50, p99 and p99.9. A proposal is timed from its first poll, so what `propose` does
+/// to build it is left out.
+async fn measure<F, Fut>(inflight: usize, per: usize, propose: F) -> (f64, [f64; 3])
+where
+    F: Fn() -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = ()> + Send,
+{
+    let t0 = Instant::now();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..inflight {
+        let propose = propose.clone();
+        set.spawn(async move {
+            let mut lats = Vec::with_capacity(per);
+            for _ in 0..per {
+                let proposal = propose();
+                let s = Instant::now();
+                proposal.await;
+                lats.push(s.elapsed().as_nanos() as u64);
+            }
+            lats
+        });
+    }
+    let mut all = Vec::with_capacity(inflight * per);
+    while let Some(res) = set.join_next().await {
+        all.extend(res.unwrap());
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    all.sort_unstable();
+    let pct = |q: f64| all[((all.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+    (secs, [pct(0.50), pct(0.99), pct(0.999)])
+}
+
 async fn run_suite(label: &str, use_disk: bool) {
     let names = ["r1", "r2", "r3"];
     let nodes = start_cluster(&names).await;
@@ -101,80 +137,39 @@ async fn run_suite(label: &str, use_disk: bool) {
 
     for &(inflight, total) in levels {
         let per = (total / inflight).max(4);
-        let actual = per * inflight;
-        let t0 = Instant::now();
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..inflight {
-            let p = primary.clone();
-            let payload = payload.clone();
-            set.spawn(async move {
-                let mut lats = Vec::with_capacity(per);
-                for _ in 0..per {
-                    let s = Instant::now();
-                    p.propose(epoch, payload.clone()).await.unwrap();
-                    lats.push(s.elapsed().as_nanos() as u64);
-                }
-                lats
-            });
-        }
-        let mut all = Vec::with_capacity(actual);
-        while let Some(res) = set.join_next().await {
-            all.extend_from_slice(&res.unwrap());
-        }
-        let secs = t0.elapsed().as_secs_f64();
-        all.sort_unstable();
-        let pct = |q: f64| all[((all.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+        let (p, payload) = (primary.clone(), payload.clone());
+        let (secs, [p50, p99, p999]) = measure(inflight, per, move || {
+            let (p, payload) = (p.clone(), payload.clone());
+            async move {
+                p.propose(epoch, payload).await.unwrap();
+            }
+        })
+        .await;
         println!(
-            "{label:<14} single inflight={inflight:>4} commits/s={:>9.0} p50={:>7.1}us p99={:>8.1}us p99.9={:>8.1}us",
-            actual as f64 / secs,
-            pct(0.50),
-            pct(0.99),
-            pct(0.999),
+            "{label:<14} single inflight={inflight:>4} commits/s={:>9.0} p50={p50:>7.1}us p99={p99:>8.1}us p99.9={p999:>8.1}us",
+            (per * inflight) as f64 / secs,
         );
     }
 
     let batch_levels: &[(usize, usize)] = if use_disk { &[(16, 400)] } else { &[(16, 2000), (64, 4000)] };
     for &(inflight, batches) in batch_levels {
         let per = (batches / inflight).max(2);
-        let actual_batches = per * inflight;
-        let batch_sz = 64usize;
-        let t0 = Instant::now();
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..inflight {
-            let p = primary.clone();
-            let payload = payload.clone();
-            set.spawn(async move {
-                let mut lats = Vec::with_capacity(per);
-                for _ in 0..per {
-                    let items = vec![payload.clone(); batch_sz];
-                    let s = Instant::now();
-                    p.propose_batch(epoch, items).await.unwrap();
-                    lats.push(s.elapsed().as_nanos() as u64);
-                }
-                lats
-            });
-        }
-        let mut all = Vec::with_capacity(actual_batches);
-        while let Some(res) = set.join_next().await {
-            all.extend_from_slice(&res.unwrap());
-        }
-        let secs = t0.elapsed().as_secs_f64();
-        all.sort_unstable();
-        let pct = |q: f64| all[((all.len() - 1) as f64 * q) as usize] as f64 / 1e3;
+        let (p, payload) = (primary.clone(), payload.clone());
+        let (secs, [p50, p99, p999]) = measure(inflight, per, move || {
+            let (p, items) = (p.clone(), vec![payload.clone(); BATCH]);
+            async move {
+                p.propose_batch(epoch, items).await.unwrap();
+            }
+        })
+        .await;
         println!(
-            "{label:<14} batch64 inflight={inflight:>3} entries/s={:>9.0} p50={:>7.1}us p99={:>8.1}us p99.9={:>8.1}us",
-            (actual_batches * batch_sz) as f64 / secs,
-            pct(0.50),
-            pct(0.99),
-            pct(0.999),
+            "{label:<14} batch64 inflight={inflight:>3} entries/s={:>9.0} p50={p50:>7.1}us p99={p99:>8.1}us p99.9={p999:>8.1}us",
+            (per * inflight * BATCH) as f64 / secs,
         );
     }
 
-    for g in groups {
-        if let Ok(g) = Arc::try_unwrap(g) {
-            drop(g);
-        }
-    }
+    // The groups close their files before the directories go.
+    drop((primary, groups));
     for dir in tmp_dirs {
         let _ = std::fs::remove_dir_all(dir);
     }

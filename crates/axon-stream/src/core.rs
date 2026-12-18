@@ -252,7 +252,8 @@ const PARKED_KEYS: usize = 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wake {
     Local(u64),
-    /// The downstream node has events to push on the lane.
+    /// The downstream node has events to push on the lane. Given once, and again only after
+    /// [`next_push`](RelayCore::next_push) for the node and lane has returned `None`: ask until it does.
     Peer(Arc<str>, Lane),
     Reconcile,
     /// The namespace's [`Demand`] changes wait to be taken, where none did.
@@ -1241,7 +1242,8 @@ struct Channel {
     /// it is in flight waits for an answer and goes in one push, not a call for each publish, unless a reset or an end
     /// comes.
     drained: Option<u64>,
-    /// True once a `Wake::Peer` was emitted for this channel and not yet drained to `None`.
+    /// A publish has woken the channel's pump, which has not yet found nothing to send. Until it does, a publish
+    /// wakes it no further: whoever takes a [`Wake::Peer`] asks [`next_push`](RelayCore::next_push) until `None`.
     peer_woken: bool,
 }
 
@@ -3280,10 +3282,26 @@ impl<A: Authorizer> RelayCore<A> {
         Some((id, wire::encode_push_with_len(id.channel, id.seq, &push, wire_len)))
     }
 
-    /// Builds the next push plan without serializing its payload so callers can run `wire::encode_push`
-    /// outside the core lock across downstream peers in parallel.
-    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    /// [`next_push`](Self::next_push) before it is encoded, with its encoded length: a node encodes it once the
+    /// core's lock is free, so the pumps of a stream's children encode side by side.
     pub(crate) fn next_push_plan(
+        &mut self,
+        node: &str,
+        lane: Lane,
+        now: Instant,
+        rtt: Option<Duration>,
+    ) -> Option<(PushId, Arc<Push>, usize)> {
+        let plan = self.plan_push(node, lane, now, rtt);
+        // Nothing to send, whichever way: the channel's next publish wakes its pump again.
+        if plan.is_none()
+            && let Some(channel) = self.downstream.get_mut(node).and_then(|d| d.lane(lane))
+        {
+            channel.peer_woken = false;
+        }
+        plan
+    }
+
+    fn plan_push(
         &mut self,
         node: &str,
         lane: Lane,
@@ -3316,14 +3334,10 @@ impl<A: Authorizer> RelayCore<A> {
                 || entry.unacked.len() >= MAX_PUSHES_IN_FLIGHT
                 || budget < least
             {
-                entry.peer_woken = false;
                 return None;
             }
             let (room, slots) = self.cap_room(node, lane);
             if slots == 0 || room < least {
-                if let Some(ch) = self.downstream.get_mut(node).and_then(|d| d.lane(lane)) {
-                    ch.peer_woken = false;
-                }
                 // Once a wait: a channel asked again before the cap frees room still waits the same wait.
                 let peer_node = self.downstream.get(node).expect("looked up above").peer.node.clone();
                 if self.capped.insert((peer_node, lane)) {
@@ -3362,6 +3376,8 @@ impl<A: Authorizer> RelayCore<A> {
         let mut charges: Vec<(u64, QueueUsage)> = Vec::with_capacity(init_cap);
         let mut charge_idx: Option<HashMap<u64, usize, IdHash>> = None;
         let mut pass_num = 0usize;
+        // One ready branch, as when a stream fans out to many children: the passes below, without what each costs
+        // to find the one branch again and its charge so far.
         if entry.ready.len() == 1 && push.items.len() < cfg.max_push_items {
             scratch_pass.clear();
             entry.ready.collect_from(entry.resume, 1, scratch_pass);
@@ -3426,7 +3442,8 @@ impl<A: Authorizer> RelayCore<A> {
                                 if charge != QueueUsage::default() && hub.discharge(id, charge) {
                                     entry.ready.insert(id);
                                 }
-                                if !more {
+                                // On while it is ready, as the passes below go.
+                                if entry.ready.is_empty() {
                                     break;
                                 }
                                 continue;
@@ -3571,7 +3588,6 @@ impl<A: Authorizer> RelayCore<A> {
             entry.resume = id;
         }
         if push.items.is_empty() {
-            entry.peer_woken = false;
             return None;
         }
         // Under half a push, and nothing left out for room: a branch reading back from its ring has more each pass.

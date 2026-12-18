@@ -653,8 +653,8 @@ impl Log {
         self.append_at_parts(key, at, &body, &[])
     }
 
-    /// Appends a record at exact sequence `at` from two borrowed slices (`head` followed by `tail`) without
-    /// allocating an intermediate contiguous `Bytes` buffer.
+    /// [`append_at`](Self::append_at) of a body in two parts, `head` then `tail`: the same frame, byte for byte, without
+    /// the caller joining them first.
     pub fn append_at_parts(&mut self, key: &[u8], at: Address, head: &[u8], tail: &[u8]) -> Result<Lsn, LogError> {
         let body_len = head.len() + tail.len();
         self.admit(key, body_len, true)?;
@@ -669,72 +669,11 @@ impl Log {
             return Err(LogError::Gap { have });
         }
         let key_bytes = kv.map(|(kb, _)| kb.clone());
-        Ok(Lsn(self.push_record_parts(key, key_bytes, at, head, tail)))
-    }
-
-    fn push_record_parts(
-        &mut self,
-        key: &[u8],
-        known_key: Option<Bytes>,
-        at: Address,
-        head: &[u8],
-        tail: &[u8],
-    ) -> u64 {
-        let frame_len = FRAME + key.len() + head.len() + tail.len();
-        let (lsn, len) = (self.next, frame_len as u64);
-        self.next += 1;
-        let (segment, offset) = match self.segments.iter_mut().next_back() {
-            Some((&first, s)) if s.end + len <= if s.size > 0 { s.size } else { self.cfg.segment_bytes } => {
-                s.end += len;
-                s.last = lsn;
-                (first, s.end - len)
-            }
-            _ => {
-                let size = if self.cfg.preallocate { self.cfg.segment_bytes } else { 0 };
-                let s = Segment {
-                    first: lsn,
-                    size,
-                    filled: 0,
-                    end: HEADER + len,
-                    last: lsn,
-                    live: 0,
-                    killed: 0,
-                    keys: BTreeMap::new(),
-                    meta_slots: BTreeMap::new(),
-                    made: false,
-                    written: 0,
-                    cut: false,
-                    created_ms: 0,
-                };
-                self.segments.insert(lsn, s);
-                (lsn, HEADER)
-            }
-        };
-        if let Some(back) = self.unwritten.back_mut()
-            && back.segment == segment
-            && back.len + frame_len <= self.cfg.max_write_bytes
-            && let Queued::Buf(buf) = &mut back.frame
-        {
-            encode_into_parts(buf, lsn, RECORD, key, at, head, tail);
-            back.last_lsn = lsn;
-            back.len += frame_len;
-        } else {
-            let cap = frame_len.max(4096).min(self.cfg.max_write_bytes);
-            let mut buf = BytesMut::with_capacity(cap);
-            encode_into_parts(&mut buf, lsn, RECORD, key, at, head, tail);
-            self.unwritten.push_back(Unwritten {
-                last_lsn: lsn,
-                segment,
-                offset,
-                len: frame_len,
-                frame: Queued::Buf(buf),
-            });
-        }
-        self.unwritten_bytes += frame_len;
-        let loc = Loc { lsn, offset, len: len as u32 };
+        let loc = self.place(key, RECORD, at, head, tail);
+        // Only a META frame's body goes into the index.
         self.apply_tail(key, Applied { kind: RECORD, at, fence: 0, body: &[], loc });
-        self.queue_durable_op(key, known_key, RECORD, at, loc);
-        lsn
+        self.queue_durable_op(key, key_bytes, RECORD, at, loc);
+        Ok(Lsn(loc.lsn))
     }
 
     /// Raises the key's fence to `epoch` at once: every later write from an older epoch is refused, and so is a fence
@@ -899,9 +838,9 @@ impl Log {
         self.meta.get_key_value(slot).map_or_else(|| Bytes::copy_from_slice(slot), |(k, _)| k.clone())
     }
 
-    /// Frames, places and indexes a change.
-    fn push(&mut self, key: &[u8], known_key: Option<Bytes>, kind: u8, at: Address, body: Bytes, fence: u64) -> u64 {
-        let frame_len = FRAME + key.len() + body.len();
+    /// Frames a change, its body `head` then `tail`, and places it at the tail: where it is.
+    fn place(&mut self, key: &[u8], kind: u8, at: Address, head: &[u8], tail: &[u8]) -> Loc {
+        let frame_len = FRAME + key.len() + head.len() + tail.len();
         let (lsn, len) = (self.next, frame_len as u64);
         self.next += 1;
         let (segment, offset) = match self.segments.iter_mut().next_back() {
@@ -936,13 +875,13 @@ impl Log {
             && back.len + frame_len <= self.cfg.max_write_bytes
             && let Queued::Buf(buf) = &mut back.frame
         {
-            encode_into(buf, lsn, kind, key, at, &body);
+            encode_into(buf, lsn, kind, key, at, head, tail);
             back.last_lsn = lsn;
             back.len += frame_len;
         } else {
             let cap = frame_len.max(4096).min(self.cfg.max_write_bytes);
             let mut buf = BytesMut::with_capacity(cap);
-            encode_into(&mut buf, lsn, kind, key, at, &body);
+            encode_into(&mut buf, lsn, kind, key, at, head, tail);
             self.unwritten.push_back(Unwritten {
                 last_lsn: lsn,
                 segment,
@@ -952,7 +891,13 @@ impl Log {
             });
         }
         self.unwritten_bytes += frame_len;
-        let loc = Loc { lsn, offset, len: len as u32 };
+        Loc { lsn, offset, len: len as u32 }
+    }
+
+    /// Frames, places and indexes a change.
+    fn push(&mut self, key: &[u8], known_key: Option<Bytes>, kind: u8, at: Address, body: Bytes, fence: u64) -> u64 {
+        let loc = self.place(key, kind, at, &body, &[]);
+        let lsn = loc.lsn;
         if kind == META {
             let slot_bytes = known_key.unwrap_or_else(|| self.meta_slot_bytes(key));
             self.apply_meta_tail(slot_bytes.clone(), at, body.clone(), loc);

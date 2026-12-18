@@ -490,9 +490,10 @@ enum Command {
     Flush(oneshot::Sender<()>),
 }
 
+/// A sender waiting for room in the outbox, in the order it began to wait.
 struct OutboxWaiter {
     id: u64,
-    waker: Option<Waker>,
+    waker: Waker,
 }
 
 struct OutboxState {
@@ -509,6 +510,10 @@ struct OutboxState {
     writer_spawned: bool,
     writer_waiting: bool,
     next_waiter_id: u64,
+    /// The senders waiting for room, woken first come first. Room is not kept for the one woken: a sender that asks
+    /// before it runs takes it, and the woken one goes back to the front. Kept for it, room stood empty until its
+    /// task ran, and each write took the one frame of the one sender woken: measured with 32k calls in flight over
+    /// an outbox of 4096, one run in six fell from 1.25M calls a second to 0.25M.
     waiters: VecDeque<OutboxWaiter>,
 }
 
@@ -570,25 +575,17 @@ impl OutboxState {
         (false, wake)
     }
 
-    /// Pops up to `count` waiting sender wakers in FIFO order into `out`.
-    #[inline]
-    fn take_sender_wakers(&mut self, count: usize, out: &mut Vec<Waker>) {
-        let mut taken = 0usize;
-        while taken < count {
-            let Some(w) = self.waiters.pop_front() else { break };
-            if let Some(waker) = w.waker {
-                out.push(waker);
-                taken += 1;
-            }
-        }
+    /// Takes out of the line the senders that an outbox of `max_frames` has room for, to be woken once the lock is
+    /// free. A closing outbox passes `usize::MAX`, which takes them all.
+    fn take_waiters(&mut self, max_frames: usize, out: &mut Vec<Waker>) {
+        let count = max_frames.saturating_sub(self.queued_frames).min(self.waiters.len());
+        out.extend(self.waiters.drain(..count).map(|w| w.waker));
     }
 
-    fn drain_all_sender_wakers(&mut self, out: &mut Vec<Waker>) {
-        while let Some(w) = self.waiters.pop_front() {
-            if let Some(waker) = w.waker {
-                out.push(waker);
-            }
-        }
+    /// Whether sender `id` was still in the line, which it now leaves.
+    fn forget_waiter(&mut self, id: u64) -> bool {
+        let at = self.waiters.iter().position(|w| w.id == id);
+        at.is_some_and(|at| self.waiters.remove(at).is_some())
     }
 }
 
@@ -658,13 +655,26 @@ impl Outbox {
         credit: CreditGuard<'_>,
         stamp: impl FnOnce() -> Option<Instant>,
     ) -> Result<(), SubmitReason> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return Err(SubmitReason::Closed);
         }
         if st.queued_frames >= self.max_frames {
             return Err(SubmitReason::Full);
         }
+        self.queue_frame(shared, st, frame, credit, stamp);
+        Ok(())
+    }
+
+    /// Queues a frame there is room for and tells the writer.
+    fn queue_frame(
+        &self,
+        shared: &Arc<Shared>,
+        mut st: std::sync::MutexGuard<'_, OutboxState>,
+        frame: &mut Option<Frame>,
+        credit: CreditGuard<'_>,
+        stamp: impl FnOnce() -> Option<Instant>,
+    ) {
         let f = frame.take().expect("unadmitted frame");
         let cost = credit.disarm();
         shared.queued.queue(|| {
@@ -676,7 +686,6 @@ impl Outbox {
         let (spawn, wake) = st.take_wake();
         drop(st);
         self.signal_writer(shared, spawn, wake);
-        Ok(())
     }
 
     async fn push_frame(
@@ -686,81 +695,60 @@ impl Outbox {
         credit: CreditGuard<'_>,
         stamp: impl FnOnce() -> Option<Instant>,
     ) -> Result<(), SubmitReason> {
-        let mut credit = Some(credit);
-        let mut stamp = Some(stamp);
+        /// A sender's place in the line for room. Woken, it is out of the line: dropped before it asks again, it
+        /// wakes the next for the room it was woken for.
         struct Waiter<'a> {
             outbox: &'a Outbox,
             id: Option<u64>,
-            popped_for_wake: bool,
         }
         impl Drop for Waiter<'_> {
             fn drop(&mut self) {
                 let Some(id) = self.id.take() else { return };
-                let next_waker = {
+                let next = {
                     let mut st = self.outbox.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(pos) = st.waiters.iter().position(|w| w.id == id) {
-                        st.waiters.remove(pos);
-                        None
-                    } else if self.popped_for_wake && !st.closed && st.queued_frames < self.outbox.max_frames {
-                        let mut one = Vec::with_capacity(1);
-                        st.take_sender_wakers(1, &mut one);
-                        one.pop()
+                    let woken = !st.forget_waiter(id);
+                    if woken && !st.closed && st.queued_frames < self.outbox.max_frames {
+                        st.waiters.pop_front()
                     } else {
                         None
                     }
                 };
-                if let Some(waker) = next_waker {
-                    waker.wake();
+                if let Some(next) = next {
+                    next.waker.wake();
                 }
             }
         }
-        let mut waiter = Waiter { outbox: self, id: None, popped_for_wake: false };
+        let mut admit = Some((credit, stamp));
+        let mut waiter = Waiter { outbox: self, id: None };
         std::future::poll_fn(|cx| {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
-                if let Some(id) = waiter.id.take()
-                    && let Some(pos) = st.waiters.iter().position(|w| w.id == id)
-                {
-                    st.waiters.remove(pos);
-                }
                 return Poll::Ready(Err(SubmitReason::Closed));
             }
-            if st.queued_frames < self.max_frames {
-                if let Some(id) = waiter.id.take()
-                    && let Some(pos) = st.waiters.iter().position(|w| w.id == id)
-                {
-                    st.waiters.remove(pos);
-                }
-                let f = frame.take().expect("unadmitted frame");
-                let cost = credit.take().expect("credit").disarm();
-                let stamped = stamp.take().expect("stamp")();
-                shared.queued.queue(|| {
-                    st.queue.push_back(Command::Frame(f, cost, stamped));
-                    st.queued_frames += 1;
-                    st.queued_bytes += cost as usize;
-                    self.queued_len.store(st.queued_frames, Relaxed);
-                });
-                let (spawn, wake) = st.take_wake();
-                drop(st);
-                self.signal_writer(shared, spawn, wake);
-                return Poll::Ready(Ok(()));
-            }
             let waker = cx.waker().clone();
-            if let Some(id) = waiter.id {
-                if let Some(slot) = st.waiters.iter_mut().find(|w| w.id == id) {
-                    slot.waker = Some(waker);
-                } else {
-                    // We were popped to wake, lost a race with another sender: re-queue at front for fairness.
-                    st.waiters.push_front(OutboxWaiter { id, waker: Some(waker) });
+            if st.queued_frames >= self.max_frames {
+                match waiter.id {
+                    Some(id) => match st.waiters.iter_mut().find(|w| w.id == id) {
+                        Some(place) => place.waker = waker,
+                        // Woken for room another sender took first: first in line again.
+                        None => st.waiters.push_front(OutboxWaiter { id, waker }),
+                    },
+                    None => {
+                        let id = st.next_waiter_id;
+                        st.next_waiter_id = id.wrapping_add(1);
+                        st.waiters.push_back(OutboxWaiter { id, waker });
+                        waiter.id = Some(id);
+                    }
                 }
-            } else {
-                let id = st.next_waiter_id;
-                st.next_waiter_id = st.next_waiter_id.wrapping_add(1);
-                st.waiters.push_back(OutboxWaiter { id, waker: Some(waker) });
-                waiter.id = Some(id);
-                waiter.popped_for_wake = true;
+                return Poll::Pending;
             }
-            Poll::Pending
+            // Out of the line, so that its drop wakes no other.
+            if let Some(id) = waiter.id.take() {
+                st.forget_waiter(id);
+            }
+            let (credit, stamp) = admit.take().expect("admitted once");
+            self.queue_frame(shared, st, frame, credit, stamp);
+            Poll::Ready(Ok(()))
         })
         .await
     }
@@ -791,7 +779,7 @@ impl Outbox {
         let wake_writer = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
-            st.drain_all_sender_wakers(&mut wakers);
+            st.take_waiters(usize::MAX, &mut wakers);
             let wake_writer = st.writer_waiting;
             if wake_writer {
                 st.writer_waiting = false;
@@ -814,7 +802,7 @@ impl Outbox {
             st.queued_frames = 0;
             st.queued_bytes = 0;
             self.queued_len.store(0, Relaxed);
-            st.drain_all_sender_wakers(&mut wakers);
+            st.take_waiters(usize::MAX, &mut wakers);
             std::mem::take(&mut st.queue)
         };
         let mut credit = 0usize;
@@ -1057,7 +1045,16 @@ struct Writer {
 }
 
 impl Writer {
-    fn encode(&mut self, frame: &Frame, credit: u32, queued: Option<Instant>, c: &Counters) -> Result<(), Error> {
+    /// Takes a frame into the batch: encoded whole into `out`, or its header and prefix into `headers` when its
+    /// payload is written from where it lies.
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        credit: u32,
+        queued: Option<Instant>,
+        c: &Counters,
+        headers: Option<&mut Vec<u8>>,
+    ) -> Result<(), Error> {
         let started = queued.map(|at| {
             let now = Instant::now();
             if let Some(t) = &c.timings {
@@ -1066,7 +1063,10 @@ impl Writer {
             now
         });
         self.credit += credit as usize;
-        self.compressed += self.encoder.encode(frame, &mut self.out)? as u32;
+        self.compressed += match headers {
+            Some(headers) => self.encoder.encode_header_only(frame, headers),
+            None => self.encoder.encode(frame, &mut self.out)?,
+        } as u32;
         if let (Some(at), Some(t)) = (started, &c.timings) {
             t.encode.record(at.elapsed());
         }
@@ -1304,7 +1304,7 @@ impl Sender {
         };
         let c = &s.counters;
         let cost = credit.disarm();
-        if let Err(e) = w.encode(frame, cost, self.stamp(), c) {
+        if let Err(e) = w.encode(frame, cost, self.stamp(), c, None) {
             s.close(e);
             return Ok(());
         }
@@ -1405,10 +1405,12 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// Counts `taken` frames out of the inbox, and tells the read loop of the room at once when it may be waiting
+    /// for it.
     #[inline]
-    fn account_pop(&mut self) {
+    fn account_pop(&mut self, taken: usize) {
         let inbox = &self.sender.shared.inbox;
-        self.popped += 1;
+        self.popped += taken;
         if self.local.is_empty() || self.popped >= 64 || inbox.max_frames <= 64 || inbox.sender_waiting.load(Relaxed) {
             inbox.on_pop_batch(std::mem::take(&mut self.popped));
         }
@@ -1457,36 +1459,32 @@ impl Receiver {
     /// Yields frames in wire order, then the terminal reason once drained.
     pub async fn recv(&mut self) -> Result<Received, Error> {
         if let Some((frame, cost)) = self.local.pop_front() {
-            self.account_pop();
+            self.account_pop(1);
             return Ok(Received { frame, _credit: InboundCredit(self.sender.shared.clone(), cost) });
         }
         self.refill_local().await?;
         let (frame, cost) = self.local.pop_front().expect("refilled non-empty local queue");
-        self.account_pop();
+        self.account_pop(1);
         Ok(Received { frame, _credit: InboundCredit(self.sender.shared.clone(), cost) })
     }
 
-    /// Yields up to `max` frames in wire order into `dst`, releasing their inbound byte credit in one batch.
-    /// Avoids per-frame `Arc` reference-count traffic when the caller processes frames immediately.
+    /// Appends the frames that are waiting to `dst`, in wire order and at most `max` (at least one), and returns how
+    /// many; it waits only when none is. The terminal reason comes once all are taken, as with [`recv`](Self::recv).
+    ///
+    /// The frames give their inbound byte credit back here, not when they drop, which saves a count on each. So
+    /// they no longer hold the peer back: a caller that keeps them holds up to `inbound_bytes` more than the limit.
     pub async fn recv_batch(&mut self, dst: &mut Vec<Frame>, max: usize) -> Result<usize, Error> {
-        let max = max.max(1);
         if self.local.is_empty() {
             self.refill_local().await?;
         }
-        let take = self.local.len().min(max);
-        dst.reserve(take);
+        let take = self.local.len().min(max.max(1));
         let mut credit = 0usize;
-        for _ in 0..take {
-            let (frame, cost) = self.local.pop_front().expect("bounded by local.len()");
+        dst.extend(self.local.drain(..take).map(|(frame, cost)| {
             credit += cost as usize;
-            dst.push(frame);
-        }
+            frame
+        }));
         self.sender.shared.in_bytes.release(credit);
-        self.popped += take;
-        let inbox = &self.sender.shared.inbox;
-        if self.local.is_empty() || self.popped >= 64 || inbox.max_frames <= 64 || inbox.sender_waiting.load(Relaxed) {
-            inbox.on_pop_batch(std::mem::take(&mut self.popped));
-        }
+        self.account_pop(take);
         Ok(take)
     }
 }
@@ -1902,6 +1900,7 @@ impl ReadState {
         let mut rx_compressed = 0u64;
         let mut batch_cost = 0usize;
         let mut avail = shared.in_bytes.available_fast();
+        let start_len = pending.len();
         let flush_counters = |rx_f: &mut u64, rx_b: &mut u64, rx_c: &mut u64| {
             if *rx_f > 0 {
                 c.rx_frames.fetch_add(*rx_f, Relaxed);
@@ -1910,39 +1909,28 @@ impl ReadState {
                 (*rx_f, *rx_b, *rx_c) = (0, 0, 0);
             }
         };
-        let commit_credit =
-            |pending: &mut VecDeque<(Frame, u32)>, cost: &mut usize, start_len: usize| -> Result<bool, Error> {
-                let need = std::mem::take(cost);
-                if need == 0 {
-                    return Ok(true);
-                }
-                match shared.in_bytes.try_acquire(need) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => {
-                        // Roll back only frames added during this drain call; caller will retry cleanly.
-                        pending.truncate(start_len);
-                        Ok(false)
-                    }
-                    Err(()) => {
-                        pending.truncate(start_len);
-                        Err(Error::Closed)
-                    }
-                }
-            };
-        let start_len = pending.len();
+        // Takes the credit of the frames this call put into `pending`. Only this loop takes inbound credit and a
+        // release only adds room, so what `avail` showed is still there unless the session closed.
+        let commit_credit = |pending: &mut VecDeque<(Frame, u32)>, cost: &mut usize| -> Result<(), Error> {
+            let need = std::mem::take(cost);
+            if need == 0 || shared.in_bytes.try_acquire(need) == Ok(true) {
+                return Ok(());
+            }
+            // Their credit was never taken, so they must not give it back when `pending` drops.
+            pending.truncate(start_len);
+            Err(Error::Closed)
+        };
         loop {
             let started = sampled(shared.sample_every, self.decodes).then(Instant::now);
             let (header, payload) = match self.decoder.decode_with_sparse(&mut self.buf, self.sparse) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
-                    if !commit_credit(pending, &mut batch_cost, start_len)? {
-                        return Err(Error::Closed);
-                    }
+                    commit_credit(pending, &mut batch_cost)?;
                     flush_counters(&mut rx_frames, &mut rx_payload_bytes, &mut rx_compressed);
                     return Ok(DecodeStep::Drained { saw_data });
                 }
                 Err(e) => {
-                    let _ = commit_credit(pending, &mut batch_cost, start_len);
+                    let _ = commit_credit(pending, &mut batch_cost);
                     flush_counters(&mut rx_frames, &mut rx_payload_bytes, &mut rx_compressed);
                     return Err(e.into());
                 }
@@ -1989,17 +1977,13 @@ impl ReadState {
                         rx_compressed += compressed;
                         pending.push_back((frame, cost as u32));
                         if pending.len() >= batch_cap {
-                            if !commit_credit(pending, &mut batch_cost, start_len)? {
-                                return Err(Error::Closed);
-                            }
+                            commit_credit(pending, &mut batch_cost)?;
                             flush_counters(&mut rx_frames, &mut rx_payload_bytes, &mut rx_compressed);
                             return Ok(DecodeStep::FlushBatch);
                         }
                     } else {
                         // Commit credit for frames already decoded in this pass, then try exact credit for this frame.
-                        if batch_cost > 0 && !commit_credit(pending, &mut batch_cost, start_len)? {
-                            return Err(Error::Closed);
-                        }
+                        commit_credit(pending, &mut batch_cost)?;
                         match shared.in_bytes.try_acquire(cost) {
                             Ok(true) => {
                                 avail = shared.in_bytes.available_fast();
@@ -2252,6 +2236,41 @@ fn sleep_until_boxed(at: Instant) -> Pin<Box<tokio::time::Sleep>> {
     Box::pin(tokio::time::sleep_until(at))
 }
 
+/// Writes frames from where their payloads lie: each is its header in `headers`, up to the offset kept with it, then
+/// its payload. Returns how many bytes the socket took at once; what it did not take is joined onto `rest`.
+fn write_in_place(
+    tcp: &OwnedWriteHalf,
+    headers: &[u8],
+    frames: &[(usize, bytes::Bytes)],
+    rest: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let mut parts = Vec::with_capacity(frames.len() * 2);
+    let mut start = 0;
+    for (end, payload) in frames {
+        parts.push(IoSlice::new(&headers[start..*end]));
+        parts.push(IoSlice::new(payload));
+        start = *end;
+    }
+    let mut left = &mut parts[..];
+    let mut sent = 0;
+    while !left.is_empty() {
+        match tcp.try_write_vectored(left) {
+            Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                sent += n;
+                // Also drops the parts written in full, an empty payload among them.
+                IoSlice::advance_slices(&mut left, n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    for part in left.iter() {
+        rest.extend_from_slice(part);
+    }
+    Ok(sent)
+}
+
 #[cold]
 fn write_with_timeout<'a>(
     io: &'a mut WriteHalf,
@@ -2302,8 +2321,10 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
     let mut flushes = Vec::new();
     let mut ctls: [Ctl; 4] = [Ctl::default(); 4];
     let mut wake_wakers: Vec<Waker> = Vec::new();
+    // A batch written from where its payloads lie: each frame is its header in `vec_hdrs`, up to the offset kept
+    // with it, then its payload.
     let mut vec_hdrs: Vec<u8> = Vec::new();
-    let mut vec_frames: Vec<(usize, usize, bytes::Bytes)> = Vec::new();
+    let mut vec_frames: Vec<(usize, bytes::Bytes)> = Vec::new();
     loop {
         // A capped session in debt takes no frame from the outbox until it is paid back; pings and pongs still go.
         let paced = pace.as_mut().and_then(|p| {
@@ -2430,21 +2451,16 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                     }
                     shared.outbox.queued_len.store(st.queued_frames, Relaxed);
                     more_queued = !st.queue.is_empty() || st.ctl_len > 0;
-                    let room = max_outbound_frames.saturating_sub(st.queued_frames);
-                    if room > 0 && !st.waiters.is_empty() {
-                        st.take_sender_wakers(room, &mut wake_wakers);
-                    }
+                    st.take_waiters(max_outbound_frames, &mut wake_wakers);
                 }
                 for waker in wake_wakers.drain(..) {
                     waker.wake();
                 }
 
-                // Zero-copy vectored TCP write path for larger uncompressed payloads (>= 1 KiB avg, >= 4 KiB total):
-                // avoids copying every payload into `w.out` before the kernel copies it into the socket buffer.
-                let try_vectored = ctl_count == 0
+                // A batch of large frames that go out as they are is written from where its payloads lie, which
+                // saves copying each into `w.out`. Under 1 KiB a frame the copy is cheaper than the longer write.
+                let in_place = ctl_count == 0
                     && w.out.is_empty()
-                    && w.frames == 0
-                    && batch_frame_count > 0
                     && batch_payload_bytes >= 4096
                     && batch_payload_bytes >= batch_frame_count * 1024
                     && matches!(w.io, Some(WriteHalf::Tcp(_)))
@@ -2452,138 +2468,6 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                         Command::Flush(_) => true,
                         Command::Frame(f, _, _) => matches!(w.encoder.can_vectored(f), Ok(true)),
                     });
-
-                if try_vectored {
-                    vec_hdrs.clear();
-                    vec_frames.clear();
-                    let mut total_wire = 0usize;
-                    while let Some(cmd) = batch.items.pop_front() {
-                        match cmd {
-                            Command::Flush(done) => flushes.push(done),
-                            Command::Frame(frame, cost, queued) => {
-                                dequeued += 1;
-                                let started = queued.map(|at| {
-                                    let now = Instant::now();
-                                    if let Some(t) = &c.timings {
-                                        t.queue.record(now - at);
-                                    }
-                                    now
-                                });
-                                w.credit += cost as usize;
-                                let hdr_start = vec_hdrs.len();
-                                let packed = w.encoder.encode_header_only(&frame, &mut vec_hdrs);
-                                let hdr_end = vec_hdrs.len();
-                                w.compressed += packed as u32;
-                                if let (Some(at), Some(t)) = (started, &c.timings) {
-                                    t.encode.record(at.elapsed());
-                                }
-                                w.frames += 1;
-                                w.payload_bytes += frame.decoded_len().unwrap_or(0) as u64;
-                                total_wire += (hdr_end - hdr_start) + frame.payload.len();
-                                vec_frames.push((hdr_start, hdr_end, frame.payload));
-                            }
-                        }
-                    }
-                    let Some(io) = w.io.as_mut() else { return Error::Closed };
-                    let started = sampled(shared.sample_every, c.tx_batches.load(Relaxed)).then(Instant::now);
-                    let mut iovs: Vec<IoSlice<'_>> = Vec::with_capacity(vec_frames.len() * 2);
-                    for (hs, he, payload) in &vec_frames {
-                        iovs.push(IoSlice::new(&vec_hdrs[*hs..*he]));
-                        if !payload.is_empty() {
-                            iovs.push(IoSlice::new(payload));
-                        }
-                    }
-                    let mut idx = 0usize;
-                    let mut off = 0usize;
-                    let mut blocked = false;
-                    if let WriteHalf::Tcp(tcp) = io {
-                        while idx < iovs.len() {
-                            let res = if off == 0 {
-                                let end = (idx + 128).min(iovs.len());
-                                tcp.try_write_vectored(&iovs[idx..end])
-                            } else {
-                                let mut chunk: [IoSlice<'_>; 128] = [IoSlice::new(&[]); 128];
-                                let end = (idx + 128).min(iovs.len());
-                                let count = end - idx;
-                                chunk[0] = IoSlice::new(&iovs[idx][off..]);
-                                chunk[1..count].copy_from_slice(&iovs[idx + 1..end]);
-                                tcp.try_write_vectored(&chunk[..count])
-                            };
-                            match res {
-                                Ok(0) => return std::io::Error::from(std::io::ErrorKind::WriteZero).into(),
-                                Ok(mut n) => {
-                                    while n > 0 && idx < iovs.len() {
-                                        let rem = iovs[idx].len() - off;
-                                        if n >= rem {
-                                            n -= rem;
-                                            idx += 1;
-                                            off = 0;
-                                        } else {
-                                            off += n;
-                                            n = 0;
-                                        }
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    blocked = true;
-                                    break;
-                                }
-                                Err(e) => return e.into(),
-                            }
-                        }
-                    }
-                    if blocked {
-                        // Copy only the unwritten tail into `w.out` and finish with the standard timeout path.
-                        w.out.clear();
-                        w.sent = 0;
-                        let mut tail = 0usize;
-                        for (k, slice) in iovs[idx..].iter().enumerate() {
-                            tail += if k == 0 { slice.len() - off } else { slice.len() };
-                        }
-                        w.out.reserve(tail);
-                        for (k, slice) in iovs[idx..].iter().enumerate() {
-                            let bytes = if k == 0 { &slice[off..] } else { &slice[..] };
-                            w.out.extend_from_slice(bytes);
-                        }
-                        drop(iovs);
-                        vec_frames.clear();
-                        if let Err(e) = write_with_timeout(io, &w.out, &mut w.sent, write_timeout).await {
-                            return e;
-                        }
-                        if let (Some(at), Some(t)) = (started, &c.timings) {
-                            t.write.record(at.elapsed());
-                        }
-                        c.tx_frames.fetch_add(std::mem::take(&mut w.frames) as u64, Relaxed);
-                        c.tx_payload_bytes.fetch_add(std::mem::take(&mut w.payload_bytes), Relaxed);
-                        c.tx_compressed_frames.fetch_add(std::mem::take(&mut w.compressed) as u64, Relaxed);
-                        c.tx_wire_bytes.fetch_add(total_wire as u64, Relaxed);
-                        c.tx_batches.fetch_add(1, Relaxed);
-                        w.discard(&shared.out_bytes);
-                        w.written = Instant::now();
-                    } else {
-                        drop(iovs);
-                        vec_frames.clear();
-                        if let (Some(at), Some(t)) = (started, &c.timings) {
-                            t.write.record(at.elapsed());
-                        }
-                        c.tx_frames.fetch_add(std::mem::take(&mut w.frames) as u64, Relaxed);
-                        c.tx_payload_bytes.fetch_add(std::mem::take(&mut w.payload_bytes), Relaxed);
-                        c.tx_compressed_frames.fetch_add(std::mem::take(&mut w.compressed) as u64, Relaxed);
-                        c.tx_wire_bytes.fetch_add(total_wire as u64, Relaxed);
-                        c.tx_batches.fetch_add(1, Relaxed);
-                        w.discard(&shared.out_bytes);
-                        w.written = Instant::now();
-                    }
-                    shared.queued.written(dequeued);
-                    for done in flushes.drain(..) {
-                        let _ = done.send(());
-                    }
-                    if !more_queued {
-                        break;
-                    }
-                    continue;
-                }
-
                 for item in ctls.iter().take(ctl_count) {
                     let control = if item.pong { Control::Pong } else { Control::Ping };
                     w.encoder.control(control, item.id, &mut w.out);
@@ -2593,8 +2477,11 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                         Command::Flush(done) => flushes.push(done),
                         Command::Frame(frame, cost, queued) => {
                             dequeued += 1;
-                            if let Err(e) = w.encode(&frame, cost, queued, c) {
+                            if let Err(e) = w.encode(&frame, cost, queued, c, in_place.then_some(&mut vec_hdrs)) {
                                 return e;
+                            }
+                            if in_place {
+                                vec_frames.push((vec_hdrs.len(), frame.payload));
                             }
                         }
                     }
@@ -2616,10 +2503,7 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                                 st.queued_bytes -= *cost as usize;
                                 shared.outbox.queued_len.store(st.queued_frames, Relaxed);
                             }
-                            let room = max_outbound_frames.saturating_sub(st.queued_frames);
-                            if room > 0 && !st.waiters.is_empty() {
-                                st.take_sender_wakers(room, &mut wake_wakers);
-                            }
+                            st.take_waiters(max_outbound_frames, &mut wake_wakers);
                             (None, Some(cmd))
                         } else {
                             (None, None)
@@ -2637,7 +2521,7 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                             Command::Frame(frame, cost, queued) => {
                                 dequeued += 1;
                                 let before = w.out.len();
-                                if let Err(e) = w.encode(&frame, cost, queued, c) {
+                                if let Err(e) = w.encode(&frame, cost, queued, c, None) {
                                     return e;
                                 }
                                 if let Some(p) = &mut pace {
@@ -2654,12 +2538,20 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
                 }
             }
 
-            if !w.out.is_empty() {
+            if !w.out.is_empty() || !vec_frames.is_empty() {
                 let Some(io) = w.io.as_mut() else { return Error::Closed };
                 let started = sampled(shared.sample_every, c.tx_batches.load(Relaxed)).then(Instant::now);
                 // Each write must make progress within the timeout, not the whole batch: a slow link that keeps moving
                 // is not a dead one.
                 if let WriteHalf::Tcp(tcp) = io {
+                    if !vec_frames.is_empty() {
+                        match write_in_place(tcp, &vec_hdrs, &vec_frames, &mut w.out) {
+                            Ok(sent) => c.tx_wire_bytes.fetch_add(sent as u64, Relaxed),
+                            Err(e) => return e.into(),
+                        };
+                        vec_hdrs.clear();
+                        vec_frames.clear();
+                    }
                     let mut blocked = false;
                     while w.sent < w.out.len() {
                         match tcp.try_write(&w.out[w.sent..]) {

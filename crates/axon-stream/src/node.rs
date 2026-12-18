@@ -595,28 +595,14 @@ impl Inner {
             self.writes.notify_one();
         }
         if !wakes.is_empty() {
-            let mut missing_pumps: Vec<(Arc<str>, Lane)> = Vec::new();
-            let mut any_peers = false;
-            for wake in &wakes {
-                if matches!(wake, Wake::Peer(_, _)) {
-                    any_peers = true;
-                    break;
-                }
-            }
-            if any_peers {
-                let pumps = self.pumps.lock();
+            if wakes.iter().any(|wake| matches!(wake, Wake::Peer(..))) {
+                // One lock for the pumps of all the children a publish wakes.
+                let mut pumps = self.pumps.lock();
                 for wake in &wakes {
                     if let Wake::Peer(node, lane) = wake {
-                        if let Some(notify) = pumps.get(&(node.clone(), *lane)) {
-                            notify.notify_one();
-                        } else {
-                            missing_pumps.push((node.clone(), *lane));
-                        }
+                        self.pump(&mut pumps, node.clone(), *lane);
                     }
                 }
-            }
-            for (node, lane) in missing_pumps {
-                self.pump(node, lane);
             }
             for wake in wakes {
                 match wake {
@@ -626,7 +612,7 @@ impl Inner {
                             waker.wake();
                         }
                     }
-                    Wake::Local(_) | Wake::Peer(_, _) => {}
+                    Wake::Local(_) | Wake::Peer(..) => {}
                 }
             }
         }
@@ -634,8 +620,7 @@ impl Inner {
     }
 
     /// One task per child and lane, so a `Bulk` backlog never holds a `Live` push up.
-    fn pump(self: &Arc<Self>, node: Arc<str>, lane: Lane) {
-        let mut pumps = self.pumps.lock();
+    fn pump(self: &Arc<Self>, pumps: &mut Pumps, node: Arc<str>, lane: Lane) {
         let channel = (node, lane);
         if let Some(notify) = pumps.get(&channel) {
             return notify.notify_one();

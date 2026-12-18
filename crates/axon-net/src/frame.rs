@@ -346,7 +346,8 @@ impl Encoder {
         s
     }
 
-    /// Returns `Ok(true)` when `frame` is valid and can be written uncompressed without copying its payload.
+    /// Whether `frame` goes out as it is, so that its payload can be written from where it lies: `false` when
+    /// [`encode`](Self::encode) might compress it, the error `encode` would give when it would refuse it.
     #[inline]
     pub(crate) fn can_vectored(&self, frame: &Frame) -> Result<bool, FrameError> {
         if !frame.fits(self.max_frame as usize) {
@@ -366,8 +367,8 @@ impl Encoder {
         Ok(no_compress)
     }
 
-    /// Appends only the frame header and inline prefix into `out`, leaving `frame.payload` for vectored I/O.
-    /// Caller must have checked `can_vectored(frame) == Ok(true)`. Returns whether the frame was pre-packed.
+    /// Appends the header and the prefix of a frame that goes out as it is; its payload follows them on the wire.
+    /// Returns whether the frame came packed.
     #[inline]
     pub(crate) fn encode_header_only(&mut self, frame: &Frame, out: &mut Vec<u8>) -> bool {
         let prefix = frame.prefix.as_slice();
@@ -383,9 +384,7 @@ impl Encoder {
             id: frame.id,
         }
         .put(out);
-        if !prefix.is_empty() {
-            out.extend_from_slice(prefix);
-        }
+        out.extend_from_slice(prefix);
         frame.packed != Compression::None
     }
 
@@ -417,20 +416,7 @@ impl Encoder {
 
         if try_codec == Compression::None {
             out.reserve(HEADER_LEN + wire_len);
-            Header {
-                encoded_len: wire_len as u32,
-                sequence: self.next_sequence(),
-                kind: frame.kind,
-                schema: frame.schema,
-                codec: frame.packed,
-                control: Control::Data,
-                protocol: frame.protocol,
-                id: frame.id,
-            }
-            .put(out);
-            if !prefix.is_empty() {
-                out.extend_from_slice(prefix);
-            }
+            self.encode_header_only(frame, out);
             out.extend_from_slice(payload);
             return Ok(packed);
         }

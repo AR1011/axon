@@ -673,7 +673,7 @@ pub fn encode_push(channel: u64, seq: u64, push: &Push) -> Bytes {
     encode_push_with_len(channel, seq, push, exact_push_len(push))
 }
 
-#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+/// `exact_len` is [`exact_push_len`] of `push`, which the channel's window counts before the push is encoded.
 pub(crate) fn encode_push_with_len(channel: u64, seq: u64, push: &Push, exact_len: usize) -> Bytes {
     let mut out = Vec::with_capacity(exact_len);
     out.push(PUSH);
@@ -714,6 +714,7 @@ pub(crate) fn encode_push_with_len(channel: u64, seq: u64, push: &Push, exact_le
             }
         }
     }
+    debug_assert_eq!(out.len(), exact_len, "the window counted another length");
     Bytes::from(out)
 }
 

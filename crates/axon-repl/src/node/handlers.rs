@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use axon_cluster::{ClusterError, LeaseCasOutcome, LeaseSnapshot, OwnershipError, Reply};
+use axon_cluster::{ClusterError, LeaseCasOutcome, LeaseSnapshot, OwnershipError, RemoteRef, Reply};
 use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::config::{ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
 use crate::core::{AppendHandleResult, AppendRespOutcome, Claim, Follow, Heard, InstalledSnapshot, SendPlan};
 use crate::election::{Stage1Outcome, Stage1Params, Stage2Params, run_stage1, run_stage2};
-use crate::rpc::{PrimaryPublication, lease_key, send_peer_request_cached, send_raw_peer_request};
+use crate::rpc::{PeerWireProtocol, PrimaryPublication, lease_key, send_peer_request_cached, send_raw_peer_request};
 use crate::storage::{WalEntries, WalNotify};
 use crate::wire::{
     AppendReq, AppendResp, ENTRY_BODY_HEADER, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse,
@@ -857,15 +857,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                                 encoded
                             }
                         };
-                        let cached_ref = self
-                            .peer_refs
-                            .iter()
-                            .find(|(id, name, _)| *id == peer_id && *name == peer_name)
-                            .map(|(_, _, r)| r.clone());
-                        let peer_name_tag = peer_name.clone();
+                        let cached_ref = self.peer_ref(peer_id, &peer_name);
                         self.in_flight_rpcs.push(PendingPeerRpc {
                             peer_id,
-                            peer_name: peer_name_tag,
+                            peer_name: peer_name.clone(),
                             req_id,
                             fut: Box::pin(async move {
                                 send_peer_request_cached(&cluster, &peer_name, &endpoint, cached_ref, body, rpc_timeout)
@@ -877,10 +872,9 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         let primary_id = self.cfg.node_id;
                         let primary_incarnation = self.cfg.incarnation;
                         let max_batch_bytes = self.max_batch_bytes;
-                        let peer_name_tag = peer_name.clone();
                         self.in_flight_rpcs.push(PendingPeerRpc {
                             peer_id,
-                            peer_name: peer_name_tag,
+                            peer_name: peer_name.clone(),
                             req_id,
                             fut: Box::pin(async move {
                                 let res = async {
@@ -922,15 +916,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         0,
                         std::iter::empty(),
                     );
-                    let cached_ref = self
-                        .peer_refs
-                        .iter()
-                        .find(|(id, name, _)| *id == peer_id && *name == peer_name)
-                        .map(|(_, _, r)| r.clone());
-                    let peer_name_tag = peer_name.clone();
+                    let cached_ref = self.peer_ref(peer_id, &peer_name);
                     self.in_flight_rpcs.push(PendingPeerRpc {
                         peer_id,
-                        peer_name: peer_name_tag,
+                        peer_name: peer_name.clone(),
                         req_id,
                         fut: Box::pin(async move {
                             send_peer_request_cached(&cluster, &peer_name, &endpoint, cached_ref, body, rpc_timeout)
@@ -949,10 +938,9 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     let body = encode_request(&req);
                     // The follower answers once its application has fetched the snapshot.
                     let timeout = rpc_timeout.max(self.cfg.grace);
-                    let peer_name_tag = peer_name.clone();
                     self.in_flight_rpcs.push(PendingPeerRpc {
                         peer_id,
-                        peer_name: peer_name_tag,
+                        peer_name: peer_name.clone(),
                         req_id,
                         fut: Box::pin(async move {
                             (None, send_raw_peer_request(&cluster, &peer_name, &endpoint, body, timeout).await)
@@ -962,6 +950,12 @@ impl<A: ReplicatedApp> Coordinator<A> {
                 }
             }
         }
+    }
+
+    /// The reference kept to voter `peer_id` while it is the node `name`: a call on it need not look the peer's
+    /// endpoint up. A call that fails drops it, so the next one looks the endpoint up again.
+    fn peer_ref(&self, peer_id: u32, name: &Arc<str>) -> Option<RemoteRef<PeerWireProtocol>> {
+        self.peer_refs.iter().find(|(id, of, _)| *id == peer_id && of == name).map(|(_, _, r)| r.clone())
     }
 
     pub(super) async fn handle_ready_peer_rpcs(&mut self, ready: &mut Vec<ReadyPeerRpc>) {

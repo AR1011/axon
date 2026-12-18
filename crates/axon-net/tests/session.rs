@@ -1313,3 +1313,139 @@ async fn expired_peer_certificate_closes_live_session_and_warning_flag_fires_bef
     let retry = connect(addr, Lane::Control, Some(&client_tls), &cli_cfg).await;
     assert!(retry.is_err(), "expired peer cert must be rejected on new handshake");
 }
+
+/// Catches a batch of large frames, written from where their payloads lie, that loses, repeats or reorders bytes, or
+/// miscounts them, when the socket takes only part of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_frames_over_tcp_arrive_whole_and_in_order_when_the_socket_takes_them_in_parts() {
+    const SIZES: [usize; 4] = [1024, 70_000, 4096, 200_000];
+    fn body(i: u64) -> Vec<u8> {
+        (0..SIZES[i as usize % 4]).map(|j| (i as usize * 31 + j) as u8).collect()
+    }
+    let any = "127.0.0.1:0".parse().unwrap();
+    let mut listener = Listener::bind(any, None, config("server"), AcceptLimits::default()).await.unwrap();
+    let client = connect(listener.local_addr(), Lane::Bulk, None, &config("client")).await.unwrap();
+    let mut server = listener.accept().await.unwrap();
+    let sender = client.sender.clone();
+    let sending = tokio::spawn(async move {
+        for i in 0..300 {
+            let mut frame = frame(i, body(i));
+            if i % 3 == 0 {
+                frame.prefix.put(&[i as u8; 5]);
+            }
+            sender.submit(frame, None).await.unwrap();
+        }
+        sender.flush().await.unwrap();
+    });
+    // The reader starts late, so the socket fills and stops taking a batch part of the way through it.
+    tokio::time::sleep(50 * MS).await;
+    for i in 0..300 {
+        let got = server.receiver.recv().await.unwrap();
+        let mut want = if i % 3 == 0 { vec![i as u8; 5] } else { Vec::new() };
+        want.extend(body(i));
+        assert!(
+            got.id == i && got.payload[..] == want[..],
+            "frame {i} came as {} of {} bytes",
+            got.id,
+            got.payload.len()
+        );
+    }
+    sending.await.unwrap();
+    let (tx, rx) = (client.sender.stats(), server.sender.stats());
+    // 75 rounds of the four sizes and 100 prefixes of 5 bytes; on the wire a 32 byte header each as well.
+    assert_eq!(
+        (tx.tx_frames, rx.rx_frames, tx.tx_payload_bytes, rx.rx_payload_bytes),
+        (300, 300, 20_634_500, 20_634_500)
+    );
+    // The rest are pings and pongs, a header each.
+    assert!(tx.tx_wire_bytes >= 20_644_100 && (tx.tx_wire_bytes - 20_644_100) % 32 == 0, "{}", tx.tx_wire_bytes);
+    assert_eq!(tx.tx_wire_bytes, rx.rx_wire_bytes);
+    assert_eq!((tx.tx_compressed_frames, tx.outbound_queued_frames, tx.outbound_reserved_bytes), (0, 0, 0));
+}
+
+/// Notes its number in `0` when woken.
+struct Wakes(Arc<Mutex<Vec<usize>>>, usize);
+
+impl std::task::Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.lock().unwrap().push(self.1);
+    }
+}
+
+/// Catches senders that wait for room in a full outbox and are woken out of order, or not at all when the one woken
+/// gives up before it takes the room.
+#[tokio::test]
+async fn senders_waiting_for_room_are_woken_in_order_and_one_that_gives_up_wakes_the_next() {
+    let mut a = config("a");
+    a.lanes.control.limits.outbound_frames = 1;
+    let mut b = config("b");
+    b.lanes.control.limits.inbound_frames = 1;
+    let (x, y) = tokio::io::duplex(1024);
+    let (a, b) = tokio::join!(establish(x, Role::Initiator(Lane::Control), &a), establish(y, Role::Responder, &b));
+    let (a, mut b) = (a.unwrap(), b.unwrap());
+
+    // b takes nothing, so every stage on the way to it fills, and then no room comes for 50 ms.
+    let mut admitted = 0;
+    while a.sender.submit(frame(admitted, vec![7; 1024]), Some(Instant::now() + 50 * MS)).await.is_ok() {
+        admitted += 1;
+    }
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let mut waiting: Vec<_> = (0..3).map(|i| Some(Box::pin(a.sender.submit(frame(admitted + i, "x"), None)))).collect();
+    for (i, submit) in waiting.iter_mut().enumerate() {
+        let waker = Arc::new(Wakes(woken.clone(), i)).into();
+        let submit = submit.as_mut().unwrap().as_mut();
+        assert!(submit.poll(&mut std::task::Context::from_waker(&waker)).is_pending());
+    }
+
+    // Room comes once b takes a frame. A sender is woken once until it asks again, and none asks here, so they are
+    // woken first come first however often the writer finds the room still free.
+    let mut got = Vec::new();
+    while woken.lock().unwrap().is_empty() {
+        got.push(b.receiver.recv().await.unwrap().id);
+        tokio::time::sleep(MS).await;
+    }
+    assert!([0, 1, 2].starts_with(&woken.lock().unwrap()), "woken as {:?}", woken.lock().unwrap());
+    // The first gives up before it takes the room, which wakes the second if nothing has yet.
+    waiting[0] = None;
+    assert!(woken.lock().unwrap().starts_with(&[0, 1]) && [0, 1, 2].starts_with(&woken.lock().unwrap()));
+    let (second, third) = (waiting[1].take().unwrap(), waiting[2].take().unwrap());
+    let rest = async {
+        while got.last() != Some(&(admitted + 2)) {
+            got.push(b.receiver.recv().await.unwrap().id);
+        }
+    };
+    let (second, third, ()) = tokio::join!(second, third, rest);
+    assert!(second.is_ok() && third.is_ok());
+    // The frame of the one that gave up was never sent.
+    let sent: Vec<u64> = (0..admitted).chain([admitted + 1, admitted + 2]).collect();
+    assert_eq!(got, sent);
+    assert_eq!(a.sender.stats().tx_rejected, [0, 0, 1, 0]);
+}
+
+/// Catches a batch receive that reorders frames, takes more than asked, keeps their byte credit, or reports the end
+/// of the session ahead of frames that came before it.
+#[tokio::test]
+async fn a_batch_receive_takes_what_waits_in_order_and_ends_only_once_all_is_taken() {
+    let (a, mut b) = connected(&config("a"), &config("b")).await;
+    for i in 0..10 {
+        a.sender.submit(frame(i, vec![i as u8; 100]), None).await.unwrap();
+    }
+    a.sender.shutdown(Instant::now() + SECOND).await.unwrap();
+    assert!(matches!(b.sender.closed().await, Error::PeerClosed));
+    assert_eq!(b.sender.stats().inbound_reserved_bytes, 1000);
+
+    let mut frames = vec![frame(99, "kept")];
+    assert_eq!(b.receiver.recv_batch(&mut frames, 4).await.unwrap(), 4);
+    assert_eq!(b.sender.stats().inbound_reserved_bytes, 600);
+    let one = b.receiver.recv().await.unwrap();
+    // Asked for none, it still takes one: it never returns empty-handed.
+    assert_eq!(b.receiver.recv_batch(&mut frames, 0).await.unwrap(), 1);
+    assert_eq!(b.receiver.recv_batch(&mut frames, 100).await.unwrap(), 4);
+    assert_eq!((one.id, b.sender.stats().inbound_reserved_bytes), (4, 100));
+    drop(one);
+    assert_eq!(b.sender.stats().inbound_reserved_bytes, 0);
+    assert_eq!(frames.iter().map(|f| f.id).collect::<Vec<_>>(), [99, 0, 1, 2, 3, 5, 6, 7, 8, 9]);
+    assert!(frames[1..].iter().all(|f| f.payload[..] == [f.id as u8; 100]));
+    assert!(matches!(b.receiver.recv_batch(&mut frames, 4).await, Err(Error::PeerClosed)));
+    assert_eq!(frames.len(), 10);
+}

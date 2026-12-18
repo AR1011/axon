@@ -1417,6 +1417,11 @@ impl<M: Send + 'static> ActorRef<M> {
     /// before it is polled; a dropped pending send drops its message.
     pub fn send(&self, msg: M, deadline: Option<Duration>) -> SendMessage<M> {
         let bytes = self.0.weigh(&msg);
+        self.send_weighed(msg, bytes, deadline)
+    }
+
+    /// [`send`](Self::send) of a message already weighed.
+    pub(crate) fn send_weighed(&self, msg: M, bytes: usize, deadline: Option<Duration>) -> SendMessage<M> {
         SendMessage { admission: Admission::new(self.0.clone(), bytes, deadline), msg: Some(msg) }
     }
 
@@ -1694,6 +1699,31 @@ fn a_send_that_waits_weighs_its_message_once() {
     assert!(matches!(poll_once(&mut send), Poll::Ready(Ok(_))));
     assert_eq!(weighed.load(Ordering::Relaxed), 2);
     assert_eq!(address.0.queued(), address.0.depth());
+}
+
+/// An ask is weighed when it is made. One that then waits for room took its weight along: weighed again when it
+/// began to wait, a weight function ran twice for one message.
+#[cfg(all(test, not(axon_loom)))]
+#[test]
+fn a_request_that_waits_weighs_its_message_once() {
+    let weighed = Arc::new(AtomicUsize::new(0));
+    let counter = weighed.clone();
+    let config =
+        MailboxConfig::<u64>::from(MailboxLimits { messages: 1, ..MailboxLimits::default() }).with_weight(move |_| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            8
+        });
+    let incarnation = ActorIncarnation { runtime: 0, slot: 0, generation: 0 };
+    let mailbox = Mailbox::new(config, Clock::manual().clock(), incarnation, None);
+    mailbox.open();
+    let address = ActorRef(mailbox);
+    address.try_tell(1u64).expect("room");
+    let mut ask = address.request::<()>(None, |_| 2u64);
+    assert!(poll_once(&mut ask).is_pending());
+    assert!(poll_once(&mut ask).is_pending());
+    // One for the tell and one for the ask.
+    assert_eq!(weighed.load(Ordering::Relaxed), 2);
+    assert_eq!((address.0.queued(), address.0.depth()), (1, 1));
 }
 
 #[cfg(all(test, not(axon_loom)))]

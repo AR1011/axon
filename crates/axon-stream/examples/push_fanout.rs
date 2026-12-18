@@ -65,7 +65,9 @@ async fn bench_fanout(followers: usize, record_bytes: usize, batches: usize, bat
         subs.push(
             node.subscribe(&key, {
                 let mut o = SubscribeOptions::default();
-                o.limits.max_bytes = 128 << 20;
+                // Above the 164 MB the largest case publishes with no pause: a follower that runs late is then not
+                // reset as a slow consumer. At 128 MiB, 8 runs of the 4096B cases in 25 ended that way.
+                o.limits.max_bytes = 256 << 20;
                 o.limits.max_records = 1 << 20;
                 o.limits.max_events = 1 << 20;
                 o
