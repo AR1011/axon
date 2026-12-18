@@ -49,3 +49,7 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
   its start.
 - When a child was dropped and asked again before its push task saw the drop, the calls of its old channel held
   their call slots until the new channel sent its first push.
+- A relay refused no unknown stream in a namespace with no configured upstream tiers; it now answers `UnknownStream`.
+- A Paxos lease acceptor now refuses epochs more than a day ahead of its clock.
+- A stream advert now advances a key's epoch fence only when it comes from the origin that serves the key.
+- Replicated-log peer messages are now accepted only from the session's own voter and at epochs the lease service has shown.
