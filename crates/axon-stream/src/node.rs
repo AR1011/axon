@@ -100,7 +100,8 @@ pub struct StreamNodeConfig {
     /// of this node's id, so children spread over the tier and each keeps a stable choice.
     /// Empty for an origin. A relay's tiers must not match its own children.
     pub upstream: Vec<BTreeMap<String, String>>,
-    /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks.
+    /// Tiers for the streams of one namespace, when their origins are not where `upstream` looks. See
+    /// [`upstream_for`](Self::upstream_for).
     pub upstream_by_namespace: BTreeMap<String, Vec<BTreeMap<String, String>>>,
     /// Per-namespace parent ranking strategy overriding [`ParentRouting::BySubscriber`].
     pub parent_routing: BTreeMap<String, ParentRouting>,
@@ -201,7 +202,9 @@ impl StreamNodeConfig {
         self
     }
 
-    /// Streams in `namespace` are pulled from these tiers instead of `upstream`.
+    /// Streams in `namespace` are pulled from these tiers instead of `upstream`. No tiers (`vec![]`) makes this node
+    /// origin-only for the namespace: a stream of it that is not open here is refused `UnknownStream` at once, where
+    /// tiers that match no member now leave it waiting for one.
     pub fn upstream_for(mut self, namespace: impl Into<String>, tiers: Vec<BTreeMap<String, String>>) -> Self {
         self.upstream_by_namespace.insert(namespace.into(), tiers);
         self
@@ -440,15 +443,10 @@ impl Inner {
         PeerId::new(&identity.node_id, if known { identity.incarnation } else { 0 })
     }
 
-    /// Best-effort control-lane advertisement of a continuing stream's `origin_epoch` so relays can
-    /// immediately fence stale epochs and splice to the higher-epoch origin.
-    fn broadcast_advert(
-        self: &Arc<Self>,
-        key: &StreamKey,
-        origin_epoch: u64,
-        origin_node: &str,
-        exclude: Option<&str>,
-    ) {
+    /// Tells every other reachable member, a best effort on `Control`, that this node opened `key` at `origin_epoch`.
+    /// A member takes it from this node only, as a reason to ask it for the key, and passes it on to no one
+    /// (`RelayCore::note_origin_epoch`); its children learn the epoch from its path.
+    fn broadcast_advert(self: &Arc<Self>, key: &StreamKey, origin_epoch: u64) {
         if origin_epoch == 0 {
             return;
         }
@@ -456,14 +454,10 @@ impl Inner {
         let view = self.cluster.view();
         let mut body: Option<Bytes> = None;
         for m in &view.members {
-            if !m.reachable
-                || m.record.id == *me
-                || m.record.id == origin_node
-                || exclude.is_some_and(|ex| m.record.id == ex)
-            {
+            if !m.reachable || m.record.id == *me {
                 continue;
             }
-            let encoded = body.get_or_insert_with(|| wire::encode_advert(key, origin_epoch, origin_node)).clone();
+            let encoded = body.get_or_insert_with(|| wire::encode_advert(key, origin_epoch, me)).clone();
             let (inner, target) = (self.clone(), m.record.id.clone());
             self.runtime.spawn(async move {
                 let _ = inner.cluster.request(&target, ENDPOINT, PROTOCOL, SCHEMA, encoded).await;
@@ -474,19 +468,14 @@ impl Inner {
     /// Handles a one-way `ADVERT` frame on `Control`.
     fn handle_advert(self: &Arc<Self>, peer: &Peer, mut body: Bytes) -> Result<(), Rejection> {
         let (key, origin_epoch, origin_node) = wire::decode_advert(&mut body).ok_or(Rejection::InvalidMessage)?;
-        let identity = &peer.identity;
         let verified_principal = peer.auth.principal().map(Arc::<str>::from);
-        let peer_id = self.peer(identity);
-        let now = Instant::now();
-        let raised = self.with(|core| {
+        let peer_id = self.peer(&peer.identity);
+        self.with(|core| {
             if verified_principal.is_some() {
                 core.set_peer_principal(peer_id.node.clone(), verified_principal);
             }
-            core.note_origin_epoch(&peer_id, &key, origin_epoch, &origin_node, now.into_std())
+            core.note_origin_epoch(&peer_id, &key, origin_epoch, &origin_node);
         });
-        if raised {
-            self.broadcast_advert(&key, origin_epoch, &origin_node, Some(&identity.node_id));
-        }
         Ok(())
     }
 
@@ -936,7 +925,9 @@ impl StreamNode {
             return Err(ClusterError::Config("a claim is for a namespace on demand"));
         }
         let mut core = cfg.core;
-        core.relay = !cfg.upstream.is_empty() || !cfg.upstream_by_namespace.is_empty();
+        core.relay = !cfg.upstream.is_empty();
+        core.relay_by_namespace =
+            cfg.upstream_by_namespace.iter().map(|(ns, tiers)| (ns.clone(), !tiers.is_empty())).collect();
         // Interests go on Control.
         core.max_interest_bytes = core.max_interest_bytes.min(cluster.max_frame(Lane::Control));
         let mut core = RelayCore::new(&me, cfg.authorizer, core).map_err(|_| ClusterError::Config("stream limits"))?;
@@ -1087,9 +1078,10 @@ impl StreamNode {
 
     /// Makes this node the key's origin continuing `cfg.generation` at `cfg.next_seq` under fencing
     /// epoch `cfg.origin_epoch`, pre-seeding its ring (and compacted state when `Compacted`) with
-    /// `cfg.seed_batches`. Downstream relays prefer the highest `origin_epoch` advertising `key`,
-    /// reject pushes from strictly older epochs, and splice subscribers across failover at `seq + 1`
-    /// with zero `ResetRequired` and zero duplicate or gapped records.
+    /// `cfg.seed_batches`. Downstream relays prefer the highest `origin_epoch` an origin of `key`
+    /// advertises, reject pushes from strictly older epochs while a parent that holds the key shows
+    /// the higher one, and splice subscribers across failover at `seq + 1` with zero `ResetRequired`
+    /// and zero duplicate or gapped records.
     pub fn open_stream_continuing(&self, key: &StreamKey, cfg: OpenContinuing) -> Result<(), StreamError> {
         let origin_epoch = cfg.origin_epoch;
         let res = self.0.with(|core| {
@@ -1109,8 +1101,7 @@ impl StreamNode {
             Ok(())
         });
         if res.is_ok() && origin_epoch > 0 {
-            let me = &self.0.cluster.identity().node_id;
-            self.0.0.broadcast_advert(key, origin_epoch, me, None);
+            self.0.0.broadcast_advert(key, origin_epoch);
         }
         res
     }
@@ -1343,8 +1334,9 @@ impl StreamNode {
         scheduled
     }
 
-    /// On a node with upstream tiers, subscribing to a stream it does not have starts pulling it. A
-    /// `Live` subscription follows the key: a restart or a close and re-open is a new `Ready`, not an end.
+    /// On a node with tiers for the key's namespace, subscribing to a stream it does not have starts pulling it; with
+    /// none it is `UnknownStream`. A `Live` subscription follows the key: a restart or a close and re-open is a new
+    /// `Ready`, not an end.
     pub fn subscribe(&self, key: &StreamKey, options: SubscribeOptions) -> Result<Subscription, StreamError> {
         let inbox = Arc::new(Mutex::new(Inbox { events: VecDeque::new(), behind: true, open: true, waker: None }));
         let id = self.0.with(|core| core.subscribe(key, options))?;

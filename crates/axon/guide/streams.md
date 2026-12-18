@@ -155,11 +155,15 @@ A stream is a `StreamKey` (namespace + name) and a run of records numbered from 
 is `(generation, sequence)` and names the last record seen. Every hop keeps the origin's numbers, which is what lets
 any parent continue any child.
 
-A generation only goes up: `restart_stream` refuses one that is not above the current one, an open of a key refuses
-one older than the node relays or a follower there holds (`GenerationMismatch`), and a relay refuses a parent that
-shows a generation older than the newest it has seen, since that parent is behind the origin. A follower parked at a
-close counts: a node that closed its key still refuses an older generation while one waits there. The start time in
-milliseconds is a generation that survives a restart of the publisher; a stream kept [on disk](#history-on-disk) resumes only when it is opened with the generation its files hold instead.
+While a key is open its generation only goes up: `restart_stream` refuses one that is not above the current one, and a
+relay that follows the key refuses a parent that shows a generation older than the newest it took
+(`GenerationMismatch`), since that parent is behind the origin. A close from the parent it follows ends that, unless it
+is then joining another parent: while a local follower or a child node still wants the key, the relay pulls it again and
+follows the next open at any generation, older too, and each follower parked at the close gets a `Ready` naming that
+generation before its records (a `FollowAfter` one, held to its generation, ends `ResetRequired(GenerationChanged)` at
+another). A node's own open (`open_stream`, `open_stream_after`, `open_stream_seeded`, `open_stream_continuing`) is
+refused `GenerationMismatch` in a generation older than the node relays or a follower there holds, parked ones too,
+since there the caller sees the refusal. The start time in milliseconds is a generation that survives a restart of the publisher; a stream kept [on disk](#history-on-disk) resumes only when it is opened with the generation its files hold instead.
 
 A subscription sees `Ready`, then `Snapshot` if it started `SnapshotThenLive`, replayed batches, `CaughtUp`, live batches, and
 another `Ready` at each restart of the key it follows. It ends with exactly one `ResetRequired(reason)` (continuity
@@ -244,6 +248,9 @@ event as a message; see the sources section of the actors guide.
   its own tiers: `StreamNodeConfig::new(tiers).upstream_for("candles", vec![labels(&[("role", "processor")])])`
   asks those for `candles/*` and the default tiers for everything else, instead of trying tiers that will refuse.
   A namespace's tiers never fall back to the default: with no member matching them its streams wait.
+  A namespace with no tiers at all (an origin's default `vec![]`, or `upstream_for("local", vec![])` on a relay) is
+  never pulled: a stream of it that the node does not originate is `UnknownStream` at once, to its own subscribers
+  and to its children, whatever the node pulls in other namespaces.
 - **Any depth, no loops.** A relay pulls from a relay the same way it pulls from an origin. A parent answers each
   wanted stream with the path it crosses, origin first (`[origin, relay-1]`). A child that finds its own id in the
   path, or a path of `MAX_PATH` (32) nodes, refuses that parent with `loop` and takes the next candidate, so tiers that
@@ -855,6 +862,14 @@ from the origin (its `upstream` names the origin's labels), so taking over is a 
 disk, for a `Compacted` policy, and behind the position the node already relays, and `GenerationMismatch` in a
 generation older than the node relays or its followers hold. `tests/world_relay.rs` and
 `tests/world_wan.rs` move an origin under a crash, a pause and a late close.
+
+`node.open_stream_continuing(key, OpenContinuing::new(generation, origin_epoch, next_seq, policy))` also fences an
+old origin that has not closed: relays follow the parent that shows the highest `origin_epoch`, a number of the
+application's own, such as a lease's epoch, and refuse those behind it. The new origin tells every member of its
+epoch; a member takes that only from the origin itself and passes it on to no one, and only an origin that serves the
+key raises the fence, which lasts while a parent showing it is a candidate that holds the key. A member allowed to
+publish a key may still take it over at any epoch, so limit `Access::Publish` with a stream authorizer
+([spec/streams.md § 2](../../../spec/streams.md#2-moving-an-origin) has who is trusted for what).
 
 ### Consumers
 

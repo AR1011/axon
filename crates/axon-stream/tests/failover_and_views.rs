@@ -168,6 +168,60 @@ async fn continuous_failover_splices_across_origins_with_zero_reset_and_fences_s
     assert_eq!(seen, expected);
 }
 
+/// The records of `sub` until it holds `n`, as `(sequence, payload)`.
+async fn take(sub: &mut Subscription, n: usize) -> Vec<(u64, String)> {
+    let mut seen = Vec::new();
+    while seen.len() < n {
+        match tokio::time::timeout(Duration::from_secs(5), sub.next()).await.expect("records within 5 s").unwrap() {
+            StreamEvent::Batch(b) => {
+                for (i, rec) in b.records().iter().enumerate() {
+                    seen.push((b.first() + i as u64, String::from_utf8(rec.to_vec()).unwrap()));
+                }
+            }
+            StreamEvent::ResetRequired(r) => panic!("unexpected reset: {r:?}"),
+            StreamEvent::End(e) => panic!("unexpected end: {e:?}"),
+            _ => {}
+        }
+    }
+    seen
+}
+
+/// A member that sends an `ADVERT` naming another node as the key's origin, at `u64::MAX`, to the relay and the leaf
+/// moves neither: the leaf goes on getting the origin's records, in order. Before, the relay took the advert as the
+/// newest origin's, fenced the real one off, passed the advert on, and the leaf's stream went silent with no reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_advert_from_a_member_that_is_not_the_origin_leaves_the_stream_flowing() {
+    let discovery = MemoryDiscovery::new();
+    let origin = start_node("origin-1", "origin", &discovery, NamespaceLimits::default()).await;
+    let relay = start_node("relay-1", "relay", &discovery, NamespaceLimits::default()).await;
+    let leaf = start_node("leaf-1", "leaf", &discovery, NamespaceLimits::default()).await;
+    let member = start_node("member-1", "worker", &discovery, NamespaceLimits::default()).await;
+    eventually("all 4 nodes visible", || async {
+        [&origin, &relay, &leaf, &member].iter().all(|n| n.cluster.view().members.len() == 4)
+    })
+    .await;
+    let key = StreamKey::new("events", "feed-1");
+    origin.stream.open_stream(&key, 1, DeliveryPolicy::ReplayRequired).await.unwrap();
+    let mut sub = leaf
+        .stream
+        .subscribe(&key, SubscribeOptions { start: StartPosition::First, ..SubscribeOptions::default() })
+        .unwrap();
+    origin.stream.publish(&key, vec![Bytes::from_static(b"rec-1")]).unwrap();
+    assert_eq!(take(&mut sub, 1).await, vec![(1, "rec-1".to_string())]);
+
+    // The `axon.stream` endpoint on Control, its protocol and SCHEMA.
+    let advert = wire::encode_advert(&key, u64::MAX, "origin-1");
+    for target in ["relay-1", "leaf-1"] {
+        member.cluster.request(target, "axon.stream", 0x4158_4f4e_5354_524d, 9, advert.clone()).await.unwrap();
+    }
+    for seq in 2..=4u64 {
+        origin.stream.publish(&key, vec![Bytes::from(format!("rec-{seq}"))]).unwrap();
+    }
+    let expected: Vec<(u64, String)> = (2..=4u64).map(|s| (s, format!("rec-{s}"))).collect();
+    assert_eq!(take(&mut sub, 3).await, expected);
+    assert_eq!(relay.stream.parent_of(&key).as_deref(), Some("origin-1"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn resilient_follower_retries_limit_exceeded_reports_interruption_and_distinguishes_resets() {
     let discovery = MemoryDiscovery::new();

@@ -2053,3 +2053,254 @@ fn a_refused_want_for_a_key_not_open_leaves_no_placeholder() {
     assert_eq!(told(&mut origin, now), vec![]);
     assert_eq!(origin.stats().hub.streams, 0);
 }
+
+// ---- relaying per namespace ----
+
+/// What a node set to relay `pulled` and not `refused` does with a key of each that it does not have: its own
+/// subscriber's answer, a child's, and its feeds after each and after it closes a followed stream of the namespace.
+fn relays_one_namespace_of_two(cfg: CoreConfig, pulled: &str, refused: &str) {
+    let now = Instant::now();
+    let (n, c, p) = (PeerId::new("n", 1), PeerId::new("c", 1), PeerId::new("p", 1));
+    let mut node = RelayCore::new(&n, AllowAll, cfg).expect("a valid config");
+    let mut revision = 0;
+    let mut asked = |node: &mut RelayCore, key: &StreamKey| {
+        revision += 1;
+        let wants = vec![Want { key: key.clone(), epoch: 1, start: StartPosition::Live, snapshot: false }];
+        let interest = Interest { revision, whole: Some((None, None)), wants, ..Default::default() };
+        node.handle_interest(&c, interest, now).expect("an interest the node holds")[0].status
+    };
+
+    let (local, child) = (StreamKey::new(refused, "local"), StreamKey::new(refused, "child"));
+    assert_eq!(node.subscribe(&local, SubscribeOptions::default()), Err(StreamError::UnknownStream));
+    assert_eq!(asked(&mut node, &child), Status::UnknownStream);
+    let stats = node.stats();
+    assert_eq!((stats.feeds, stats.orphaned, stats.hub.streams), (0, 0, 0), "a refused key leaves nothing");
+
+    // A stream of it that the node originates is followed, and its close leaves the follower with no feed.
+    let own = StreamKey::new(refused, "own");
+    node.open_stream(&own, 1, DeliveryPolicy::ReplayRequired).expect("opens");
+    node.subscribe(&own, SubscribeOptions::default()).expect("follows its own stream");
+    assert_eq!(asked(&mut node, &own), Status::Ok);
+    node.close_stream(&own).expect("closes");
+    assert_eq!(node.stats().feeds, 0, "a closed stream with nowhere to pull from is not pulled");
+    assert!(node.reconcile(std::slice::from_ref(&p), now).is_empty(), "nothing of {refused} is asked of a parent");
+
+    let (local, child) = (StreamKey::new(pulled, "local"), StreamKey::new(pulled, "child"));
+    node.subscribe(&local, SubscribeOptions::default()).expect("waits for a parent");
+    assert_eq!(asked(&mut node, &child), Status::Ok);
+    assert_eq!(node.stats().feeds, 2);
+    let own = StreamKey::new(pulled, "own");
+    node.open_stream(&own, 1, DeliveryPolicy::ReplayRequired).expect("opens");
+    node.subscribe(&own, SubscribeOptions::default()).expect("follows its own stream");
+    node.close_stream(&own).expect("closes");
+    assert_eq!(node.stats().feeds, 3, "a closed stream its follower still wants is pulled from a parent");
+    let wanted: BTreeSet<StreamKey> =
+        node.reconcile(std::slice::from_ref(&p), now).into_iter().flat_map(|(_, i)| i.wants).map(|w| w.key).collect();
+    assert_eq!(wanted, BTreeSet::from([local, child, own]));
+}
+
+/// A node that pulls one namespace and only originates the rest refuses an unknown stream of the rest, and does not
+/// pull one it closed. Before, tiers for any namespace made it a relay of all: the key waited on a feed that no parent
+/// could ever serve, and its children's branches ended `UpstreamLost` at `upstream_timeout`.
+#[test]
+fn an_origin_that_pulls_one_namespace_refuses_unknown_streams_of_the_others() {
+    let cfg =
+        CoreConfig { relay: false, relay_by_namespace: BTreeMap::from([("metrics".to_owned(), true)]), ..scaled() };
+    relays_one_namespace_of_two(cfg, "metrics", "events");
+}
+
+/// A relay with one namespace it has no tiers for refuses that namespace's unknown streams, and pulls the rest.
+#[test]
+fn a_relay_with_no_tiers_for_one_namespace_refuses_its_unknown_streams() {
+    let cfg = CoreConfig { relay: true, relay_by_namespace: BTreeMap::from([("local".to_owned(), false)]), ..scaled() };
+    relays_one_namespace_of_two(cfg, "events", "local");
+}
+
+/// An advert moves no fence unless it comes from the origin it names. Before, one advert from any member, naming the
+/// key's real origin at `u64::MAX`, fenced that origin off for good: its records stopped, with no reset.
+#[test]
+fn an_advert_for_an_origin_from_another_member_fences_nothing() {
+    let now = Instant::now();
+    let (o, r, f) = (PeerId::new("o", 1), PeerId::new("r", 1), PeerId::new("f", 1));
+    let mut origin = origin(&scaled(), 1, 16);
+    let mut relay = RelayCore::new(&r, AllowAll, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    let follower = relay.subscribe(&key(0), SubscribeOptions::default()).expect("follows");
+    ask(&mut origin, &o, &mut relay, &r, now);
+    for (epoch, named) in [(u64::MAX, "o"), (u64::MAX - 1, "o"), (1, "o"), (0, "o"), (u64::MAX, "r")] {
+        relay.note_origin_epoch(&f, &key(0), epoch, named);
+    }
+    assert_eq!(relay.origin_epoch_of(&key(0)), 0);
+    ask(&mut origin, &o, &mut relay, &r, now);
+    origin.publish(&key(0), vec![Bytes::from_static(b"x")]).expect("publishes");
+    deliver(&mut origin, &o, &mut relay, &r, now);
+    assert_eq!(relay.parent_of(&key(0)), Some(&o));
+    assert_eq!(records(&mut relay, follower), vec![17]);
+}
+
+/// A member that advertises itself as the key's origin at `u64::MAX` but lacks the key answers `UnknownStream`, is
+/// asked again only at that refusal's backoff (at 0, 2 and 6 s of 10), and the stream goes on from its origin without
+/// a gap. Before, the advert alone fenced the origin off, and its followers got nothing.
+#[test]
+fn an_advert_from_a_member_that_lacks_the_key_is_asked_at_its_backoff() {
+    let mut now = Instant::now();
+    let (o, l, f) = (PeerId::new("o", 1), PeerId::new("l", 1), PeerId::new("f", 1));
+    let mut origin = origin(&scaled(), 1, 16);
+    let mut leaf = RelayCore::new(&l, AllowAll, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    let follower = leaf.subscribe(&key(0), SubscribeOptions::default()).expect("follows");
+    let parents = [(o.clone(), Status::Ok), (f.clone(), Status::UnknownStream)];
+    rounds(&mut origin, &mut leaf, &parents, &mut now, 2);
+    assert_eq!(leaf.parent_of(&key(0)), Some(&o));
+    leaf.note_origin_epoch(&f, &key(0), u64::MAX, "f");
+    origin.publish(&key(0), vec![Bytes::from_static(b"x")]).expect("publishes");
+    let asked = rounds(&mut origin, &mut leaf, &parents, &mut now, 20);
+    assert_eq!(asked.iter().filter(|p| **p == f).count(), 3);
+    assert_eq!((leaf.parent_of(&key(0)), leaf.origin_epoch_of(&key(0))), (Some(&o), 0));
+    assert_eq!(records(&mut leaf, follower), vec![17]);
+}
+
+/// One reconcile of `leaf` over `candidates`, each asked of the core of its node (a node with none lacks the key),
+/// then what each has delivered.
+fn turn<A: Authorizer>(
+    leaf: &mut RelayCore<A>,
+    parents: &mut [(&PeerId, &mut RelayCore)],
+    candidates: &[PeerId],
+    now: Instant,
+) {
+    let l = PeerId::new("l", 1);
+    for (peer, interest) in leaf.reconcile(candidates, now) {
+        let reply: Reply = match parents.iter_mut().find(|(p, _)| **p == peer) {
+            Some((_, parent)) => parent.handle_interest(&l, interest.clone(), now).into(),
+            None => Some(vec![Status::UnknownStream.into(); interest.wants.len()]).into(),
+        };
+        leaf.interest_result(&peer, interest.revision, reply, now);
+    }
+    for (p, parent) in parents.iter_mut() {
+        deliver(&mut **parent, p, leaf, &l, now);
+    }
+}
+
+/// Lets every node publish but the one it names.
+struct NoPublishFrom(Option<&'static str>);
+
+impl Authorizer for NoPublishFrom {
+    fn authorize(&self, peer: &PeerId, _: &StreamKey, access: Access) -> bool {
+        access != Access::Publish || Some(&*peer.node) != self.0
+    }
+}
+
+/// `leaf` follows `key(0)` from "o", at origin epoch 0, to record 17, until "o2" opens it at `u64::MAX` and fences
+/// "o" off; then `gone` takes "o2" away and gives the parents left. The fence lasts while "o2" is a parent that may
+/// publish the key: past that, "o" feeds the stream again from record 18. Before, the fence stayed at `u64::MAX` with
+/// nothing to lower it, and the stream stayed silent.
+fn a_fence_ends_with_the_parent_that_shows_it<A: Authorizer>(
+    authorizer: A,
+    gone: impl FnOnce(&mut RelayCore<A>, Instant) -> Vec<PeerId>,
+) {
+    let mut now = Instant::now();
+    let (o, o2, l) = (PeerId::new("o", 1), PeerId::new("o2", 1), PeerId::new("l", 1));
+    let mut origin = origin(&scaled(), 1, 16);
+    let mut other = RelayCore::new(&o2, AllowAll, scaled()).expect("a valid config");
+    let mut leaf = RelayCore::new(&l, authorizer, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    let follower = leaf.subscribe(&key(0), SubscribeOptions::default()).expect("follows");
+    let both = [o.clone(), o2.clone()];
+    let step = |leaf: &mut RelayCore<A>,
+                origin: &mut RelayCore,
+                other: &mut RelayCore,
+                candidates: &[PeerId],
+                now: &mut Instant| {
+        for _ in 0..4 {
+            *now += Duration::from_millis(500);
+            turn(leaf, &mut [(&o, origin), (&o2, other)], candidates, *now);
+        }
+    };
+    step(&mut leaf, &mut origin, &mut other, &both, &mut now);
+    assert_eq!(leaf.parent_of(&key(0)), Some(&o));
+    origin.publish(&key(0), vec![Bytes::from_static(b"x")]).expect("publishes");
+    step(&mut leaf, &mut origin, &mut other, &both, &mut now);
+    assert_eq!(records(&mut leaf, follower), vec![17]);
+    let at = OpenContinuing::new(1, u64::MAX, 18, DeliveryPolicy::ReplayRequired);
+    other.open_stream_continuing(&key(0), at).expect("opens");
+    leaf.note_origin_epoch(&o2, &key(0), u64::MAX, "o2");
+    origin.publish(&key(0), vec![Bytes::from_static(b"held")]).expect("publishes");
+    step(&mut leaf, &mut origin, &mut other, &both, &mut now);
+    assert_eq!((leaf.parent_of(&key(0)), leaf.origin_epoch_of(&key(0))), (Some(&o2), u64::MAX));
+    assert_eq!(records(&mut leaf, follower), Vec::<u64>::new(), "o is fenced off while o2 shows u64::MAX");
+    let left = gone(&mut leaf, now);
+    step(&mut leaf, &mut origin, &mut other, &left, &mut now);
+    assert_eq!((leaf.parent_of(&key(0)), leaf.origin_epoch_of(&key(0))), (Some(&o), 0));
+    origin.publish(&key(0), vec![Bytes::from_static(b"x")]).expect("publishes");
+    step(&mut leaf, &mut origin, &mut other, &left, &mut now);
+    assert_eq!(records(&mut leaf, follower), vec![18, 19]);
+}
+
+#[test]
+fn a_fence_ends_when_the_parent_that_shows_it_leaves() {
+    a_fence_ends_with_the_parent_that_shows_it(AllowAll, |_, _| vec![PeerId::new("o", 1)]);
+}
+
+/// "o2" back at incarnation 2 is another parent: the epoch its first incarnation showed fences nothing.
+#[test]
+fn a_fence_ends_when_the_parent_that_shows_it_restarts() {
+    a_fence_ends_with_the_parent_that_shows_it(AllowAll, |_, _| vec![PeerId::new("o", 1), PeerId::new("o2", 2)]);
+}
+
+/// An origin that may no longer publish the key shows no epoch of it, though it stays a parent and holds the key.
+#[test]
+fn a_fence_ends_when_the_parent_that_shows_it_may_no_longer_publish() {
+    a_fence_ends_with_the_parent_that_shows_it(NoPublishFrom(None), |leaf, now| {
+        leaf.update_authorizer(|a| a.0 = Some("o2"), now);
+        vec![PeerId::new("o", 1), PeerId::new("o2", 1)]
+    });
+}
+
+/// A parent whose path does not reach an origin, as a relay that lost its own parent, passes on no epoch above the
+/// node's own. Before, a relay that had taken `u64::MAX` from a forged advert passed it on this way to every node it
+/// fed, which then refused the origin for good.
+#[test]
+fn a_path_that_reaches_no_origin_raises_no_fence() {
+    let mut now = Instant::now();
+    let (o, l, p) = (PeerId::new("o", 1), PeerId::new("l", 1), PeerId::new("p", 1));
+    let mut origin = origin(&scaled(), 1, 16);
+    let mut leaf = RelayCore::new(&l, AllowAll, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    let follower = leaf.subscribe(&key(0), SubscribeOptions::default()).expect("follows");
+    let sourceless = Answer { status: Status::Ok, path: vec!["p".into()], origin: false, origin_epoch: u64::MAX };
+    for (peer, interest) in leaf.reconcile(&[p.clone(), o.clone()][..], now) {
+        assert_eq!(peer, p, "p ranks first");
+        leaf.interest_result(&p, interest.revision, Some(vec![sourceless.clone(); interest.wants.len()]), now);
+    }
+    assert_eq!((leaf.parent_of(&key(0)), leaf.origin_epoch_of(&key(0))), (Some(&p), 0));
+    rounds(&mut origin, &mut leaf, &[(o.clone(), Status::Ok)], &mut now, 2);
+    assert_eq!(leaf.parent_of(&key(0)), Some(&o));
+    origin.publish(&key(0), vec![Bytes::from_static(b"x")]).expect("publishes");
+    rounds(&mut origin, &mut leaf, &[(o.clone(), Status::Ok)], &mut now, 2);
+    assert_eq!(records(&mut leaf, follower), vec![17]);
+}
+
+/// A parent that showed an epoch from an origin and then a path that reaches none, as a relay whose origin closed,
+/// takes its claim with it. Before, the epoch it once showed fenced the key for as long as it stayed a parent.
+#[test]
+fn a_parent_that_no_longer_reaches_an_origin_takes_its_epoch_with_it() {
+    let mut now = Instant::now();
+    let (o2, r, l) = (PeerId::new("o2", 1), PeerId::new("r", 1), PeerId::new("l", 1));
+    let mut other = RelayCore::new(&o2, AllowAll, scaled()).expect("a valid config");
+    let at = OpenContinuing::new(1, u64::MAX, 1, DeliveryPolicy::ReplayRequired);
+    other.open_stream_continuing(&key(0), at).expect("opens");
+    let mut relay = RelayCore::new(&r, AllowAll, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    let mut leaf = RelayCore::new(&l, AllowAll, CoreConfig { relay: true, ..scaled() }).expect("a valid config");
+    leaf.subscribe(&key(0), SubscribeOptions::default()).expect("follows");
+    let mut step = |other: &mut RelayCore, now: Instant| {
+        ask(&mut relay, &r, &mut leaf, &l, now);
+        ask(other, &o2, &mut relay, &r, now);
+        deliver(other, &o2, &mut relay, &r, now);
+        deliver(&mut relay, &r, &mut leaf, &l, now);
+        (relay.origin_epoch_of(&key(0)), leaf.origin_epoch_of(&key(0)))
+    };
+    step(&mut other, now);
+    assert_eq!(step(&mut other, now), (u64::MAX, u64::MAX));
+    other.close_stream(&key(0)).expect("closes");
+    for _ in 0..4 {
+        now += Duration::from_secs(15);
+        step(&mut other, now);
+    }
+    assert_eq!(step(&mut other, now), (0, 0));
+}

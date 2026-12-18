@@ -310,8 +310,13 @@ pub struct CoreConfig {
     /// Namespaces for which relays maintain a bounded local `MemoryState` cache so downstream
     /// `SnapshotThenLive` subscribers are served locally without crossing upstream to the origin.
     pub cache_compacted: BTreeMap<String, CompactLimits>,
-    /// Whether this node pulls streams it does not originate from a parent. A `StreamNode` sets it from its tiers.
+    /// Whether this node pulls streams it does not originate from a parent, in every namespace without its own answer
+    /// in `relay_by_namespace`. A `StreamNode` sets both from its tiers.
     pub relay: bool,
+    /// Namespaces that differ from `relay`: `false` for one this node has nowhere to pull from, whose unknown streams
+    /// are refused `UnknownStream` instead of waiting on a parent that cannot come; `true` for one with parents of its
+    /// own on a node that otherwise only originates.
+    pub relay_by_namespace: BTreeMap<String, bool>,
     /// The timings of every namespace without its own in `timings_by_namespace`.
     pub timings: RelayTimings,
     pub timings_by_namespace: BTreeMap<String, RelayTimings>,
@@ -370,6 +375,7 @@ impl Default for CoreConfig {
             branch_by_namespace: BTreeMap::new(),
             cache_compacted: BTreeMap::new(),
             relay: true,
+            relay_by_namespace: BTreeMap::new(),
             timings: RelayTimings::default(),
             timings_by_namespace: BTreeMap::new(),
             linger: Duration::from_secs(5),
@@ -391,6 +397,15 @@ impl Default for CoreConfig {
 }
 
 impl CoreConfig {
+    /// Whether this node pulls the streams of `key`'s namespace that it does not originate.
+    #[inline]
+    fn relays(&self, key: &StreamKey) -> bool {
+        if self.relay_by_namespace.is_empty() {
+            return self.relay;
+        }
+        self.relay_by_namespace.get(key.namespace()).copied().unwrap_or(self.relay)
+    }
+
     #[inline]
     fn timings(&self, key: &StreamKey) -> RelayTimings {
         if self.timings_by_namespace.is_empty() {
@@ -593,10 +608,12 @@ struct Feed {
     gave_up: bool,
     /// The newest generation this node took up. A parent that shows an older one is behind the origin.
     generation: u64,
-    /// Highest verified or authorized-advertised origin epoch observed for this key.
+    /// The fence: the highest origin epoch a parent in `shown` shows. A parent behind it is refused.
     origin_epoch: u64,
     /// Last reported origin epoch per candidate peer, used to prefer higher-epoch parents and fence stale ones.
     peer_epochs: Vec<(PeerId, u64)>,
+    /// The origin epoch each parent last showed in a path from an origin, while it is a candidate and holds the key.
+    shown: Vec<(PeerId, u64)>,
     /// The path, origin flag, and origin epoch each live link's parent last gave, by link epoch (at most two live links).
     paths: Vec<FeedPath>,
     /// The last path a parent gave from the stream's source, origin first. A path from a node on it past the source,
@@ -652,6 +669,32 @@ impl Feed {
         } else {
             self.peer_epochs.push((peer.clone(), origin_epoch));
         }
+    }
+
+    /// Sets the epoch `peer` shows: `Some` from a path that reaches an origin, `None` once it shows none. An epoch fences
+    /// only while a parent that holds the key shows it.
+    fn show(&mut self, peer: &PeerId, epoch: Option<u64>, now: Instant) {
+        match (self.shown.iter().position(|(p, _)| p == peer), epoch) {
+            (Some(i), Some(epoch)) => self.shown[i].1 = epoch,
+            (Some(i), None) => drop(self.shown.swap_remove(i)),
+            (None, Some(epoch)) if epoch > 0 => self.shown.push((peer.clone(), epoch)),
+            (None, _) => return,
+        }
+        self.refence(now);
+    }
+
+    /// Sets the fence to the highest epoch a parent shows. Where it falls, the parents refused as behind it are asked
+    /// again at once.
+    fn refence(&mut self, now: Instant) {
+        let fence = self.shown.iter().map(|(_, e)| *e).max().unwrap_or(0);
+        if fence < self.origin_epoch {
+            for (_, r) in &mut self.refused {
+                if r.status == Status::GenerationMismatch {
+                    r.until = r.until.min(now);
+                }
+            }
+        }
+        self.origin_epoch = fence;
     }
 
     #[inline]
@@ -1794,9 +1837,9 @@ impl<A: Authorizer> RelayCore<A> {
 
     /// Opens `key` as an origin continuing `cfg.generation` at `cfg.next_seq` under fencing epoch
     /// `cfg.origin_epoch`, pre-seeding its ring (and compacted state when `Compacted`) with
-    /// `cfg.seed_batches`. Downstream relays prefer the highest `origin_epoch` advertising `key`,
-    /// reject pushes from strictly older epochs, and splice subscribers across failover at `seq + 1`
-    /// without `ResetRequired`.
+    /// `cfg.seed_batches`. Downstream relays prefer the highest `origin_epoch` an origin of `key`
+    /// advertises, reject pushes from strictly older epochs while a parent that holds the key shows
+    /// the higher one, and splice subscribers across failover at `seq + 1` without `ResetRequired`.
     pub fn open_stream_continuing(&mut self, key: &StreamKey, cfg: OpenContinuing) -> Result<(), StreamError> {
         let OpenContinuing { generation, origin_epoch, seed_batches, next_seq, policy } = cfg;
         self.hub.allowed(&self.local, key, Access::Publish)?;
@@ -1925,60 +1968,23 @@ impl<A: Authorizer> RelayCore<A> {
         opened
     }
 
-    /// Records an authorized origin-epoch advertisement from `from` for `key`.
-    /// Returns `true` if the advertisement raised this relay's tracked `origin_epoch` for `key`
-    /// and should be propagated downstream.
-    pub fn note_origin_epoch(
-        &mut self,
-        from: &PeerId,
-        key: &StreamKey,
-        origin_epoch: u64,
-        origin_node: &Arc<str>,
-        now: Instant,
-    ) -> bool {
-        if origin_epoch == 0 || !self.origin_allowed(origin_node, key) {
-            return false;
+    /// Takes an advertisement from `from` that it opened `key` as its origin at `origin_epoch`. Only an origin speaks
+    /// for itself: an advert from any other node, which no relay can vouch for, is dropped. It moves no fence either:
+    /// it makes `from` the parent to ask, and the fence rises once `from` shows that epoch on a link that serves the key
+    /// (`learn_path`). A sender that lacks the key answers `UnknownStream` and is asked again only at that refusal's
+    /// backoff, while the parent the node follows goes on feeding it.
+    pub fn note_origin_epoch(&mut self, from: &PeerId, key: &StreamKey, origin_epoch: u64, origin_node: &str) {
+        if origin_epoch == 0 || *from.node != *origin_node || !self.origin_allowed(&from.node, key) {
+            return;
         }
-        let Some(feed) = self.feeds.get_mut(key) else {
-            return false;
-        };
-        let prev_peer = feed.peer_epoch(from).unwrap_or(0);
-        if origin_epoch > prev_peer {
-            feed.set_peer_epoch(from, origin_epoch);
+        let Some(feed) = self.feeds.get_mut(key) else { return };
+        if feed.peer_epoch(from).is_some_and(|known| known >= origin_epoch) {
+            return;
         }
+        feed.set_peer_epoch(from, origin_epoch);
         feed.refused_remove(from);
-        let raised = origin_epoch > feed.origin_epoch;
-        if raised {
-            feed.origin_epoch = origin_epoch;
-            // Drop any active link from a strictly older origin epoch immediately so stale pushes
-            // cannot enter the hub while switching to the higher-epoch origin.
-            if let Some(cur) = &feed.current
-                && feed.path_info(cur.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
-            {
-                let stale = cur.clone();
-                feed.current = None;
-                feed.retain_live();
-                let entry = Refusal {
-                    until: now + self.cfg.retry_refused,
-                    status: Status::GenerationMismatch,
-                    strikes: 1,
-                    at: self.hub.cursor(key).ok().flatten(),
-                };
-                feed.refused_insert(stale.peer, entry);
-            }
-            if let Some(join) = &feed.joining
-                && feed.path_info(join.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
-            {
-                feed.joining = None;
-                feed.retain_live();
-            }
-            self.dirty.insert(key.clone());
-            self.wakes.reconcile();
-        } else if origin_epoch >= feed.origin_epoch {
-            self.dirty.insert(key.clone());
-            self.wakes.reconcile();
-        }
-        raised
+        self.dirty.insert(key.clone());
+        self.wakes.reconcile();
     }
 
     /// Current origin epoch of a locally originated or relayed stream, if known.
@@ -2436,9 +2442,12 @@ impl<A: Authorizer> RelayCore<A> {
     /// For a key this node has no stream of: local followers that still want it wait on an empty relay stream for it
     /// to be opened again, here or on another node. It is asked of the parents at the refusal backoff, after `last`,
     /// the position it closed at, so an open of the same generation goes on from there; then from its record 1, as
-    /// the next generation may be any number.
+    /// the next generation may be any number, older too: the generation the feed took is forgotten, so a parent is
+    /// refused as behind only within the next open, and the parked followers get a `Ready` of it before its records
+    /// (a `FollowAfter` one at another generation ends `ResetRequired(GenerationChanged)`).
+    /// The node's own open is still refused below a follower's generation (`newest_generation`): its caller sees that.
     fn repull(&mut self, key: &StreamKey, last: Option<Cursor>) {
-        if self.hub.demand_count(key) == 0 || !self.cfg.relay {
+        if self.hub.demand_count(key) == 0 || !self.cfg.relays(key) {
             if self.feeds.contains_key(key) {
                 self.unfeed(key);
             }
@@ -2767,7 +2776,7 @@ impl<A: Authorizer> RelayCore<A> {
             self.wakes.reconcile();
             return Ok(());
         }
-        if !self.cfg.relay {
+        if !self.cfg.relays(key) {
             return Err(StreamError::UnknownStream);
         }
         let policy = self.relay_policy(key);
@@ -3109,18 +3118,26 @@ impl<A: Authorizer> RelayCore<A> {
         let mut stale_current: Option<Link> = None;
         let held = {
             let Some(feed) = self.feeds.get_mut(key) else { return };
+            // Only a path from an origin shows an epoch: a parent with none, as a relay that lost its own, shows none
+            // and passes on no fence above this node's.
+            let before = feed.origin_epoch;
+            feed.show(parent, origin.then_some(origin_epoch), now);
+            if feed.origin_epoch < before {
+                // The parents refused behind the old fence are asked again on this turn, not at their backoff.
+                self.dirty.insert(key.clone());
+                self.wakes.reconcile();
+            }
+            let origin_epoch = if origin { origin_epoch } else { origin_epoch.min(feed.origin_epoch) };
             feed.set_peer_epoch(parent, origin_epoch);
             if origin_epoch < feed.origin_epoch {
                 return self.refuse_inner(key, parent, epoch, Status::GenerationMismatch, now, false);
             }
-            if origin_epoch > feed.origin_epoch {
-                feed.origin_epoch = origin_epoch;
-                if let Some(cur) = &feed.current
-                    && cur.epoch != epoch
-                    && feed.path_info(cur.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
-                {
-                    stale_current = Some(cur.clone());
-                }
+            if origin_epoch > before
+                && let Some(cur) = &feed.current
+                && cur.epoch != epoch
+                && feed.path_info(cur.epoch).is_some_and(|(_, _, oe)| oe < origin_epoch)
+            {
+                stale_current = Some(cur.clone());
             }
             feed.refused_remove(parent);
             let cur_epoch = feed.current.as_ref().map(|l| l.epoch);
@@ -3691,6 +3708,12 @@ impl<A: Authorizer> RelayCore<A> {
     /// Refuses a parent whose verified origin is not authorized to publish `key`, bypassing
     /// best-effort start and snapshot rebranching so the unauthorized parent is dropped immediately.
     fn refuse_origin(&mut self, key: &StreamKey, peer: &PeerId, epoch: u32, now: Instant) {
+        if let Some(feed) = self.feeds.get_mut(key) {
+            feed.peer_epochs.retain(|(p, _)| p != peer);
+            feed.show(peer, None, now);
+            self.dirty.insert(key.clone());
+            self.wakes.reconcile();
+        }
         self.refuse_inner(key, peer, epoch, Status::Forbidden, now, false);
     }
 
@@ -3710,6 +3733,14 @@ impl<A: Authorizer> RelayCore<A> {
         self.stats.refusals[status as usize] += 1;
         let at = self.cursor(key);
         let Some(feed) = self.feeds.get_mut(key) else { return };
+        // A parent that lacks the key, or whose path loops, shows no epoch of it, whatever it showed before (an origin
+        // not allowed is `refuse_origin`). A parent that answers `Forbidden` or revokes this node still holds the key,
+        // and its epoch still fences. What it advertised stays: an answer sent before its open can come after it.
+        if matches!(status, Status::UnknownStream | Status::Loop) {
+            feed.show(peer, None, now);
+            self.dirty.insert(key.clone());
+            self.wakes.reconcile();
+        }
         let link = Link { peer: peer.clone(), epoch };
         let followed = feed.links().any(|l| *l == link);
         // The position closed at, then record 1 of a new generation, are a best effort: a parent that cannot give one
@@ -4148,6 +4179,11 @@ impl<A: Authorizer> RelayCore<A> {
             }
             if feed.joining.as_ref().is_some_and(|l| !candidates.contains(&l.peer)) {
                 feed.joining = None;
+            }
+            // An epoch fences while a parent shows it: one gone, or back at another incarnation, shows none.
+            if !feed.shown.is_empty() {
+                feed.shown.retain(|(p, _)| candidates.contains(p));
+                feed.refence(now);
             }
             if !feed.refused.is_empty() {
                 feed.refused.retain(|(peer, _)| candidates.contains(peer));

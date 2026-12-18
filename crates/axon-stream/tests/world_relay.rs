@@ -17,7 +17,7 @@ use bytes::Bytes;
 
 mod common;
 use common::numbered::Numbered;
-use common::{NoStreams, SECRET, key, labels};
+use common::{NoStreams, SECRET, key, labels, role};
 
 #[derive(Clone)]
 struct Node {
@@ -227,9 +227,14 @@ fn publish(w: &mut World<Node>, range: std::ops::RangeInclusive<u64>) {
 }
 
 fn publish_on(w: &mut World<Node>, on: &str, range: std::ops::RangeInclusive<u64>) {
+    publish_key(w, on, &key(), range);
+}
+
+fn publish_key(w: &mut World<Node>, on: &str, key: &StreamKey, range: std::ops::RangeInclusive<u64>) {
+    let key = key.clone();
     let published = w.block_on(on, move |n| async move {
         for i in range {
-            n.stream.publish(&key(), vec![Bytes::copy_from_slice(&i.to_be_bytes())]).unwrap();
+            n.stream.publish(&key, vec![Bytes::copy_from_slice(&i.to_be_bytes())]).unwrap();
         }
     });
     published.unwrap();
@@ -287,6 +292,23 @@ fn a_restarted_edge_resumes_after_its_cursor_from_the_origin() {
 /// The batches a follower read, by their cursors, and any end.
 type Seen = Rc<RefCell<Vec<Result<Cursor, String>>>>;
 
+/// Follows the key on `on` from now.
+fn follow_cursors(w: &mut World<Node>, on: &str) -> Seen {
+    let seen = Seen::default();
+    let s = seen.clone();
+    drop(w.spawn_on(on, move |n| async move {
+        let mut follower = n.stream.subscribe(&key(), SubscribeOptions::default()).unwrap();
+        while let Some(event) = follower.next().await {
+            match event {
+                StreamEvent::Batch(batch) => s.borrow_mut().push(Ok(batch.cursor())),
+                event if event.is_terminal() => s.borrow_mut().push(Err(format!("{event:?}"))),
+                _ => {}
+            }
+        }
+    }));
+    seen
+}
+
 /// A producer that moves after its node crashed, to a node that relays its key: a keyed actor restarting where
 /// followers already pull the key. Nothing closed the key there, so the relay still holds the dead origin's position.
 #[test]
@@ -294,24 +316,7 @@ fn a_node_relaying_a_key_originates_it_once_the_origin_crashed() {
     check_seeds(seeds(0..64), |seed| {
         let followers = ["relay-a", "leaf"];
         let mut w = world(seed, &["origin", "relay-a", "leaf"], Compression::None);
-        let seen: Vec<Seen> = followers
-            .iter()
-            .map(|f| {
-                let seen = Rc::new(RefCell::new(Vec::new()));
-                let s = seen.clone();
-                drop(w.spawn_on(f, move |n| async move {
-                    let mut follower = n.stream.subscribe(&key(), SubscribeOptions::default()).unwrap();
-                    while let Some(event) = follower.next().await {
-                        match event {
-                            StreamEvent::Batch(batch) => s.borrow_mut().push(Ok(batch.cursor())),
-                            event if event.is_terminal() => s.borrow_mut().push(Err(format!("{event:?}"))),
-                            _ => {}
-                        }
-                    }
-                }));
-                seen
-            })
-            .collect();
+        let seen: Vec<Seen> = followers.iter().map(|f| follow_cursors(&mut w, f)).collect();
         w.run_until("both are positioned", Duration::from_secs(30), |w| {
             followers.iter().all(|f| stream(w, f).cursor(&key()).is_some())
         });
@@ -1247,4 +1252,212 @@ fn origin_moves(seed: u64) {
 #[test]
 fn the_origin_moves_to_its_standby_and_every_cursor_goes_on() {
     check_seeds(seeds(0..64), origin_moves).unwrap();
+}
+
+// ---- a namespace with no tiers is never pulled ----
+
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A node with the role label and the tiers `set` gives for its name, and the timings of `boot`. One named `origin`
+/// opens the key, each boot as a new generation.
+async fn boot_as(host: Host, discovery: MemoryDiscovery, set: fn(&str) -> (&'static str, StreamNodeConfig)) -> Node {
+    let (label, mut cfg) = set(host.name());
+    let mut cluster = ClusterConfig::new(host.addr(), host.transport(SharedSecret::new(SECRET).unwrap()), discovery);
+    common::short_cluster(&mut cluster);
+    cluster.labels = role(label);
+    let system = ActorSystem::builder().runtime(host.runtime()).build().unwrap();
+    let cluster = Cluster::start(&system, cluster).await.unwrap();
+    common::short_stream(&mut cfg);
+    // Short, so the tests wait past it in seconds of virtual time, and long enough for a node to restart inside it.
+    cfg.core.timings.upstream_timeout = UPSTREAM_TIMEOUT;
+    let stream = StreamNode::start(&cluster, cfg).await.unwrap();
+    if host.name() == "origin" {
+        stream.open_stream(&key(), u64::from(host.boot()), DeliveryPolicy::ReplayRequired).await.unwrap();
+    }
+    Node { stream, cluster, system }
+}
+
+fn world_as(seed: u64, names: &[&str], set: fn(&str) -> (&'static str, StreamNodeConfig)) -> World<Node> {
+    let discovery = MemoryDiscovery::new();
+    let mut w = World::new(WorldConfig { seed, ..WorldConfig::default() });
+    for name in names {
+        let discovery = discovery.clone();
+        w.add(name, move |host| boot_as(host, discovery.clone(), set));
+    }
+    w.run_until("every node booted", Duration::from_secs(30), |w| w.nodes().count() == names.len());
+    w
+}
+
+fn open(w: &mut World<Node>, on: &str, key: &StreamKey) {
+    let key = key.clone();
+    let opened =
+        w.block_on(on, move |n| async move { n.stream.open_stream(&key, 1, DeliveryPolicy::ReplayRequired).await });
+    opened.unwrap().unwrap();
+}
+
+/// How many events of these kinds the node noted.
+fn noted(w: &World<Node>, on: &str, kinds: &[&str]) -> usize {
+    stream(w, on).detail(0).events.iter().filter(|e| kinds.contains(&e.kind)).count()
+}
+
+/// Two origins of `events` under one label, each of which also pulls `metrics` from elsewhere.
+fn two_origins(name: &str) -> (&'static str, StreamNodeConfig) {
+    match name {
+        "leaf" => ("leaf", StreamNodeConfig::new(vec![role("origin")])),
+        _ => ("origin", StreamNodeConfig::new(vec![]).upstream_for("metrics", vec![role("collector")])),
+    }
+}
+
+/// Two origins share a label and each originates one stream of `events`; both have tiers for another namespace. The
+/// origin asked for the stream it does not have answers `UnknownStream`, so the follower takes each stream from its
+/// origin and stays there. Before, tiers for any namespace made an origin a relay of all of them: it answered the
+/// stream it did not have with an empty feed that no parent could serve, ended the follower's branch `UpstreamLost` at
+/// `upstream_timeout`, and was tried again after each `hold_down`, away from the stream's origin.
+#[test]
+fn a_follower_of_two_origins_with_tiers_for_another_namespace_stays_on_each_streams_origin() {
+    check_seeds(seeds(0..16), |seed| {
+        let origins = ["origin-a", "origin-b"];
+        let keys = [StreamKey::new("events", "a"), StreamKey::new("events", "b")];
+        let mut w = world_as(seed, &["origin-a", "origin-b", "leaf"], two_origins);
+        for (origin, key) in origins.iter().zip(&keys) {
+            open(&mut w, origin, key);
+        }
+        let reads = keys.clone().map(|key| collect(&mut w, "leaf", key, StartPosition::Live));
+        w.run_until("the leaf is positioned on both", Duration::from_secs(30), |w| {
+            keys.iter().all(|key| stream(w, "leaf").cursor(key).is_some())
+        });
+        // 5 s of records: past `hold_down` and `upstream_timeout` several times.
+        let records = 50;
+        for i in 1..=records {
+            for (origin, key) in origins.iter().zip(&keys) {
+                publish_key(&mut w, origin, key, i..=i);
+                let stats = stream(&w, origin).stats();
+                assert_eq!((stats.feeds, stats.orphaned), (0, 0), "seed {seed}: {origin} pulls a key with no tiers");
+            }
+            w.run_for(Duration::from_millis(100));
+        }
+        read_through(&mut w, seed, &["leaf", "leaf"], &reads, records);
+
+        let leaf = stream(&w, "leaf");
+        for (origin, key) in origins.iter().zip(&keys) {
+            assert_eq!(leaf.parent_of(key).as_deref(), Some(*origin), "seed {seed}: {key}");
+        }
+        let stats = leaf.stats();
+        assert_eq!(stats.switches, 0, "seed {seed}: the leaf left a stream's origin");
+        assert!(stats.refusals[Status::UnknownStream as usize] >= 1, "seed {seed}: {:?}", stats.refusals);
+        for node in ["origin-a", "origin-b", "leaf"] {
+            if noted(&w, node, &["orphaned", "parent_lost", "switched"]) > 0 {
+                // On the node, so the events carry the World's time.
+                let events = w.block_on(node, |n| async move { n.stream.detail(0).events }).unwrap();
+                panic!("seed {seed}: {node} lost a parent\n{events:#?}");
+            }
+        }
+        println!("world digest two_origins seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
+/// A relay of everything but `local`, which it only originates.
+fn local_is_not_pulled(name: &str) -> (&'static str, StreamNodeConfig) {
+    match name {
+        "origin" => ("origin", StreamNodeConfig::new(vec![])),
+        "relay-a" => ("relay", StreamNodeConfig::new(vec![role("origin")]).upstream_for("local", vec![])),
+        _ => ("leaf", StreamNodeConfig::new(vec![role("relay")])),
+    }
+}
+
+/// A relay whose default tiers pull every namespace but one given no tiers answers `UnknownStream` for an unknown
+/// stream of that one, to its own subscriber and to its child, at once, and relays the rest. Before, it opened a feed
+/// with no candidates for the stream, which waited `upstream_timeout` to end its child's branch `UpstreamLost`.
+#[test]
+fn a_relay_with_no_tiers_for_a_namespace_refuses_its_unknown_streams_and_relays_the_rest() {
+    check_seeds(seeds(0..16), |seed| {
+        let mut w = world_as(seed, &["origin", "relay-a", "leaf"], local_is_not_pulled);
+        let local = StreamKey::new("local", "x");
+        // Open where the default tiers would find it: the relay does not pull it even so.
+        open(&mut w, "origin", &local);
+        let asked = local.clone();
+        let refused = w
+            .block_on("relay-a", move |n| async move { n.stream.subscribe(&asked, SubscribeOptions::default()).err() });
+        assert_eq!(refused.unwrap(), Some(StreamError::UnknownStream), "seed {seed}");
+
+        let reads = [key(), local.clone()].map(|key| collect(&mut w, "leaf", key, StartPosition::Live));
+        w.run_until("the leaf is positioned", Duration::from_secs(30), |w| stream(w, "leaf").cursor(&key()).is_some());
+        publish(&mut w, 1..=5);
+        read_through(&mut w, seed, &["leaf"], &reads[..1], 5);
+        w.run_until("the relay refused the leaf the local stream", Duration::from_secs(10), |w| {
+            stream(w, "leaf").stats().refusals[Status::UnknownStream as usize] >= 1
+        });
+        w.run_for(UPSTREAM_TIMEOUT * 2);
+        let relay = stream(&w, "relay-a");
+        let stats = relay.stats();
+        assert_eq!((stats.feeds, stats.orphaned), (1, 0), "seed {seed}: the relay pulls {key} alone", key = key());
+        assert_eq!(relay.cursor(&local), None, "seed {seed}");
+        assert_eq!(noted(&w, "relay-a", &["orphaned"]), 0, "seed {seed}");
+        assert_eq!(*reads[1].borrow(), Ok(0), "seed {seed}: the leaf's follower of the local stream");
+        println!("world digest local_not_pulled seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
+}
+
+/// A relay by the tiers of one namespace alone: its default tiers are empty.
+fn relay_of_one_namespace(name: &str) -> (&'static str, StreamNodeConfig) {
+    match name {
+        "origin" => ("origin", StreamNodeConfig::new(vec![])),
+        "relay-a" => ("relay", StreamNodeConfig::new(vec![]).upstream_for(key().namespace(), vec![role("origin")])),
+        _ => ("leaf", StreamNodeConfig::new(vec![role("relay")])),
+    }
+}
+
+/// Tiers that match no member for a while are not a namespace without tiers: a relay by `upstream_for` keeps its feed
+/// and takes new wants while its parent restarts, goes on in the next generation with nothing told lost when the
+/// parent is back inside `upstream_timeout`, and gives its followers up only past it, to go on when the parent returns.
+#[test]
+fn a_relay_by_a_namespaces_tiers_waits_for_its_parent_through_a_restart_and_past_upstream_timeout() {
+    check_seeds(seeds(0..16), |seed| {
+        let followers = ["relay-a", "leaf"];
+        let mut w = world_as(seed, &["origin", "relay-a", "leaf"], relay_of_one_namespace);
+        let seen: Vec<Seen> = followers.iter().map(|f| follow_cursors(&mut w, f)).collect();
+        let read = |w: &mut World<Node>, generation: u64| {
+            w.run_until("the followers are positioned", Duration::from_secs(30), |w| {
+                followers.iter().all(|f| stream(w, f).cursor(&key()).is_some_and(|c| c.generation == generation))
+            });
+            publish(w, 1..=1);
+            let through = Cursor { generation, sequence: 1 };
+            w.run_until("the followers read the record", Duration::from_secs(10), |_| {
+                seen.iter().all(|s| s.borrow().last() == Some(&Ok(through)))
+            });
+        };
+        read(&mut w, 1);
+
+        // Back inside `upstream_timeout`. While it is away the tiers match no member, and a new key still waits.
+        w.crash("origin", Crash::Process);
+        w.run_for(UPSTREAM_TIMEOUT / 4);
+        let waits = w.block_on("relay-a", |n| async move {
+            n.stream.subscribe(&StreamKey::new(key().namespace(), "other"), SubscribeOptions::default()).is_ok()
+        });
+        assert!(waits.unwrap(), "seed {seed}: a key of a namespace with tiers waits for a parent");
+        assert!(stream(&w, "relay-a").cursor(&key()).is_some(), "seed {seed}: the relay let go of its stream");
+        w.restart("origin");
+        read(&mut w, 2);
+        assert_eq!(noted(&w, "relay-a", &["orphaned"]), 0, "seed {seed}: told lost inside upstream_timeout");
+
+        // Away past it.
+        let gone = w.now();
+        w.crash("origin", Crash::Process);
+        w.run_until("the relay gives its followers up", Duration::from_secs(10), |w| {
+            noted(w, "relay-a", &["orphaned"]) > 0
+        });
+        assert!(w.now() - gone >= UPSTREAM_TIMEOUT, "seed {seed}: given up after {:?}", w.now() - gone);
+        let stats = stream(&w, "relay-a").stats();
+        assert!(stats.feeds >= 1 && stats.orphaned == stats.feeds, "seed {seed}: {stats:?}");
+        w.restart("origin");
+        read(&mut w, 3);
+        let expected = [1, 2, 3].map(|generation| Ok(Cursor { generation, sequence: 1 }));
+        for (follower, seen) in followers.iter().zip(&seen) {
+            assert_eq!(*seen.borrow(), expected, "seed {seed}: {follower}");
+        }
+        println!("world digest relay_of_one_namespace seed {seed}: {:016x}", w.digest());
+    })
+    .unwrap();
 }

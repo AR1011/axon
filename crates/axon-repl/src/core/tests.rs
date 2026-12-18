@@ -223,16 +223,20 @@ fn follower_truncates_divergent_suffix_and_fast_backtracks() {
         voters(3),
         vec![1, 2, 2, 2],
     );
+    follower.note_lease(Some("n1"), 4);
     // Leader at epoch 4 probes at prev_seq=3, prev_epoch=3 -> conflict at epoch 2 starting at seq 2.
-    let res = follower.handle_append(AppendReq {
-        epoch: 4,
-        primary_id: 1,
-        primary_incarnation: 1,
-        prev_seq: 3,
-        prev_epoch: 3,
-        leader_commit: 1,
-        entries: vec![],
-    });
+    let res = follower.handle_append(
+        "n1",
+        &mut AppendReq {
+            epoch: 4,
+            primary_id: 1,
+            primary_incarnation: 1,
+            prev_seq: 3,
+            prev_epoch: 3,
+            leader_commit: 1,
+            entries: vec![],
+        },
+    );
     match res {
         AppendHandleResult::Reject { resp, write_meta, .. } => {
             assert!(!resp.success);
@@ -244,18 +248,21 @@ fn follower_truncates_divergent_suffix_and_fast_backtracks() {
     }
 
     // Leader now sends prev_seq=1, prev_epoch=1 with new entries at seq 2, 3 from epoch 4.
-    let res2 = follower.handle_append(AppendReq {
-        epoch: 4,
-        primary_id: 1,
-        primary_incarnation: 1,
-        prev_seq: 1,
-        prev_epoch: 1,
-        leader_commit: 3,
-        entries: vec![
-            LogEntry { seq: 2, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"a") },
-            LogEntry { seq: 3, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"b") },
-        ],
-    });
+    let res2 = follower.handle_append(
+        "n1",
+        &mut AppendReq {
+            epoch: 4,
+            primary_id: 1,
+            primary_incarnation: 1,
+            prev_seq: 1,
+            prev_epoch: 1,
+            leader_commit: 3,
+            entries: vec![
+                LogEntry { seq: 2, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"a") },
+                LogEntry { seq: 3, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"b") },
+            ],
+        },
+    );
     match res2 {
         AppendHandleResult::Accept { truncate_after, append, match_seq, .. } => {
             assert_eq!(truncate_after, Some(1));
@@ -283,44 +290,43 @@ fn stale_candidate_is_rejected_by_pre_vote_and_vote() {
     );
     // Candidate with older epoch (4, 10) loses to (5, 2).
     let pv = voter.handle_pre_vote(
+        "n3",
         &PreVoteReq { candidate_id: 3, candidate_incarnation: 1, epoch_hint: 6, last_log_epoch: 4, last_log_seq: 10 },
         true,
     );
     assert!(!pv.granted);
 
     // Formal vote also rejects stale log (5, 1) < (5, 2) even at higher epoch 6, while advancing voter's fence epoch!
-    let vr = voter.handle_vote(&VoteReq {
-        epoch: 6,
-        candidate_id: 3,
-        candidate_incarnation: 1,
-        last_log_epoch: 5,
-        last_log_seq: 1,
-    });
+    voter.note_lease(Some("n3"), 6);
+    let vr = voter
+        .handle_vote(
+            "n3",
+            &VoteReq { epoch: 6, candidate_id: 3, candidate_incarnation: 1, last_log_epoch: 5, last_log_seq: 1 },
+        )
+        .unwrap();
     assert!(!vr.resp.granted);
     assert_eq!(vr.resp.epoch, 6);
     assert_eq!(vr.write_meta.unwrap().current_epoch, 6);
     assert_eq!(voter.hard_state().voted_for, None);
 
-    // Up-to-date candidate (5, 2) wins the vote for epoch 6.
-    let vr2 = voter.handle_vote(&VoteReq {
-        epoch: 6,
-        candidate_id: 1,
-        candidate_incarnation: 1,
-        last_log_epoch: 5,
-        last_log_seq: 2,
-    });
+    // Up-to-date candidate (5, 2) wins the vote for epoch 7, the lease's next.
+    voter.note_lease(Some("n1"), 7);
+    let vr2 = voter
+        .handle_vote(
+            "n1",
+            &VoteReq { epoch: 7, candidate_id: 1, candidate_incarnation: 1, last_log_epoch: 5, last_log_seq: 2 },
+        )
+        .unwrap();
     assert!(vr2.resp.granted);
     assert_eq!(vr2.write_meta.unwrap().voted_for, Some(1));
 
-    // Another candidate for the same epoch 6 is denied (one vote per epoch).
-    let vr3 = voter.handle_vote(&VoteReq {
-        epoch: 6,
-        candidate_id: 3,
-        candidate_incarnation: 1,
-        last_log_epoch: 5,
-        last_log_seq: 5,
-    });
-    assert!(!vr3.resp.granted);
+    // Another candidate for the same epoch 7 holds no lease at it: nothing changes, nothing is answered.
+    let vr3 = voter.handle_vote(
+        "n3",
+        &VoteReq { epoch: 7, candidate_id: 3, candidate_incarnation: 1, last_log_epoch: 5, last_log_seq: 5 },
+    );
+    assert_eq!(vr3, None);
+    assert_eq!(voter.hard_state().voted_for, Some(1));
 }
 
 #[test]
@@ -369,18 +375,22 @@ fn non_contiguous_append_rejects_without_mutating_log() {
     );
     // Entry 2 conflicts (would truncate seq 2..=3) while entry 3 has a gap (seq 5 instead of 3).
     // Core must reject cleanly without partially truncating or appending.
-    let res = follower.handle_append(AppendReq {
-        epoch: 4,
-        primary_id: 1,
-        primary_incarnation: 1,
-        prev_seq: 1,
-        prev_epoch: 1,
-        leader_commit: 1,
-        entries: vec![
-            LogEntry { seq: 2, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"a") },
-            LogEntry { seq: 5, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"gap") },
-        ],
-    });
+    follower.note_lease(Some("n1"), 4);
+    let res = follower.handle_append(
+        "n1",
+        &mut AppendReq {
+            epoch: 4,
+            primary_id: 1,
+            primary_incarnation: 1,
+            prev_seq: 1,
+            prev_epoch: 1,
+            leader_commit: 1,
+            entries: vec![
+                LogEntry { seq: 2, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"a") },
+                LogEntry { seq: 5, epoch: 4, kind: EntryKind::Data, payload: Bytes::from_static(b"gap") },
+            ],
+        },
+    );
     assert!(matches!(res, AppendHandleResult::Reject { .. }));
     assert_eq!(follower.last_seq(), 3);
     assert_eq!(follower.epoch_at(2), Some(2));
@@ -440,7 +450,9 @@ fn primary_with(n: u64) -> Core {
 
 fn follower(snapshot_seq: u64, snapshot_epoch: u64, entry_epochs: Vec<u64>) -> Core {
     let hard = HardState { current_epoch: 10, voted_for: None, incarnation: 1, snapshot_seq, snapshot_epoch };
-    Core::new(2, 1, 8, hard, voters(3), entry_epochs)
+    let mut c = Core::new(2, 1, 8, hard, voters(3), entry_epochs);
+    c.note_lease(Some("n1"), 10);
+    c
 }
 
 fn entries(epoch: u64, seqs: std::ops::RangeInclusive<u64>) -> Vec<LogEntry> {
@@ -475,7 +487,7 @@ fn compact_to_moves_the_floor_up_through_applied_entries_only() {
 
     // A follower compacts only what it holds durably, however far the primary has committed.
     let mut f = follower(0, 0, vec![]);
-    let AppendHandleResult::Accept { .. } = f.handle_append(append(0, 0, entries(10, 1..=4))) else {
+    let AppendHandleResult::Accept { .. } = f.handle_append("n1", &mut append(0, 0, entries(10, 1..=4))) else {
         panic!("expected the entries");
     };
     f.on_follower_durable(2, 4);
@@ -565,16 +577,25 @@ fn an_append_reaching_below_the_follower_floor_neither_lowers_the_match_nor_the_
             (match_seq, truncate_after, append.iter().map(|e| e.seq).collect::<Vec<_>>())
         }
         AppendHandleResult::Reject { resp, .. } => panic!("rejected: {resp:?}"),
+        AppendHandleResult::Unverified => panic!("unverified"),
     };
-    assert_eq!(accepted(f.handle_append(append(2, 10, entries(10, 3..=6)))), (6, None, vec![]));
-    assert_eq!(accepted(f.handle_append(append(1, 3, entries(10, 2..=3)))), (5, None, vec![]), "an old batch");
-    assert_eq!(accepted(f.handle_append(append(0, 0, vec![]))), (5, None, vec![]), "a heartbeat from the start");
+    assert_eq!(accepted(f.handle_append("n1", &mut append(2, 10, entries(10, 3..=6)))), (6, None, vec![]));
+    assert_eq!(
+        accepted(f.handle_append("n1", &mut append(1, 3, entries(10, 2..=3)))),
+        (5, None, vec![]),
+        "an old batch"
+    );
+    assert_eq!(
+        accepted(f.handle_append("n1", &mut append(0, 0, vec![]))),
+        (5, None, vec![]),
+        "a heartbeat from the start"
+    );
     // Entries at or below the floor are committed: another epoch there is not a conflict.
-    assert_eq!(accepted(f.handle_append(append(3, 9, entries(4, 4..=5)))), (5, None, vec![]));
-    assert_eq!(accepted(f.handle_append(append(4, 10, entries(10, 5..=8)))), (8, None, vec![8]));
+    assert_eq!(accepted(f.handle_append("n1", &mut append(3, 9, entries(4, 4..=5)))), (5, None, vec![]));
+    assert_eq!(accepted(f.handle_append("n1", &mut append(4, 10, entries(10, 5..=8)))), (8, None, vec![8]));
     assert_eq!((f.log_floor(), f.hard_state().snapshot_epoch, f.last_seq()), (5, 10, 8));
     // At the floor the epoch must match.
-    assert!(matches!(f.handle_append(append(5, 9, vec![])), AppendHandleResult::Reject { .. }));
+    assert!(matches!(f.handle_append("n1", &mut append(5, 9, vec![])), AppendHandleResult::Reject { .. }));
 }
 
 #[test]
@@ -588,7 +609,8 @@ fn install_snapshot_takes_the_primary_floor_and_keeps_only_a_suffix_that_continu
     assert_eq!((f.last_seq(), f.last_epoch(), f.local_durable_seq()), (5, 10, 5));
     assert_eq!((f.commit_index(), f.applied_index()), (5, 7), "entries 6 and 7 come from the primary, unapplied");
     assert_eq!(f.install_snapshot(5, 10, 9), None, "at the floor, nothing");
-    let AppendHandleResult::Accept { match_seq, append: got, .. } = f.handle_append(append(5, 10, entries(10, 6..=8)))
+    let AppendHandleResult::Accept { match_seq, append: got, .. } =
+        f.handle_append("n1", &mut append(5, 10, entries(10, 6..=8)))
     else {
         panic!("expected the entries after the floor");
     };
@@ -606,4 +628,149 @@ fn install_snapshot_takes_the_primary_floor_and_keeps_only_a_suffix_that_continu
     let installed = f.install_snapshot(5, 10, 5).expect("installed");
     assert!(!installed.truncate);
     assert_eq!((f.last_seq(), f.local_durable_seq(), f.entry_epochs.len()), (7, 7, 2));
+}
+
+#[test]
+fn only_the_member_holding_the_lease_at_an_epoch_leads_a_follower_there() {
+    // Follower 2 holds entries 1..=2 of epoch 10 from n1, which holds the lease at 10.
+    let mut f = follower(0, 0, vec![10, 10]);
+    let forged = |epoch: u64, primary_id: u32| AppendReq {
+        epoch,
+        primary_id,
+        primary_incarnation: 1,
+        prev_seq: 2,
+        prev_epoch: 10,
+        leader_commit: 3,
+        entries: entries(epoch, 3..=3),
+    };
+    let unchanged = |f: &Core| (f.current_epoch(), f.last_seq(), f.commit_index(), f.role());
+    let before = unchanged(&f);
+    assert_eq!(before, (10, 2, 0, ReplRole::Follower { primary: None, epoch: 10 }));
+
+    // A member that is no voter, claiming a voter's id or none, at a far higher epoch or the lease's.
+    for (from, id, epoch) in [("m4", 99, 1_000_000_010), ("m4", 1, 10), ("m4", 3, 10), ("m4", 99, u64::MAX)] {
+        let mut req = forged(epoch, id);
+        assert_eq!(f.handle_append(from, &mut req), AppendHandleResult::Unverified, "{from} as {id} at {epoch}");
+        assert_eq!(req.entries.len(), 1, "an unverified request is left as it came");
+        assert_eq!(unchanged(&f), before);
+    }
+    // A voter whose session is not the one its message names, and a voter that holds no lease at the epoch.
+    for (from, id, epoch) in [("n3", 1, 10), ("n3", 3, 10), ("n3", 3, 11), ("n1", 1, 11)] {
+        assert_eq!(f.handle_append(from, &mut forged(epoch, id)), AppendHandleResult::Unverified, "{from} at {epoch}");
+        assert_eq!(unchanged(&f), before);
+    }
+    // Nor a vote, at the largest epoch from a member, or at the lease's epoch from a voter that does not hold it.
+    let vote = |epoch, candidate_id| VoteReq {
+        epoch,
+        candidate_id,
+        candidate_incarnation: 1,
+        last_log_epoch: u64::MAX,
+        last_log_seq: u64::MAX,
+    };
+    assert_eq!(f.handle_vote("m4", &vote(u64::MAX, 99)), None);
+    assert_eq!(f.handle_vote("m4", &vote(u64::MAX, 3)), None);
+    assert_eq!(f.handle_vote("n3", &vote(u64::MAX, 3)), None);
+    assert_eq!(f.handle_vote("n3", &vote(10, 3)), None);
+    assert_eq!((unchanged(&f), f.hard_state().voted_for), (before, None));
+    let pv =
+        PreVoteReq { candidate_id: 99, candidate_incarnation: 1, epoch_hint: 11, last_log_epoch: 11, last_log_seq: 9 };
+    assert!(!f.handle_pre_vote("m4", &pv, true).granted);
+    assert!(!f.handle_pre_vote("n3", &pv, true).granted, "n3 is the voter 3, not 99");
+    assert!(f.handle_pre_vote("n3", &PreVoteReq { candidate_id: 3, ..pv }, true).granted);
+
+    // The holder at the lease's epoch leads; at one past it, not until the lease shows that epoch.
+    let AppendHandleResult::Accept { append, match_seq, .. } = f.handle_append("n1", &mut forged(10, 1)) else {
+        panic!("expected the holder's entry");
+    };
+    assert_eq!((append.len(), match_seq, f.role()), (1, 3, ReplRole::Follower { primary: Some(1), epoch: 10 }));
+    assert_eq!(f.handle_append("n1", &mut forged(11, 1)), AppendHandleResult::Unverified);
+    f.note_lease(Some("n1"), 11);
+    assert!(matches!(f.handle_append("n1", &mut forged(11, 1)), AppendHandleResult::Accept { .. }));
+    assert_eq!(f.current_epoch(), 11);
+    // An older or lapsed report of the lease does not take it back.
+    f.note_lease(Some("n3"), 10);
+    f.note_lease(None, 11);
+    assert!(!matches!(f.handle_append("n1", &mut forged(11, 1)), AppendHandleResult::Unverified));
+
+    // A primary that replaced itself out of the voters still leads while it holds the lease, under no voter's id.
+    f.note_lease(Some("n9"), 12);
+    assert_eq!(f.handle_append("n9", &mut forged(12, 3)), AppendHandleResult::Unverified, "3 is n3");
+    assert!(matches!(f.handle_append("n9", &mut forged(12, 9)), AppendHandleResult::Accept { .. }));
+    assert_eq!(f.current_epoch(), 12);
+
+    // A backed primary's entries are of its epoch or older.
+    let mut ahead = AppendReq { prev_seq: 0, prev_epoch: 0, entries: entries(13, 1..=1), ..forged(12, 9) };
+    let AppendHandleResult::Reject { resp, .. } = f.handle_append("n9", &mut ahead) else {
+        panic!("expected a reject")
+    };
+    assert_eq!((resp.success, f.epoch_at(1)), (false, Some(10)));
+
+    // A quorum read that names no holder still shows the epoch: a voter may lead at it, not one past it, and a member
+    // outside the voters, unnamed, not at all.
+    f.note_lease(None, 13);
+    assert_eq!(f.handle_append("n9", &mut forged(13, 9)), AppendHandleResult::Unverified);
+    assert_eq!(f.handle_append("n3", &mut forged(14, 3)), AppendHandleResult::Unverified);
+    assert!(matches!(f.handle_append("n3", &mut forged(13, 3)), AppendHandleResult::Accept { .. }));
+    assert_eq!((f.current_epoch(), f.role()), (13, ReplRole::Follower { primary: Some(3), epoch: 13 }));
+}
+
+#[test]
+fn an_epoch_no_lease_showed_is_never_remembered_and_one_stored_before_gives_way() {
+    // A primary at 10: answers above the lease's epoch neither end its term nor move its epoch.
+    let mut c = primary_with(0);
+    for epoch in [u64::MAX, 11] {
+        let Some(SendPlan::Heartbeat { req_id, .. }) = c.plan_peer_send(2, true, 16) else { panic!("a heartbeat") };
+        let resp = AppendResp { success: false, ..ok_resp(2, epoch, 0) };
+        assert_eq!(c.on_append_resp(2, req_id, &resp), AppendRespOutcome::Ignored, "{epoch}");
+        assert_eq!((c.current_epoch(), c.role()), (10, ReplRole::Primary { epoch: 10 }));
+        assert!(c.peer(2).unwrap().in_flight.is_empty(), "taken as a failed call, retried");
+    }
+    c.note_lease(Some("n2"), 11);
+    let Some(SendPlan::Heartbeat { req_id, .. }) = c.plan_peer_send(2, true, 16) else { panic!("a heartbeat") };
+    let out = c.on_append_resp(2, req_id, &AppendResp { success: false, ..ok_resp(2, 11, 0) });
+    assert!(matches!(out, AppendRespOutcome::StepDown { new_epoch: 11, hard } if hard.current_epoch == 11));
+    assert_eq!((c.step_down(Some(u64::MAX), None), c.hear_epoch(12), c.current_epoch()), (None, Heard::Unbacked, 11));
+
+    // A replica that stored the largest epoch before the bound, voted for a node that is no voter.
+    let stored =
+        HardState { current_epoch: u64::MAX, voted_for: Some(99), incarnation: 1, snapshot_seq: 0, snapshot_epoch: 0 };
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10, 10]);
+    let pv =
+        PreVoteReq { candidate_id: 1, candidate_incarnation: 1, epoch_hint: 0, last_log_epoch: 10, last_log_seq: 2 };
+    assert!(f.handle_pre_vote("n1", &pv, true).granted, "epochs are not compared");
+    f.note_lease(Some("n1"), 12);
+    let heartbeat = |epoch| AppendReq {
+        epoch,
+        primary_id: 1,
+        primary_incarnation: 1,
+        prev_seq: 2,
+        prev_epoch: 10,
+        leader_commit: 2,
+        entries: vec![],
+    };
+    assert_eq!(f.handle_append("n1", &mut heartbeat(12)), AppendHandleResult::Unverified, "below an ungranted epoch");
+    // A read that names no holder proves nothing; a held lease is the newest grant, so the stored epoch gives way.
+    assert_eq!(f.lease_read(None, 12), None);
+    let hard = f.lease_read(Some("n1"), 12).expect("written back");
+    assert_eq!((hard.current_epoch, hard.voted_for), (12, None));
+    assert!(matches!(f.handle_append("n1", &mut heartbeat(12)), AppendHandleResult::Accept { .. }));
+    assert_eq!(f.lease_read(Some("n1"), 12), None, "at the bound, nothing");
+
+    // Not below the log's last entry, nor below what an earlier read showed.
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10, 20]);
+    assert_eq!(f.lease_read(Some("n1"), 15).map(|h| h.current_epoch), Some(20));
+    let mut f = Core::new(2, 1, 8, HardState { current_epoch: 13, ..stored }, voters(3), vec![10]);
+    f.note_lease(Some("n3"), 13);
+    assert_eq!(f.lease_read(Some("n1"), 12), None, "a read older than what this replica saw");
+    assert_eq!(f.current_epoch(), 13);
+
+    // A grant is the newest epoch: it replaces one no read backed, unless the log holds an entry at or above it.
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![10]);
+    let hard = f.begin_candidate(12).unwrap();
+    assert_eq!((hard.current_epoch, hard.voted_for, f.role()), (12, Some(2), ReplRole::Candidate { epoch: 12 }));
+    let mut f = Core::new(2, 1, 8, stored, voters(3), vec![12]);
+    assert_eq!(f.begin_candidate(12), Err(ReplError::Fenced));
+    let mut f = Core::new(2, 1, 8, HardState { current_epoch: 13, ..stored }, voters(3), vec![10]);
+    f.note_lease(Some("n3"), 13);
+    assert_eq!(f.begin_candidate(12), Err(ReplError::Fenced), "a late grant does not undo an epoch a read showed");
 }
