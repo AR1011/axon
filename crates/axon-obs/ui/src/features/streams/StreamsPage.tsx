@@ -258,6 +258,7 @@ function Detail({ row, edges }: { row: Row; edges: RatedEdge[] }) {
         <Field label="Replayed">{count(h.replayed_records)} records</Field>
         <Field label="Duplicates dropped">{count(h.duplicate_records)} records</Field>
         <Field label="Pushes resent"><span className={stats.push_resent ? "text-warning" : ""}>{count(stats.push_resent)}</span></Field>
+        <Field label="Pushes unsent">{count(stats.push_unsent)}</Field>
         <Field label="Waits for the node cap">{count(stats.push_capped)}</Field>
         <Field label="Parents lost">{count(stats.parents_lost)}</Field>
         <Field label="Moved to a better parent">{count(stats.switches)}</Field>

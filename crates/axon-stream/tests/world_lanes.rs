@@ -312,7 +312,7 @@ fn slow_bulk(seed: u64) {
 
 /// As `slow_bulk`, at `bandwidth` bytes a second with `set` on top of the timings of `relay.rs`: the leaf reads at least
 /// `least` records in each 10 s of it, and no push goes twice.
-fn slow_bulk_on(seed: u64, name: &str, set: Set, bandwidth: u64, least: u64) {
+fn slow_bulk_on(seed: u64, name: &str, set: Set, bandwidth: u64, least: u64) -> axon_stream::RelayStats {
     let fast = Wire { latency: Duration::from_millis(10), ..Wire::default() };
     let mut w = world_with(seed, fast, set);
     let (dump, _) = collect(&mut w, bulk(), StartPosition::First);
@@ -356,6 +356,7 @@ fn slow_bulk_on(seed: u64, name: &str, set: Set, bandwidth: u64, least: u64) {
         assert!(down.is_empty(), "seed {seed}: {node} lost a session: {down:?}");
     }
     println!("world digest {name} seed {seed}: {:016x}", w.digest());
+    stats
 }
 
 #[test]
@@ -377,7 +378,10 @@ fn small_outbox(cluster: &mut ClusterConfig, stream: &mut StreamNodeConfig) {
 /// seeds 0 to 3.
 fn small_outbox_bulk(seed: u64) {
     // The link carries about 360 records of 4 KiB in 10 s.
-    slow_bulk_on(seed, "small_outbox_bulk", small_outbox, 150_000, 220);
+    let stats = slow_bulk_on(seed, "small_outbox_bulk", small_outbox, 150_000, 220);
+    let per_child: u64 = stats.downstream.iter().map(|d| d.unsent).sum();
+    assert!(stats.push_unsent > 0, "seed {seed}: expected at least one unadmitted push");
+    assert_eq!(per_child, stats.push_unsent, "seed {seed}: per-child unsent matches node total");
 }
 
 #[test]

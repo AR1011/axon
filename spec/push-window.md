@@ -127,7 +127,7 @@ means the session failed or the push never left, never that a live session is sl
 | Error | Action |
 |---|---|
 | `StaleNode` (the child's boot changed) | drop the `Downstream` at once, as today (`node.rs:310`) |
-| the push was never admitted (`start_request_to` fails) | that push alone goes again (`push_unsent`), the same push with the same seq, one `tick` later, and it does not count in `push_resent`. The pushes before it are on their session, which may be up: sent again, they would queue behind themselves. If that session fails, their own calls go back. Test: `core::a_push_no_session_admitted_goes_again_alone` |
+| the push was never admitted (`start_request_to` fails) | that push alone goes again (`push_unsent`), the same push with the same seq, one `tick` later; it counts in `push_unsent` (and `DownstreamStats::unsent`), not `push_resent`. The pushes before it are on their session, which may be up: sent again, they would queue behind themselves. If that session fails, their own calls go back. Test: `core::a_push_no_session_admitted_goes_again_alone` |
 | the call failed after admission (its session did) | go back to `acked + 1` (`push_failed`); the driver calls `next_push` again one `tick` (200 ms) later. A failure of a push sent before the last go-back changes nothing. The same for a `Skipped { applied }` with `applied < k`: the driver waits a tick before it sends again |
 | the child has applied no push for `downstream_expiry` (10 s) while one waits: since the oldest unacked push went, or since the last answer that freed one, whichever is later | drop the `Downstream`: `expire_unheard(now, downstream_expiry)`, which already drops a child whose interests stopped, drops it too. Only progress counts, so a child whose interests arrive on Control while every push fails, is answered `Skipped` without progress, or holds its pushes unanswered on a session that stays up, is dropped all the same. Tests: `core::a_child_that_skips_every_push_is_given_up_though_its_interests_arrive`, `crates/axon-stream/src/node/tests.rs::a_child_whose_pushes_fail_while_its_interests_arrive_is_dropped` |
 
@@ -386,7 +386,7 @@ axon-stream
   StreamNodeConfig .core.max_push_inflight bytes in flight to every child together (default 256 MiB), past each one's first push ; at least max_push_window
   StreamNodeConfig .core.no_delay_rtt      Option<Duration>, default None: a channel whose round trip is at least this sends each publish at once, within the window, instead of waiting for an answer (Nagle's rule, §2.4)
     a child gets a push window from min(2 × max_push_bytes, max_push_window) up to max_push_window: three times its delivery rate times the round trip ; a stream's records in flight count against its branch (core.branch) until applied, and it takes a new push while they are under half of it ; a failed push and those after it are sent again, in order
-  node.stats().relay.downstream[i] .channel .window_bytes .inflight_bytes .inflight_pushes .round_trip_us .delivery_rate .resent
+  node.stats().relay.downstream[i] .channel .window_bytes .inflight_bytes .inflight_pushes .round_trip_us .delivery_rate .resent .unsent
 
 axon-cluster
   cluster.start_request_to(node, incarnation, name, protocol, schema, body, due).await? -> PendingReply   returns once the request is admitted on a session (within request_timeout) ; PendingReply.await -> Result<Bytes, ClusterError>, due that long after admission, or with None no deadline: it ends with the answer, the session or a drop ; one call: counted, traced, a max_pending slot until it ends ; request_to is start_request_to(.., Some(request_timeout)).await?.await
@@ -403,7 +403,7 @@ axon-cluster
   push_unsent(peer, PushId)                    the call never left (no session admitted it): that push alone goes again on the next next_push, not counted resent
   handle_push(from, boot, channel, seq, push, now) -> PushAnswer   the child's rules of §2.2
   enum PushAnswer { Applied { applied: u64, unwanted: Vec<u16> }, Skipped { applied: u64 }, Retired }
-  RelayStats .push_resent .push_skipped [duplicate, gap, retired] .push_capped
+  RelayStats .push_resent .push_unsent .push_skipped [duplicate, gap, retired] .push_capped
   StreamHub::poll_charged(id) -> Option<(StreamEvent, QueueUsage)>   as poll, its charge left on the branch as in flight ; hub.discharge(id, charge) gives it back (§2.5) ; hub.inflight(id)
 ```
 
@@ -670,11 +670,12 @@ The existing stream metrics stay (`crates/axon/guide/telemetry.md:58-69`: `strea
 |---|---|---|
 | `stream.push_inflight_bytes` | gauge | bytes in unacked pushes to every child |
 | `stream.push_resent` | counter | pushes sent again after a failure or a gap |
+| `stream.push_unsent` | counter | pushes no session admitted, put back to go again alone |
 | `stream.push_skipped` `reason=duplicate\|gap\|retired` | counter | pushes this node, as a child, did not apply |
 | `stream.push_capped` | counter | times a channel waited for the node-wide cap |
 
 `DownstreamStats` (`core.rs:245-253`) gains `channel`, `window_bytes`, `inflight_bytes`, `inflight_pushes`,
-`round_trip_us`, `delivery_rate` (bytes/s) and `resent`. The dashboard's `downstream` type (`ui/src/api.ts:228`)
+`round_trip_us`, `delivery_rate` (bytes/s), `resent` and `unsent`. The dashboard's `downstream` type (`ui/src/api.ts:228`)
 gains the same fields.
 
 The Streams page (`ui/src/features/streams/StreamsPage.tsx`) shows them on each child's edge: "In flight", "Window",
@@ -741,8 +742,8 @@ batches), so each takes milliseconds; the figures in their rows are the scaled o
 | `a_window_of_pushes_survives_a_reset_and_a_restart_on_both_sides` | same | the test above with `reset` while a push waits for its answer on a session to the leaf (`push_resent` grows: it goes again on the next session), a crash of each node and a restart, under `seeds()`: every leaf sees every record once and in order | one push in flight |
 | `a_request_started_with_no_deadline_waits_past_request_timeout_for_its_answer` | `crates/axon-cluster/tests/cluster/remote.rs` | an answer 1.5 s late at a `request_timeout` of 1 s: `Timeout` with that deadline, `Ok` with none; no slot left held | every answer due `request_timeout` after admission |
 | `a_bulk_session_slowed_far_below_its_window_keeps_delivering_without_a_resend` | `crates/axon-stream/tests/world_lanes.rs` | [wan.md §9](wan.md#9-the-values-across-regions)'s `request_timeout` and `downstream_expiry`; the link to the leaf at 0.2 MB/s for 30 s as 2 MiB of a Bulk namespace are published, 100 KB/s more on, every session up: the leaf reads at least 300 records of 4 KiB in each 10 s, catches up within 2 s of the link coming back, every record once and in order; no push resent, no child dropped, no lane lost | each push timed out 5 s after admission and the window went again behind itself on the same session |
-| `a_push_a_slow_session_does_not_admit_goes_again_alone` | same | the test above with Bulk's frames at 1 MiB and its outbox at 1.19 MiB, at 0.15 MB/s: a push waits past `request_timeout` to be admitted; no push resent in any 10 s, at least 220 records in each, every record once and in order | the push not admitted went back over the window: 2 pushes went again in the first 10 s |
-| `a_push_no_session_admitted_goes_again_alone` | `crates/axon-stream/src/core/tests.rs` | the last of three pushes not admitted, told twice: it alone goes again, the same id and bytes, bytes in flight unchanged, `push_resent` 0, every record once; a push before the last one sent goes back as a failed call | `push_unsent` did not exist |
+| `a_push_a_slow_session_does_not_admit_goes_again_alone` | same | the test above with Bulk's frames at 1 MiB and its outbox at 1.19 MiB, at 0.15 MB/s: a push waits past `request_timeout` to be admitted; no push resent in any 10 s, `push_unsent > 0`, at least 220 records in each, every record once and in order | the push not admitted went back over the window: 2 pushes went again in the first 10 s |
+| `a_push_no_session_admitted_goes_again_alone` | `crates/axon-stream/src/core/tests.rs` | the last of three pushes not admitted, told twice: it alone goes again, the same id and bytes, bytes in flight unchanged, `push_resent` 0, `push_unsent` 1, every record once; a push before the last one sent goes back as a failed call | `push_unsent` did not exist |
 
 The World test must set `WorldConfig::window` (bytes unacknowledged per connection, default 64 KiB,
 `crates/axon-testkit/src/world.rs:66`, 79) to 64 MiB with a `//` reason: at 64 KiB the World's own connection caps it

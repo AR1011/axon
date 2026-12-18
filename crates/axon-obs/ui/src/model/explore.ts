@@ -104,6 +104,7 @@ export const METRICS: Record<string, [kind: "counter" | "gauge" | "histogram", a
   "stream.downstream_expired": ["counter", "Children dropped because they became quiet"],
   "stream.unwanted_items": ["counter", "Records from a parent that no stream on this node follows"],
   "stream.push_resent": ["counter", "Pushes sent again after a failed call or a gap"],
+  "stream.push_unsent": ["counter", "Pushes no session admitted, put back to go again alone"],
   "stream.push_capped": ["counter", "Times a child waited for the node's cap on pushes in flight"],
   "stream.resets": ["counter", "Subscriptions reset, by reason"],
   "stream.ends": ["counter", "Subscriptions ended, by reason"],

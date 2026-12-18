@@ -43,6 +43,7 @@ const addLane = (a: Downstream, b: Downstream): Downstream => ({
   inflight_pushes: a.inflight_pushes + b.inflight_pushes,
   delivery_rate: a.delivery_rate + b.delivery_rate,
   resent: a.resent + b.resent,
+  unsent: a.unsent + b.unsent,
   round_trip_us: a.round_trip_us == null || b.round_trip_us == null ? (a.round_trip_us ?? b.round_trip_us) : Math.max(a.round_trip_us, b.round_trip_us),
 });
 

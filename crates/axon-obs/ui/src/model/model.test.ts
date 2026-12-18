@@ -384,7 +384,7 @@ describe("cluster aggregation", () => {
 
 describe("stream flow graph", () => {
   const stats = (over: Partial<StreamStats>): StreamStats => ({ originated: 0, feeds: 0, orphaned: 0, parents: [], downstream: [], ...over }) as StreamStats;
-  const child = (node: string, pushed_bytes: number, lane: Lane = "live") => ({ node, lane, branches: 1, queued_bytes: 7, pushed_bytes, pushed_records: 1, channel: 1, window_bytes: 2 << 20, inflight_bytes: 1 << 20, inflight_pushes: 2, round_trip_us: 12_000, delivery_rate: 3 << 20, resent: 1 });
+  const child = (node: string, pushed_bytes: number, lane: Lane = "live") => ({ node, lane, branches: 1, queued_bytes: 7, pushed_bytes, pushed_records: 1, channel: 1, window_bytes: 2 << 20, inflight_bytes: 1 << 20, inflight_pushes: 2, round_trip_us: 12_000, delivery_rate: 3 << 20, resent: 1, unsent: 0 });
   const nodes = [
     { id: "o", stats: stats({ originated: 1, downstream: [child("r1", 100), child("r2", 200)] }) },
     { id: "r1", stats: stats({ feeds: 1, parents: [{ node: "o", keys: 1, joining: 0 }], downstream: [child("l1", 50)] }) },

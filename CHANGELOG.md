@@ -11,15 +11,16 @@ Every axon crate has the same version. Before 0.3, a minor version may break the
   drop of the `PendingReply`. To keep the old behaviour, pass `Some(cluster.request_timeout())`. `request_to` is
   unchanged.
 - `RelayCore::push_failed` no longer takes `now`.
+- `RelayStats` gains `push_unsent` and `DownstreamStats` gains `unsent` (exposed as counter `stream.push_unsent`).
 
 ### Behaviour changes
 
 - A stream push's call has no deadline. On a session that is up, a push arrives in order however slow the session is,
   so it is never sent again there. A child that applies no push for `downstream_expiry` while one waits is dropped, as
   before, and asks again.
-- A push that no session admitted (`Busy`, or an outbox still full after `request_timeout`) goes again alone, and does
-  not count in `push_resent`. A driver of `RelayCore` tells it so with the new `RelayCore::push_unsent`, and keeps
-  `push_failed` for a call that failed with its session.
+- A push that no session admitted (`Busy`, or an outbox still full after `request_timeout`) goes again alone, counts in
+  `push_unsent` (`stream.push_unsent`), and does not count in `push_resent`. A driver of `RelayCore` tells it so with the
+  new `RelayCore::push_unsent`, and keeps `push_failed` for a call that failed with its session.
 - A node's first lease is renewed on the renew loop's next tick. A grant that answers late is renewed early: at its
   deadline less one renew interval, when the next tick would come later, and at least a quarter interval after the
   last renewal sent: late grants that keep coming share one early renewal each quarter interval.

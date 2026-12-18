@@ -981,6 +981,7 @@ impl Out {
         let inflight: usize = s.downstream.iter().map(|d| d.inflight_bytes).sum();
         self.gauge("stream.push_inflight_bytes", "bytes", &[], inflight as f64);
         self.counter("stream.push_resent", "requests", &[], s.push_resent);
+        self.counter("stream.push_unsent", "requests", &[], s.push_unsent);
         self.by_reason("stream.push_skipped", &[], &axon_stream::PUSH_SKIPPED, &s.push_skipped);
         self.counter("stream.push_capped", "waits", &[], s.push_capped);
     }

@@ -215,6 +215,7 @@ async fn bounded_scrape_defaults_avoid_peer_churn_expose_lane_rtt_and_namespace_
     let on_demand = telemetry.prometheus_text();
     assert!(on_demand.contains("axon_runtime_actors "));
     assert!(on_demand.contains(r#"axon_stream_published_batches_total{namespace="events"} 1"#));
+    assert!(on_demand.contains("axon_stream_push_unsent_total 0"));
 
     drop(subs);
     drop(streams_a);

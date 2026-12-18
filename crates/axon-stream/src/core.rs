@@ -451,6 +451,8 @@ pub struct DownstreamStats {
     pub delivery_rate: u64,
     /// Pushes sent to it again after a failure or a gap.
     pub resent: u64,
+    /// Pushes no session admitted, put back to go again alone.
+    pub unsent: u64,
 }
 
 /// One stream on one node, for tooling. Never sampled: ask for it.
@@ -520,6 +522,8 @@ pub struct RelayStats {
     pub unwanted_items: u64,
     /// Pushes sent again after a failure or a gap.
     pub push_resent: u64,
+    /// Pushes no session admitted, put back to go again alone.
+    pub push_unsent: u64,
     /// Pushes this node, as a child, did not apply, by [`PUSH_SKIPPED`].
     pub push_skipped: [u64; 3],
     /// Times a channel had to wait for the node-wide cap, `max_push_inflight` or [`PUSH_SLOTS`].
@@ -1189,6 +1193,7 @@ struct Channel {
     /// child last applied one, whichever is later. `None` while nothing is unacknowledged.
     waiting: Option<Instant>,
     resent: u64,
+    unsent: u64,
     /// The hub's resets and ends when the last push went, under half full with all there was: what is published while
     /// it is in flight waits for an answer and goes in one push, not a call for each publish, unless a reset or an end
     /// comes.
@@ -3615,6 +3620,8 @@ impl<A: Authorizer> RelayCore<A> {
             Some(at) if at + 1 == entry.sent => {
                 entry.sent = at;
                 entry.unacked[at].unsent = true;
+                entry.unsent += 1;
+                self.stats.push_unsent += 1;
             }
             Some(at) if at >= entry.sent => {}
             _ => self.push_failed(peer, lane, id),
@@ -4669,6 +4676,7 @@ impl<A: Authorizer> RelayCore<A> {
                     round_trip_us: c.rtt.map(|rtt| rtt.as_micros() as u64),
                     delivery_rate: c.rates.front().map_or(0, |(_, rate)| *rate),
                     resent: c.resent,
+                    unsent: c.unsent,
                 }
             })
             .collect();

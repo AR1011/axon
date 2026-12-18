@@ -224,6 +224,7 @@ export interface Downstream {
   /** Bytes a second, the largest recent sample. */
   delivery_rate: number;
   resent: number;
+  unsent: number;
 }
 
 export interface StreamStats {
@@ -260,6 +261,7 @@ export interface StreamStats {
   push_bytes_in: number;
   push_bytes_out: number;
   push_resent: number;
+  push_unsent: number;
   /** Pushes this node, as a child, did not apply, by `PUSH_SKIPPED`. */
   push_skipped: number[];
   push_capped: number;

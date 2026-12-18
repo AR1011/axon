@@ -861,7 +861,12 @@ fn a_push_no_session_admitted_goes_again_alone() {
         origin.push_answered(&c, Lane::Live, *push, answer, now);
     }
     assert_eq!(records(&mut child, id), [1, 2, 3], "each once, in order");
-    assert_eq!((origin.stats().push_resent, child.stats().push_skipped[GAP]), (0, 0));
+    assert_eq!(
+        (origin.stats().push_resent, origin.stats().push_unsent, origin.stats().downstream[0].unsent),
+        (0, 1, 1),
+        "a duplicate push_unsent call does not double-count, and push_resent stays 0"
+    );
+    assert_eq!(child.stats().push_skipped[GAP], 0);
     assert_eq!((inflight(&origin), origin.stats().hub.queued_records), (0, 0));
 
     // A push before the last one sent did leave: as a failed call, every unacknowledged push goes again.
@@ -879,7 +884,11 @@ fn a_push_no_session_admitted_goes_again_alone() {
         again.iter().map(|(id, body)| (id.seq, body)).collect::<Vec<_>>(),
         [(sent[0].0.seq, &sent[0].1), (sent[1].0.seq, &sent[1].1)]
     );
-    assert_eq!(origin.stats().push_resent, 2);
+    assert_eq!(
+        (origin.stats().push_resent, origin.stats().push_unsent),
+        (2, 1),
+        "a push before the last one sent goes back as failed, not unsent"
+    );
 }
 
 #[test]

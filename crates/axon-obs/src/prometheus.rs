@@ -855,6 +855,7 @@ fn emit_streams(out: &mut Collector, s: &RelayStats, policy: StreamMetrics) {
     let inflight: usize = s.downstream.iter().map(|d| d.inflight_bytes).sum();
     out.gauge("stream.push_inflight_bytes", "bytes", &[], inflight as f64);
     out.counter("stream.push_resent", "requests", &[], s.push_resent);
+    out.counter("stream.push_unsent", "requests", &[], s.push_unsent);
     out.by_reason("stream.push_skipped", &[], &axon_stream::PUSH_SKIPPED, &s.push_skipped);
     out.counter("stream.push_capped", "waits", &[], s.push_capped);
 }
