@@ -1007,7 +1007,7 @@ impl<M: Send + 'static> Mailbox<M> {
 
     /// Admission at once, in one locked section: the actor takes messages, no waiter is queued and there is room. A
     /// refusal is the caller's to count.
-    fn admit(&self, msg: M, bytes: usize) -> Result<Enqueued, Reject<M>> {
+    pub(crate) fn admit(&self, msg: M, bytes: usize) -> Result<Enqueued, Reject<M>> {
         self.admit_with_trace(msg, bytes, TraceContext::current())
     }
 

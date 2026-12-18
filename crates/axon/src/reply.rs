@@ -90,6 +90,8 @@ impl<R> Drop for ReplyTo<R> {
 #[must_use = "futures do nothing unless polled"]
 pub struct Request<M: Send + 'static, R> {
     mailbox: Arc<Mailbox<M>>,
+    /// Unsent message for the fast inline `admit` path (avoids a second `Arc<Mailbox>` clone in `SendMessage`).
+    pending: Option<(M, usize)>,
     send: Option<SendMessage<M>>,
     reply: Arc<Slot<R>>,
     deadline: Option<Duration>,
@@ -119,13 +121,28 @@ impl<M: Send + 'static> ActorRef<M> {
             mb.requests.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < max_requests).then_some(n + 1));
         let slot = before.is_ok();
         mb.cold().asks.fetch_add(1, Ordering::Relaxed);
-        // A thread with other asks outstanding has other tasks to run: none of its asks waits on it.
-        let asking = (slot && mb.clock.is_system() && !crate::runtime::on_worker())
+        // Only a lone ask on this actor can spin; skip `ASKING` atomic refcount traffic when another ask is active.
+        let asking = (before == Ok(0) && mb.clock.is_system() && !crate::runtime::on_worker())
             .then(|| ASKING.try_with(Arc::clone).ok())
             .flatten();
-        let spin = asking.as_ref().is_some_and(|n| n.fetch_add(1, Ordering::Relaxed) == 0) && before == Ok(0);
-        let send = slot.then(|| self.send(build(ReplyTo(reply.clone())), deadline));
-        Request { mailbox: mb.clone(), send, reply, deadline, wake: None, asking, slot, spin, done: !slot }
+        let spin = asking.as_ref().is_some_and(|n| n.fetch_add(1, Ordering::Relaxed) == 0);
+        let pending = slot.then(|| {
+            let msg = build(ReplyTo(reply.clone()));
+            let bytes = mb.weigh(&msg);
+            (msg, bytes)
+        });
+        Request {
+            mailbox: mb.clone(),
+            pending,
+            send: None,
+            reply,
+            deadline,
+            wake: None,
+            asking,
+            slot,
+            spin,
+            done: !slot,
+        }
     }
 }
 
@@ -158,6 +175,20 @@ impl<M: Send + 'static, R> Future for Request<M, R> {
         if !this.slot {
             return Poll::Ready(Err(RequestError::RequestLimit));
         }
+        if let Some((msg, bytes)) = this.pending.take() {
+            if bytes <= this.mailbox.limits.max_message_bytes {
+                let res = if this.spin {
+                    crate::runtime::run_here(|| this.mailbox.admit(msg, bytes))
+                } else {
+                    this.mailbox.admit(msg, bytes)
+                };
+                if let Err(reject) = res {
+                    this.send = Some(ActorRef(this.mailbox.clone()).send(reject.message, this.deadline));
+                }
+            } else {
+                this.send = Some(ActorRef(this.mailbox.clone()).send(msg, this.deadline));
+            }
+        }
         if let Some(send) = &mut this.send {
             // A thread that would wait for the answer takes the actor's turn itself.
             let outcome =
@@ -182,6 +213,20 @@ impl<M: Send + 'static, R> Future for Request<M, R> {
         let expired = !lazy && this.deadline.is_some_and(|d| clock.now() >= d);
         if std::mem::take(&mut this.spin) {
             this.wait_here();
+        }
+        // Fast path: once settled and the replier has dropped `ReplyTo`, `Arc::get_mut` avoids locking `cell`.
+        if this.reply.settled.load(Ordering::Acquire)
+            && let Some(slot) = Arc::get_mut(&mut this.reply)
+        {
+            let cell = slot.cell.get_mut();
+            if let Some(value) = cell.value.take() {
+                this.done = true;
+                return Poll::Ready(Ok(value));
+            }
+            if cell.replier_gone {
+                this.done = true;
+                return Poll::Ready(Err(RequestError::ReplyDropped { admitted: true }));
+            }
         }
         let mut cell = this.reply.cell.lock();
         if let Some(value) = cell.value.take() {

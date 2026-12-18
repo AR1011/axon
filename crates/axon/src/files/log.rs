@@ -650,7 +650,14 @@ impl Log {
     /// A replica's write of a record another log appended: refused `Gap { have }` unless `at` is the next of its epoch,
     /// and `Fenced` below the key's fence.
     pub fn append_at(&mut self, key: &[u8], at: Address, body: Bytes) -> Result<Lsn, LogError> {
-        self.admit(key, body.len(), true)?;
+        self.append_at_parts(key, at, &body, &[])
+    }
+
+    /// Appends a record at exact sequence `at` from two borrowed slices (`head` followed by `tail`) without
+    /// allocating an intermediate contiguous `Bytes` buffer.
+    pub fn append_at_parts(&mut self, key: &[u8], at: Address, head: &[u8], tail: &[u8]) -> Result<Lsn, LogError> {
+        let body_len = head.len() + tail.len();
+        self.admit(key, body_len, true)?;
         let kv = self.keys.get_key_value(key);
         let k = kv.map(|(_, k)| k);
         let fence = k.map_or(0, |k| k.fence);
@@ -662,7 +669,72 @@ impl Log {
             return Err(LogError::Gap { have });
         }
         let key_bytes = kv.map(|(kb, _)| kb.clone());
-        Ok(Lsn(self.push(key, key_bytes, RECORD, at, body, 0)))
+        Ok(Lsn(self.push_record_parts(key, key_bytes, at, head, tail)))
+    }
+
+    fn push_record_parts(
+        &mut self,
+        key: &[u8],
+        known_key: Option<Bytes>,
+        at: Address,
+        head: &[u8],
+        tail: &[u8],
+    ) -> u64 {
+        let frame_len = FRAME + key.len() + head.len() + tail.len();
+        let (lsn, len) = (self.next, frame_len as u64);
+        self.next += 1;
+        let (segment, offset) = match self.segments.iter_mut().next_back() {
+            Some((&first, s)) if s.end + len <= if s.size > 0 { s.size } else { self.cfg.segment_bytes } => {
+                s.end += len;
+                s.last = lsn;
+                (first, s.end - len)
+            }
+            _ => {
+                let size = if self.cfg.preallocate { self.cfg.segment_bytes } else { 0 };
+                let s = Segment {
+                    first: lsn,
+                    size,
+                    filled: 0,
+                    end: HEADER + len,
+                    last: lsn,
+                    live: 0,
+                    killed: 0,
+                    keys: BTreeMap::new(),
+                    meta_slots: BTreeMap::new(),
+                    made: false,
+                    written: 0,
+                    cut: false,
+                    created_ms: 0,
+                };
+                self.segments.insert(lsn, s);
+                (lsn, HEADER)
+            }
+        };
+        if let Some(back) = self.unwritten.back_mut()
+            && back.segment == segment
+            && back.len + frame_len <= self.cfg.max_write_bytes
+            && let Queued::Buf(buf) = &mut back.frame
+        {
+            encode_into_parts(buf, lsn, RECORD, key, at, head, tail);
+            back.last_lsn = lsn;
+            back.len += frame_len;
+        } else {
+            let cap = frame_len.max(4096).min(self.cfg.max_write_bytes);
+            let mut buf = BytesMut::with_capacity(cap);
+            encode_into_parts(&mut buf, lsn, RECORD, key, at, head, tail);
+            self.unwritten.push_back(Unwritten {
+                last_lsn: lsn,
+                segment,
+                offset,
+                len: frame_len,
+                frame: Queued::Buf(buf),
+            });
+        }
+        self.unwritten_bytes += frame_len;
+        let loc = Loc { lsn, offset, len: len as u32 };
+        self.apply_tail(key, Applied { kind: RECORD, at, fence: 0, body: &[], loc });
+        self.queue_durable_op(key, known_key, RECORD, at, loc);
+        lsn
     }
 
     /// Raises the key's fence to `epoch` at once: every later write from an older epoch is refused, and so is a fence

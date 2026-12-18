@@ -510,9 +510,22 @@ pub(super) fn le64(data: &[u8], at: usize) -> Option<u64> {
 }
 
 pub(super) fn encode_into(f: &mut BytesMut, lsn: u64, kind: u8, key: &[u8], at: Address, body: &[u8]) {
+    encode_into_parts(f, lsn, kind, key, at, body, &[]);
+}
+
+pub(super) fn encode_into_parts(
+    f: &mut BytesMut,
+    lsn: u64,
+    kind: u8,
+    key: &[u8],
+    at: Address,
+    head: &[u8],
+    tail: &[u8],
+) {
+    let body_len = head.len() + tail.len();
     let start = f.len();
-    f.reserve(FRAME + key.len() + body.len());
-    f.put_u32_le((AFTER_CRC + key.len() + body.len()) as u32);
+    f.reserve(FRAME + key.len() + body_len);
+    f.put_u32_le((AFTER_CRC + key.len() + body_len) as u32);
     f.put_u32_le(0);
     f.put_u64_le(lsn);
     f.put_u8(kind);
@@ -520,7 +533,12 @@ pub(super) fn encode_into(f: &mut BytesMut, lsn: u64, kind: u8, key: &[u8], at: 
     f.put_u64_le(at.epoch);
     f.put_u64_le(at.seq);
     f.put_slice(key);
-    f.put_slice(body);
+    if !head.is_empty() {
+        f.put_slice(head);
+    }
+    if !tail.is_empty() {
+        f.put_slice(tail);
+    }
     let crc = crc32(&f[start + 8..]);
     f[start + 4..start + 8].copy_from_slice(&crc.to_le_bytes());
 }
