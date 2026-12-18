@@ -30,9 +30,9 @@ use crate::wire::{
 
 const CMD_CHANNEL_CAP: usize = 4096;
 const EVENT_CHANNEL_CAP: usize = 2048;
-const MAX_PROPOSE_BATCH: usize = 256;
-const MAX_EVENT_DRAIN: usize = 256;
-const MAX_ENTRIES_PER_BATCH: usize = 512;
+const MAX_PROPOSE_BATCH: usize = 1024;
+const MAX_EVENT_DRAIN: usize = 512;
+const MAX_ENTRIES_PER_BATCH: usize = 1024;
 const COLD_WAL_ENTRIES_PER_BATCH: usize = 128;
 const ENTRY_RING_MAX_BYTES: usize = 8 << 20;
 const ENTRY_RING_MAX_LEN: usize = 16_384;
@@ -1035,9 +1035,8 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
 
             drained += 1;
-            if drained >= MAX_PROPOSE_BATCH
-                || batch_entries >= MAX_PROPOSE_BATCH
-                || batch_wire_bytes >= self.max_batch_bytes
+            let wal_batch_bytes = self.max_batch_bytes.max(512 << 10);
+            if drained >= MAX_PROPOSE_BATCH || batch_entries >= MAX_PROPOSE_BATCH || batch_wire_bytes >= wal_batch_bytes
             {
                 break;
             }

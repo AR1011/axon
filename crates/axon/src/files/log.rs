@@ -1165,6 +1165,32 @@ impl Log {
                     Queued::Copy { .. } => unreachable!("checked !has_copy"),
                 };
                 WritePayload::Ready(data)
+            } else if !has_copy && total > header_len + frames_bytes + (64 << 10) {
+                // Allocate via `vec![0; total]` (calloc zero pages on OSes) and wrap as Vec-backed Bytes
+                // so large zero-filled segments avoid an explicit memset loop and MemoryFiles copies zero bytes.
+                let mut buf = vec![0u8; total];
+                let mut pos = 0usize;
+                if !s.made {
+                    let hdr = Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes();
+                    buf[..hdr.len()].copy_from_slice(&hdr);
+                    pos = hdr.len();
+                }
+                for u in self.unwritten.iter_mut().take(count) {
+                    match &mut u.frame {
+                        Queued::Buf(b) => {
+                            let frozen = b.split().freeze();
+                            buf[pos..pos + frozen.len()].copy_from_slice(&frozen);
+                            pos += frozen.len();
+                            u.frame = Queued::Frozen(frozen);
+                        }
+                        Queued::Frozen(b) => {
+                            buf[pos..pos + b.len()].copy_from_slice(b);
+                            pos += b.len();
+                        }
+                        Queued::Copy { .. } => unreachable!("checked !has_copy"),
+                    }
+                }
+                WritePayload::Ready(Bytes::from(buf))
             } else {
                 let mut buf = BytesMut::with_capacity(total);
                 let mut reads = Vec::new();

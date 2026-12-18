@@ -15,6 +15,20 @@ use tokio::time::Instant;
 use crate::membership::Membership;
 use crate::wire::protocol_label;
 
+const TX_SHARDS: usize = 32;
+
+#[inline]
+fn tx_shard() -> usize {
+    if axon::trace::simulated() {
+        return 0;
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Relaxed) & (TX_SHARDS - 1);
+    }
+    SHARD.with(|&s| s)
+}
+
 #[repr(align(64))]
 #[derive(Default)]
 struct HalfMeter {
@@ -22,12 +36,18 @@ struct HalfMeter {
     bytes: AtomicU64,
 }
 
-/// One protocol's frames on one link and their bytes: the header and the payload before compression. Sent and
-/// received halves live on separate cache lines so concurrent senders and the receive task do not false-share.
-#[derive(Default)]
+/// One protocol's frames on one link and their bytes: the header and the payload before compression. Sent counters
+/// are sharded across cache lines so concurrent senders do not contend on one cache line, while the single receive
+/// task updates `rx` on its own cache line.
 pub(crate) struct Meter {
-    tx: HalfMeter,
+    tx: [HalfMeter; TX_SHARDS],
     rx: HalfMeter,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self { tx: std::array::from_fn(|_| HalfMeter::default()), rx: HalfMeter::default() }
+    }
 }
 
 impl Meter {
@@ -38,8 +58,9 @@ impl Meter {
 
     #[inline]
     fn sent(&self, bytes: u64) {
-        self.tx.frames.fetch_add(1, Relaxed);
-        self.tx.bytes.fetch_add(bytes, Relaxed);
+        let shard = &self.tx[tx_shard()];
+        shard.frames.fetch_add(1, Relaxed);
+        shard.bytes.fetch_add(bytes, Relaxed);
     }
 
     #[inline]
@@ -55,12 +76,12 @@ impl Meter {
     }
 
     fn read(&self) -> [u64; 4] {
-        [
-            self.tx.frames.load(Relaxed),
-            self.tx.bytes.load(Relaxed),
-            self.rx.frames.load(Relaxed),
-            self.rx.bytes.load(Relaxed),
-        ]
+        let (mut tx_f, mut tx_b) = (0u64, 0u64);
+        for s in &self.tx {
+            tx_f += s.frames.load(Relaxed);
+            tx_b += s.bytes.load(Relaxed);
+        }
+        [tx_f, tx_b, self.rx.frames.load(Relaxed), self.rx.bytes.load(Relaxed)]
     }
 }
 

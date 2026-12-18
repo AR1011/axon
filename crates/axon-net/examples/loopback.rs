@@ -6,9 +6,42 @@ use std::time::Instant;
 use axon_net::*;
 use bytes::Bytes;
 
-fn config(name: &str, codec: Compression) -> Config {
+fn tls_enabled() -> bool {
+    std::env::var_os("AXON_TLS").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+fn tls_pair() -> (std::sync::Arc<axon_net::rustls::ServerConfig>, ClientTls) {
+    use axon_net::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use std::sync::{Arc, OnceLock};
+
+    static PAIR: OnceLock<(Arc<ServerConfig>, ClientTls)> = OnceLock::new();
+    let (srv, cli) = PAIR.get_or_init(|| {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert = made.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+        let provider = Arc::new(axon_net::default_crypto_provider());
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key.into())
+            .unwrap();
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(Arc::new(roots))
+            .with_no_client_auth();
+        (Arc::new(server), ClientTls { name: ServerName::try_from("localhost").unwrap(), config: Arc::new(client) })
+    });
+    (srv.clone(), cli.clone())
+}
+
+fn config(name: &str, codec: Compression, tls: bool) -> Config {
     let mut cfg = Config::new(name, SharedSecret::new("local-benchmark-only").unwrap());
-    cfg.allow_plaintext = true;
+    cfg.allow_plaintext = !tls;
     cfg.lanes.control.compression = codec;
     cfg.compression_threshold = 0;
     cfg.compression_min_savings = 1;
@@ -17,8 +50,18 @@ fn config(name: &str, codec: Compression) -> Config {
 
 async fn sessions(codec: Compression) -> (Session, Session) {
     let any = "127.0.0.1:0".parse().unwrap();
-    let mut listener = Listener::bind(any, None, config("server", codec), AcceptLimits::default()).await.unwrap();
-    let client = connect(listener.local_addr(), Lane::Control, None, &config("client", codec)).await.unwrap();
+    let tls = tls_enabled();
+    let (server_tls, client_tls) = if tls {
+        let (s, c) = tls_pair();
+        (Some(s), Some(c))
+    } else {
+        (None, None)
+    };
+    let mut listener =
+        Listener::bind(any, server_tls, config("server", codec, tls), AcceptLimits::default()).await.unwrap();
+    let client = connect(listener.local_addr(), Lane::Control, client_tls.as_ref(), &config("client", codec, tls))
+        .await
+        .unwrap();
     (client, listener.accept().await.unwrap())
 }
 

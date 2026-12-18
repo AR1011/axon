@@ -1449,3 +1449,113 @@ async fn a_batch_receive_takes_what_waits_in_order_and_ends_only_once_all_is_tak
     assert!(matches!(b.receiver.recv_batch(&mut frames, 4).await, Err(Error::PeerClosed)));
     assert_eq!(frames.len(), 10);
 }
+
+/// Catches TLS vectored write fragmentation, `WouldBlock` partial-write corruption, or multi-record
+/// `next_read_event_boxed` slab packing bugs under concurrent full-duplex batches exceeding 256 KiB.
+#[tokio::test]
+async fn tls_large_vectored_batches_and_concurrent_duplex_transfer() {
+    let (server_tls, client_tls) = mtls();
+    let mut sa = Config::new("node-b", CertificateIdentity);
+    sa.lanes.live.limits.outbound_bytes = 8 << 20;
+    sa.lanes.live.limits.inbound_bytes = 8 << 20;
+    let mut sb = Config::new("node-a", CertificateIdentity);
+    sb.lanes.live.limits.outbound_bytes = 8 << 20;
+    sb.lanes.live.limits.inbound_bytes = 8 << 20;
+
+    let mut listener =
+        Listener::bind("127.0.0.1:0".parse().unwrap(), Some(server_tls), sb, AcceptLimits::default()).await.unwrap();
+    let addr = listener.local_addr();
+    let (a, b) =
+        tokio::join!(connect(addr, Lane::Live, Some(&client_tls), &sa), async { listener.accept().await.unwrap() });
+    let a = a.unwrap();
+
+    const COUNT: u64 = 160;
+    const SIZE: usize = 4096;
+    let (a_tx, mut a_rx) = (a.sender, a.receiver);
+    let (b_tx, mut b_rx) = (b.sender, b.receiver);
+
+    let send_a = tokio::spawn(async move {
+        for i in 0..COUNT {
+            a_tx.submit(frame(i, vec![(i & 0xff) as u8; SIZE]), None).await.unwrap();
+        }
+        a_tx.flush().await.unwrap();
+        a_tx
+    });
+    let send_b = tokio::spawn(async move {
+        for i in 0..COUNT {
+            b_tx.submit(frame(1000 + i, vec![((i ^ 0x5a) & 0xff) as u8; SIZE]), None).await.unwrap();
+        }
+        b_tx.flush().await.unwrap();
+        b_tx
+    });
+    let recv_b = tokio::spawn(async move {
+        let mut got = 0u64;
+        let mut batch = Vec::new();
+        while got < COUNT {
+            batch.clear();
+            let n = b_rx.recv_batch(&mut batch, 64).await.unwrap();
+            for f in batch.drain(..n) {
+                assert_eq!(f.id, got);
+                assert_eq!(f.payload.len(), SIZE);
+                assert!(f.payload.iter().all(|&b| b == (got & 0xff) as u8));
+                got += 1;
+            }
+        }
+        b_rx
+    });
+    let recv_a = tokio::spawn(async move {
+        let mut got = 0u64;
+        let mut batch = Vec::new();
+        while got < COUNT {
+            batch.clear();
+            let n = a_rx.recv_batch(&mut batch, 64).await.unwrap();
+            for f in batch.drain(..n) {
+                assert_eq!(f.id, 1000 + got);
+                assert_eq!(f.payload.len(), SIZE);
+                assert!(f.payload.iter().all(|&b| b == ((got ^ 0x5a) & 0xff) as u8));
+                got += 1;
+            }
+        }
+        a_rx
+    });
+
+    let (a_tx, b_tx, b_rx, a_rx) = tokio::join!(send_a, send_b, recv_b, recv_a);
+    let (_b_rx, _a_rx) = (b_rx.unwrap(), a_rx.unwrap());
+    let (a_tx, b_tx) = (a_tx.unwrap(), b_tx.unwrap());
+    a_tx.shutdown(Instant::now() + 5 * SECOND).await.unwrap();
+    drop((b_tx, _b_rx, _a_rx));
+}
+
+/// Catches bugs in `partial_needed` tail sizing or `streaming_large` header probing when consecutive
+/// frames larger than `READ_CHUNK` (256 KiB) interleave with small frames over TCP.
+#[tokio::test]
+async fn tcp_streaming_large_frames_above_read_chunk_deliver_exact_payloads() {
+    let mut cfg_a = config("a");
+    cfg_a.lanes.live.limits.max_frame = 2 << 20;
+    cfg_a.lanes.live.limits.outbound_bytes = 16 << 20;
+    cfg_a.lanes.live.limits.inbound_bytes = 16 << 20;
+    let mut cfg_b = config("b");
+    cfg_b.lanes.live.limits.max_frame = 2 << 20;
+    cfg_b.lanes.live.limits.outbound_bytes = 16 << 20;
+    cfg_b.lanes.live.limits.inbound_bytes = 16 << 20;
+    let (a, mut b) = connected(&cfg_a, &cfg_b).await;
+
+    let sizes: &[usize] = &[512 << 10, 512 << 10, 64, 700 << 10, 128, 512 << 10];
+    let tx = a.sender.clone();
+    let writer = tokio::spawn(async move {
+        for (i, &sz) in sizes.iter().enumerate() {
+            tx.submit(frame(i as u64, vec![(i as u8).wrapping_add(11); sz]), None).await.unwrap();
+        }
+        tx.shutdown(Instant::now() + 5 * SECOND).await.unwrap();
+    });
+
+    for (i, &sz) in sizes.iter().enumerate() {
+        let got = b.receiver.recv().await.unwrap();
+        assert_eq!(got.id, i as u64);
+        assert_eq!(got.payload.len(), sz);
+        let fill = (i as u8).wrapping_add(11);
+        assert!(got.payload.iter().all(|&byte| byte == fill));
+    }
+    writer.await.unwrap();
+    assert!(matches!(b.receiver.recv().await, Err(Error::PeerClosed)));
+}

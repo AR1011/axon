@@ -222,3 +222,47 @@ fn origin_epoch_and_advert_round_trip_and_reject_truncation() {
         assert_eq!(decode_advert(&mut body.slice(..cut)), None);
     }
 }
+
+/// Catches buffer corruption in `encode_push_into` slab reuse, zero-copy single-stream `decode_push`,
+/// or `detach_items` when a large push (>= 32 KiB) carries multiple distinct streams.
+#[test]
+fn decode_push_zero_copy_single_stream_and_multi_stream_detach() {
+    use bytes::BytesMut;
+
+    let k1 = StreamKey::new("ns", "stream-a");
+    let k2 = StreamKey::new("ns", "stream-b");
+    let rec_a = Bytes::from(vec![0xAAu8; 4096]);
+    let rec_b = Bytes::from(vec![0xBBu8; 4096]);
+
+    // Single-stream > 32 KiB push encoded via reusable BytesMut slab.
+    let single_batch = SequencedBatch::new(1, 10, vec![rec_a.clone(); 12]).unwrap();
+    let single_push = Push { items: vec![(k1.clone(), 3, Item::Batch(single_batch))] };
+    let wire_len = exact_push_len(&single_push);
+    assert!(wire_len > (32 << 10));
+    let mut slab = BytesMut::with_capacity(wire_len);
+    let encoded = encode_push_into(7, 42, &single_push, wire_len, &mut slab);
+    assert_eq!(encoded.len(), wire_len);
+    assert_eq!(encoded[0], PUSH);
+    let mut body = encoded.slice(1..);
+    let (ch, seq, decoded) = decode_push(&mut body).expect("single-stream decode");
+    assert_eq!((ch, seq, decoded), (7, 42, single_push));
+
+    // Multi-stream > 32 KiB push must detach items cleanly and preserve exact literal payloads.
+    let batch1 = SequencedBatch::new(2, 1, vec![rec_a.clone(); 6]).unwrap();
+    let batch2 = SequencedBatch::new(2, 1, vec![rec_b.clone(); 6]).unwrap();
+    let snap = Snapshot::new(Cursor { generation: 2, sequence: 9 }, vec![Bytes::from(vec![0xCCu8; 2048])]);
+    let multi_push = Push {
+        items: vec![
+            (k1.clone(), 1, Item::Batch(batch1)),
+            (k2.clone(), 2, Item::Batch(batch2)),
+            (k1, 1, Item::Snapshot(snap)),
+        ],
+    };
+    let mlen = exact_push_len(&multi_push);
+    assert!(mlen > (32 << 10));
+    let mut mslab = BytesMut::with_capacity(mlen);
+    let mencoded = encode_push_into(9, 100, &multi_push, mlen, &mut mslab);
+    let mut mbody = mencoded.slice(1..);
+    let (mch, mseq, mdecoded) = decode_push(&mut mbody).expect("multi-stream decode");
+    assert_eq!((mch, mseq, mdecoded), (9, 100, multi_push));
+}

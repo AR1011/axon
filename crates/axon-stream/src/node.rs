@@ -658,29 +658,76 @@ impl Inner {
     /// ([`RelayCore::expire_unheard`]). Returns once nothing is left to send or answer, or the node's channel on the lane
     /// is gone.
     async fn drain(self: &Arc<Self>, node: &Arc<str>, lane: Lane, wake: &Notify) {
+        const PLAN_BATCH: usize = 8;
         let name = if lane == Lane::Bulk { BULK } else { LIVE };
         let (mut open, mut retry) = (VecDeque::<(PeerId, PushId, PendingReply)>::new(), None::<Instant>);
+        let mut plans: Vec<(PeerId, PushId, Arc<crate::core::Push>, usize)> = Vec::with_capacity(PLAN_BATCH);
+        let mut answered: Vec<(PeerId, PushId, Option<PushAnswer>)> = Vec::with_capacity(PLAN_BATCH);
+        // Reusable encode buffers: once a push is written to the socket and dropped, `try_reclaim`
+        // reuses the same physical pages without `mmap`/`munmap` churn on large pushes.
+        let mut encode_pool: Vec<bytes::BytesMut> = Vec::with_capacity(8);
         // The go-back count of the last push sent: the core does not go back for a push of an older round, so neither
         // does a failure of one hold the resent pushes a tick.
         let mut round = 0;
         loop {
-            let Some(channel) = self.core.lock().downstream_channel(node, lane) else { return };
+            let can_send = retry.is_none_or(|at| at <= Instant::now());
+            if can_send {
+                retry = None;
+            }
+            let rtt = can_send.then(|| self.cluster.round_trip(node)).flatten();
+            let now = Instant::now().into_std();
+            plans.clear();
+            let channel = self.with(|core| {
+                let ch = core.downstream_channel(node, lane)?;
+                if can_send && let Some(peer) = core.downstream_peer(node, lane).cloned() {
+                    for _ in 0..PLAN_BATCH {
+                        let Some((id, push, wire_len)) = core.next_push_plan(node, lane, now, rtt) else {
+                            break;
+                        };
+                        plans.push((peer.clone(), id, push, wire_len));
+                    }
+                }
+                Some(ch)
+            });
+            let Some(channel) = channel else { return };
             // The node was dropped and asked again before this task saw it: the old channel's calls have no deadline, so
             // they go now, not with the new channel's first push, which a branch waiting for an open on demand delays.
             while open.front().is_some_and(|(_, o, _)| o.channel != channel) {
                 open.pop_front();
             }
-            if retry.is_none_or(|at| at <= Instant::now()) {
-                retry = None;
-                let rtt = self.cluster.round_trip(node);
-                while let Some((peer, id, push, wire_len)) = self.with(|core| {
-                    let peer = core.downstream_peer(node, lane)?.clone();
-                    let (id, push, wire_len) = core.next_push_plan(node, lane, Instant::now().into_std(), rtt)?;
-                    Some((peer, id, push, wire_len))
-                }) {
+            if !plans.is_empty() {
+                let mut i = 0usize;
+                while i < plans.len() {
+                    let (ref peer, id, ref push, wire_len) = plans[i];
                     // Encode outside `self.core.lock()` so multi-follower fan-out serializes in parallel.
-                    let body = wire::encode_push_with_len(id.channel, id.seq, &push, wire_len);
-                    drop(push);
+                    let body = if wire_len >= (64 << 10) {
+                        let mut reused = None;
+                        for buf in &mut encode_pool {
+                            if buf.try_reclaim(wire_len) {
+                                reused = Some(wire::encode_push_into(id.channel, id.seq, push, wire_len, buf));
+                                break;
+                            }
+                        }
+                        match reused {
+                            Some(body) => body,
+                            None => {
+                                // Round up large push slabs to powers of two (capped at 1 MiB) so slight
+                                // push-size variations reclaim the same pre-faulted pages instead of missing.
+                                let alloc_cap = wire_len.next_power_of_two().min(1 << 20).max(wire_len);
+                                let mut buf = bytes::BytesMut::with_capacity(alloc_cap);
+                                let body = wire::encode_push_into(id.channel, id.seq, push, wire_len, &mut buf);
+                                if encode_pool.len() < 8 {
+                                    encode_pool.push(buf);
+                                } else {
+                                    encode_pool.remove(0);
+                                    encode_pool.push(buf);
+                                }
+                                body
+                            }
+                        }
+                    } else {
+                        wire::encode_push_with_len(id.channel, id.seq, push, wire_len)
+                    };
                     // Sent to the boot that asked: a push built from its interests would skip records for the next one.
                     match self
                         .cluster
@@ -688,6 +735,7 @@ impl Inner {
                         .await
                     {
                         Ok(reply) => {
+                            let peer = peer.clone();
                             // A push of an older round went again in this one, and one to another boot or channel is
                             // not wanted: their calls go, so they hold no call slot or answer of this round up.
                             while open
@@ -698,17 +746,31 @@ impl Inner {
                             }
                             round = id.round;
                             open.push_back((peer, id, reply));
+                            i += 1;
                         }
                         Err(ClusterError::Call(CallError::StaleNode)) => {
+                            let peer = peer.clone();
+                            plans.clear();
                             return self.with(|core| core.expire_downstream(&peer, Instant::now().into_std()));
                         }
-                        // Never admitted: the pushes before it may still be on a session that is up.
+                        // Never admitted: rewind this plan and any planned after it in reverse order so
+                        // `entry.sent` steps back cleanly without touching earlier admitted pushes.
                         Err(_) => {
-                            self.with(|core| core.push_unsent(&peer, lane, id));
+                            self.with(|core| {
+                                for (p, pid, _, _) in plans[i..].iter().rev() {
+                                    core.push_unsent(p, lane, *pid);
+                                }
+                            });
+                            plans.clear();
                             retry.get_or_insert_with(|| Instant::now() + self.tick);
                             break;
                         }
                     }
+                }
+                let full_batch = plans.len() == PLAN_BATCH;
+                plans.clear();
+                if retry.is_none() && full_batch {
+                    continue;
                 }
             }
             if open.is_empty() && retry.is_none() {
@@ -720,24 +782,43 @@ impl Inner {
                     None => std::future::pending().await,
                 }
             };
-            let answer = tokio::select! {
+            let first_answer = tokio::select! {
                 answer = front => answer,
                 () = wake.notified() => None,
                 () = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => None,
             };
-            let Some(answer) = answer else { continue };
+            let Some(first_answer) = first_answer else { continue };
+            answered.clear();
             let (peer, id, _) = open.pop_front().expect("answered above");
+            let parsed = first_answer.ok().as_deref().and_then(wire::decode_answer);
+            answered.push((peer, id, parsed));
+            // Coalesce any additional answers that are already ready in FIFO order under one core lock.
+            while let Some((_, _, reply)) = open.front_mut() {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                match std::pin::Pin::new(reply).poll(&mut cx) {
+                    std::task::Poll::Ready(ans) => {
+                        let (p, pid, _) = open.pop_front().expect("checked");
+                        let parsed = ans.ok().as_deref().and_then(wire::decode_answer);
+                        answered.push((p, pid, parsed));
+                    }
+                    std::task::Poll::Pending => break,
+                }
+            }
             let now = Instant::now().into_std();
-            // An admitted call with no deadline ends in its answer or a lost session, never `StaleNode`.
-            let answer = answer.ok().as_deref().and_then(wire::decode_answer);
-            let gap = |a: &PushAnswer| matches!(a, PushAnswer::Skipped { applied } if *applied < id.seq);
-            if id.round == round && answer.as_ref().is_none_or(gap) {
-                retry.get_or_insert_with(|| Instant::now() + self.tick);
+            for (_, id, ans) in &answered {
+                let gap = |a: &PushAnswer| matches!(a, PushAnswer::Skipped { applied } if *applied < id.seq);
+                if id.round == round && ans.as_ref().is_none_or(gap) {
+                    retry.get_or_insert_with(|| Instant::now() + self.tick);
+                }
             }
-            match answer {
-                Some(answer) => self.with(|core| core.push_answered(&peer, lane, id, answer, now)),
-                None => self.with(|core| core.push_failed(&peer, lane, id)),
-            }
+            self.with(|core| {
+                for (peer, id, ans) in answered.drain(..) {
+                    match ans {
+                        Some(answer) => core.push_answered(&peer, lane, id, answer, now),
+                        None => core.push_failed(&peer, lane, id),
+                    }
+                }
+            });
         }
     }
 

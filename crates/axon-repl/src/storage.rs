@@ -16,8 +16,8 @@ use crate::wire::{
 };
 
 const META_SLOT: &[u8] = b"repl:meta";
-const WAL_CHANNEL_CAP: usize = 2048;
-const WAL_BATCH_DRAIN: usize = 512;
+const WAL_CHANNEL_CAP: usize = 4096;
+const WAL_BATCH_DRAIN: usize = 2048;
 const RETRY_BACKOFF: Duration = Duration::from_millis(10);
 /// A record frame's bytes besides its key and body (`axon::files` `FRAME`).
 const RECORD_FRAME: u64 = 35;
@@ -322,7 +322,9 @@ fn log_config(cfg: &ReplConfig) -> LogConfig {
     LogConfig {
         name: cfg.log_name(),
         segment_bytes: cfg.wal_segment_bytes,
-        fill_ahead: (64 << 10).min(cfg.wal_segment_bytes / 4),
+        // Zero-fill each WAL segment in full when created so steady-state commits are pure in-place
+        // overwrites without periodic file-size growth metadata journal flushes.
+        fill_ahead: cfg.wal_segment_bytes,
         max_record,
         max_write_bytes: (4 << 20).max(largest_frame),
         max_unwritten_bytes: (16 << 20).max(largest_frame),
@@ -523,11 +525,11 @@ async fn flush_durable(
     if let Some((cur_ep, cur_seq)) = coalesced_primary {
         send_event(evt_tx, InternalEvent::PrimaryWalDurable { epoch: cur_ep, up_to_seq: cur_seq }).await;
     }
-    if let Some((fe, fm, fl)) = coalesced_follower {
-        send_event(evt_tx, InternalEvent::FollowerWalDurable { epoch: fe, match_seq: fm, leader_commit: fl }).await;
-    }
     for (r, bytes) in reply_buf.drain(..) {
         let _ = r.send(bytes);
+    }
+    if let Some((fe, fm, fl)) = coalesced_follower {
+        send_event(evt_tx, InternalEvent::FollowerWalDurable { epoch: fe, match_seq: fm, leader_commit: fl }).await;
     }
 }
 

@@ -1711,13 +1711,17 @@ impl<A: Authorizer> RelayCore<A> {
         let lane = fed.lane;
         let terminals = self.hub.terminals();
         let no_delay_rtt = self.cfg.no_delay_rtt;
+        let least = self.cfg.max_push_bytes / 2;
         for (node, id) in fed.iter() {
             if let Some(channel) = self.downstream.get_mut_arc(node).and_then(|d| d.lane(lane)) {
                 channel.ready.insert(*id);
                 let nagle_blocked = !channel.unacked.is_empty()
                     && channel.drained == Some(terminals)
                     && !channel.rtt.zip(no_delay_rtt).is_some_and(|(rtt, at)| rtt >= at);
-                if !nagle_blocked && !channel.peer_woken {
+                let window_blocked = !channel.unacked.is_empty()
+                    && (channel.unacked.len() >= MAX_PUSHES_IN_FLIGHT
+                        || (channel.window > 0 && channel.window.saturating_sub(channel.inflight) < least));
+                if !nagle_blocked && !window_blocked && !channel.peer_woken {
                     channel.peer_woken = true;
                     self.wakes.peer(node, lane);
                 }

@@ -102,7 +102,7 @@ impl Hasher for U64Hasher {
 
 type U64BuildHasher = BuildHasherDefault<U64Hasher>;
 
-const HOT_SHARDS: usize = 16;
+const HOT_SHARDS: usize = 32;
 const BUDGET_CHUNK: usize = 32;
 
 /// A number per thread, in the order threads first ask: which shard of a hot counter or free list the thread uses.
@@ -668,7 +668,7 @@ impl ReplySlot {
 
     #[inline]
     fn release_permit(&self, link: &Link) -> bool {
-        if self.has_permit.swap(false, Ordering::AcqRel) {
+        if self.has_permit.load(Relaxed) && self.has_permit.swap(false, Ordering::AcqRel) {
             link.replies.release();
             return true;
         }
@@ -700,15 +700,25 @@ impl ReplySlot {
 
 type ReplyChunk = OnceLock<Box<[ReplySlot]>>;
 
+#[repr(align(64))]
+struct AlignedReturned(Mutex<Vec<u32>>);
+
+#[repr(align(64))]
+struct AlignedNextId(AtomicU64);
+
 struct ReplySlab {
     chunks: [ReplyChunk; NUM_OV_CHUNKS],
-    returned: Mutex<Vec<u32>>,
+    returned: AlignedReturned,
     grow: Mutex<usize>,
 }
 
 impl ReplySlab {
     fn new() -> Self {
-        Self { chunks: std::array::from_fn(|_| OnceLock::new()), returned: Mutex::new(Vec::new()), grow: Mutex::new(0) }
+        Self {
+            chunks: std::array::from_fn(|_| OnceLock::new()),
+            returned: AlignedReturned(Mutex::new(Vec::new())),
+            grow: Mutex::new(0),
+        }
     }
 
     #[inline]
@@ -728,7 +738,7 @@ impl ReplySlab {
     #[cold]
     fn alloc_slow(&self, local_free: &mut Vec<u32>) -> Option<u32> {
         {
-            let mut ret = self.returned.lock();
+            let mut ret = self.returned.0.lock();
             if !ret.is_empty() {
                 std::mem::swap(local_free, &mut *ret);
             }
@@ -758,7 +768,7 @@ impl ReplySlab {
         let slot = self.slot(idx);
         if slot.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             slot.release_permit(link);
-            self.returned.lock().push(idx);
+            self.returned.0.lock().push(idx);
         }
     }
 }
@@ -984,7 +994,7 @@ const SLOT_BITS: u32 = 20;
 const SLOT_SHIFT: u32 = SLOT_BITS + 1;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// Number of cache-line-aligned freelist/active shards in `OverflowSlots`.
-const FREE_SHARDS: usize = 16;
+const FREE_SHARDS: usize = 32;
 /// Geometric overflow chunks: chunk 0 has 16 slots (`o = 0..16`), chunk `k >= 1` has `8 << k` slots (`o = 8<<k .. 16<<k`);
 /// 16 chunks cover `524,288` overflow slots plus inline `slot0` (`< 1 << SLOT_BITS`).
 const NUM_OV_CHUNKS: usize = 16;
@@ -1428,7 +1438,7 @@ pub(crate) struct Link {
     /// Endpoints the peer said are gone, by `id % 256`: allocated lazily on first withdrawn tell.
     gone: OnceLock<Box<[AtomicU64; 256]>>,
     /// Monotonic call sequence starting at 1 (`calls()` is `next_id - 1`).
-    next_id: AtomicU64,
+    next_id: AlignedNextId,
 }
 
 impl Link {
@@ -1457,18 +1467,18 @@ impl Link {
             epoch,
             rtt: OnceLock::new(),
             gone: OnceLock::new(),
-            next_id: AtomicU64::new(1),
+            next_id: AlignedNextId(AtomicU64::new(1)),
         })
     }
 
     #[inline]
     fn calls(&self) -> u64 {
-        self.next_id.load(Relaxed).saturating_sub(1)
+        self.next_id.0.load(Relaxed).saturating_sub(1)
     }
 
     #[inline]
     fn next_seq(&self) -> u64 {
-        self.next_id.fetch_add(1, Relaxed)
+        self.next_id.0.fetch_add(1, Relaxed)
     }
 
     #[inline]

@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicUsize;
 /// zero, so it cannot pass a frame of its own caller that went through the outbox. Relaxed is enough: a caller's load
 /// comes after its own increment, and the count falls back only once the frame is written or while the writer lock it
 /// is written under is still held. Either one alone would do; the writer task keeps both.
+#[repr(align(64))]
 pub(crate) struct Queued {
     count: AtomicUsize,
     /// A capped session: every frame goes through the writer task's bucket, none past it.

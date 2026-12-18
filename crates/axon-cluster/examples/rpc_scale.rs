@@ -51,14 +51,60 @@ impl ActorProtocol for EchoApi {
     }
 }
 
+fn tls_pair() -> Option<Tls> {
+    if !std::env::var_os("AXON_TLS").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    use axon_net::rustls::pki_types::PrivatePkcs8KeyDer;
+    use axon_net::rustls::server::WebPkiClientVerifier;
+    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use std::sync::OnceLock;
+
+    static PAIR: OnceLock<Tls> = OnceLock::new();
+    Some(
+        PAIR.get_or_init(|| {
+            let made = rcgen::generate_simple_self_signed(vec![
+                "server".to_owned(),
+                "client".to_owned(),
+                "localhost".to_owned(),
+            ])
+            .unwrap();
+            let cert = made.cert.der().clone();
+            let key = PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let roots = Arc::new(roots);
+            let provider = Arc::new(axon_net::default_crypto_provider());
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build().unwrap();
+            let server = ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![cert.clone()], key.clone_key().into())
+                .unwrap();
+            let client = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(vec![cert], key.into())
+                .unwrap();
+            Tls { server: Arc::new(server), client: Arc::new(client) }
+        })
+        .clone(),
+    )
+}
+
 async fn node(id: &str, discovery: &MemoryDiscovery, out_frames: usize) -> (ActorSystem, Cluster) {
+    let tls = tls_pair();
     let mut transport = axon_net::Config::new(id, SharedSecret::new(*b"benchmark-secret-0123").unwrap());
-    transport.allow_plaintext = true;
+    transport.allow_plaintext = tls.is_none();
     transport.lanes.live.limits.outbound_frames = out_frames;
     transport.lanes.live.limits.inbound_frames = out_frames;
     transport.lanes.live.limits.outbound_bytes = 64 << 20;
     transport.lanes.live.limits.inbound_bytes = 64 << 20;
     let mut cfg = ClusterConfig::new("127.0.0.1:0".parse().unwrap(), transport, discovery.clone());
+    cfg.tls = tls;
     cfg.max_pending = 1 << 16;
     cfg.max_inbound_replies = 1 << 16;
     let system = ActorSystem::builder().build().unwrap();
