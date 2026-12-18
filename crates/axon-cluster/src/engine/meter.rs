@@ -15,10 +15,20 @@ use tokio::time::Instant;
 use crate::membership::Membership;
 use crate::wire::protocol_label;
 
-/// One protocol's frames on one link and their bytes: the header and the payload before compression. Sent then
-/// received.
+#[repr(align(64))]
 #[derive(Default)]
-pub(crate) struct Meter([AtomicU64; 4]);
+struct HalfMeter {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// One protocol's frames on one link and their bytes: the header and the payload before compression. Sent and
+/// received halves live on separate cache lines so concurrent senders and the receive task do not false-share.
+#[derive(Default)]
+pub(crate) struct Meter {
+    tx: HalfMeter,
+    rx: HalfMeter,
+}
 
 impl Meter {
     #[inline]
@@ -28,18 +38,29 @@ impl Meter {
 
     #[inline]
     fn sent(&self, bytes: u64) {
-        self.0[0].fetch_add(1, Relaxed);
-        self.0[1].fetch_add(bytes, Relaxed);
+        self.tx.frames.fetch_add(1, Relaxed);
+        self.tx.bytes.fetch_add(bytes, Relaxed);
     }
 
     #[inline]
     fn received_bytes(&self, bytes: u64) {
-        self.0[2].fetch_add(1, Relaxed);
-        self.0[3].fetch_add(bytes, Relaxed);
+        self.rx.frames.fetch_add(1, Relaxed);
+        self.rx.bytes.fetch_add(bytes, Relaxed);
+    }
+
+    #[inline]
+    fn received_batch(&self, frames: u64, bytes: u64) {
+        self.rx.frames.fetch_add(frames, Relaxed);
+        self.rx.bytes.fetch_add(bytes, Relaxed);
     }
 
     fn read(&self) -> [u64; 4] {
-        self.0.each_ref().map(|n| n.load(Relaxed))
+        [
+            self.tx.frames.load(Relaxed),
+            self.tx.bytes.load(Relaxed),
+            self.rx.frames.load(Relaxed),
+            self.rx.bytes.load(Relaxed),
+        ]
     }
 }
 
@@ -120,6 +141,18 @@ impl LinkMeters {
     #[inline]
     pub fn received_bytes(&self, protocol: u64, bytes: u64) {
         self.with_meter(protocol, |meter| meter.received_bytes(bytes));
+    }
+
+    #[inline]
+    pub fn received_batch(&self, protocol: u64, frames: u64, bytes: u64) {
+        if frames == 0 {
+            return;
+        }
+        if let Some(meter) = self.fast_meter(protocol) {
+            meter.received_batch(frames, bytes);
+            return;
+        }
+        self.with_meter(protocol, |meter| meter.received_batch(frames, bytes));
     }
 
     #[inline]

@@ -21,7 +21,7 @@ use tokio::runtime::Handle;
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, Sleep, sleep, sleep_until};
 
-use super::{Link, Outcome, OwnedBudgetPermit, Reply, ReplyCore, Sink, end, ended};
+use super::{AnswerCore, Link, Outcome, OwnedBudgetPermit, Reply, ReplyCore, Sink, end, ended};
 use crate::wire::{ADMITTED, BODY, CREDIT, END, NO_REPLY, PART, WireProtocol};
 use crate::{CallError, Rejection};
 
@@ -504,16 +504,28 @@ where
     R: 'static,
 {
     let Reply { mut answer, encode } = reply;
-    let core = answer.core.clone();
     answer.answered = true;
-    let claimed = core.state.reply();
-    drop(answer);
-    let refused = core.flow().is_none();
-    if refused && claimed {
-        core.finish(Outcome::End(Rejection::InvalidMessage as u8));
-    }
-    // Made now, so that a future dropped unpolled cuts the reply.
-    let mut cut = (claimed && !refused).then(|| Cut { core, code: Some(NO_REPLY) });
+    let (refused, mut cut) = match &answer.core {
+        AnswerCore::Pooled { link, slot } => {
+            let s = link.reply_slab().slot(*slot);
+            if s.state.reply() {
+                s.finish(link, Outcome::End(Rejection::InvalidMessage as u8));
+            }
+            drop(answer);
+            (true, None)
+        }
+        AnswerCore::Heap(core) => {
+            let core = core.clone();
+            let claimed = core.state.reply();
+            drop(answer);
+            let refused = core.flow().is_none();
+            if refused && claimed {
+                core.finish(Outcome::End(Rejection::InvalidMessage as u8));
+            }
+            // Made now, so that a future dropped unpolled cuts the reply.
+            (refused, (claimed && !refused).then(|| Cut { core, code: Some(NO_REPLY) }))
+        }
+    };
     async move {
         if refused {
             return Err(CallError::Rejected(Rejection::InvalidMessage).into());

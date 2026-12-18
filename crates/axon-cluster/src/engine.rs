@@ -102,24 +102,95 @@ impl Hasher for U64Hasher {
 type U64BuildHasher = BuildHasherDefault<U64Hasher>;
 
 /// Non-blocking bounded concurrency slot counter replacing `tokio::sync::Semaphore` where permits are never awaited.
+const HOT_SHARDS: usize = 16;
+const BUDGET_CHUNK: usize = 32;
+
+/// Deterministic per-thread shard index (always 0 in a single-threaded simulation).
+#[inline]
+fn thread_shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Relaxed);
+    }
+    SHARD.with(|&s| s)
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct BudgetShard(AtomicUsize);
+
 #[repr(align(64))]
 pub(super) struct Budget {
     limit: usize,
     in_use: AtomicUsize,
+    shards: [BudgetShard; HOT_SHARDS],
+    reclaim_lock: Mutex<()>,
 }
 
 impl Budget {
     fn new(limit: usize) -> Self {
-        Self { limit, in_use: AtomicUsize::new(0) }
+        Self {
+            limit,
+            in_use: AtomicUsize::new(0),
+            shards: std::array::from_fn(|_| BudgetShard::default()),
+            reclaim_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn try_acquire_direct(&self) -> bool {
+        let mut cur = self.in_use.load(Relaxed);
+        while cur < self.limit {
+            match self.in_use.compare_exchange_weak(cur, cur + 1, Ordering::Acquire, Relaxed) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
     }
 
     #[inline]
     fn try_acquire(&self) -> bool {
-        if self.in_use.fetch_add(1, Ordering::Acquire) < self.limit {
-            return true;
+        if self.limit < BUDGET_CHUNK {
+            return self.try_acquire_direct();
         }
-        self.in_use.fetch_sub(1, Ordering::Release);
-        false
+        let shard = &self.shards[thread_shard() & (HOT_SHARDS - 1)].0;
+        let mut avail = shard.load(Relaxed);
+        while avail > 0 {
+            match shard.compare_exchange_weak(avail, avail - 1, Ordering::Acquire, Relaxed) {
+                Ok(_) => return true,
+                Err(next) => avail = next,
+            }
+        }
+        self.try_acquire_refill(shard)
+    }
+
+    #[cold]
+    fn try_acquire_refill(&self, shard: &AtomicUsize) -> bool {
+        let mut cur = self.in_use.load(Relaxed);
+        while cur < self.limit {
+            let take = BUDGET_CHUNK.min(self.limit - cur);
+            match self.in_use.compare_exchange_weak(cur, cur + take, Ordering::Acquire, Relaxed) {
+                Ok(_) => {
+                    if take > 1 {
+                        shard.fetch_add(take - 1, Ordering::Release);
+                    }
+                    return true;
+                }
+                Err(next) => cur = next,
+            }
+        }
+        // Global limit reached: reclaim unused permits parked in other shards so exact limit holds.
+        let _guard = self.reclaim_lock.lock();
+        let mut reclaimed = 0usize;
+        for s in &self.shards {
+            let n = s.0.swap(0, Ordering::AcqRel);
+            reclaimed += n;
+        }
+        if reclaimed > 0 {
+            self.in_use.fetch_sub(reclaimed, Ordering::Release);
+        }
+        self.try_acquire_direct()
     }
 
     #[inline]
@@ -134,12 +205,39 @@ impl Budget {
 
     #[inline]
     fn release(&self) {
-        self.in_use.fetch_sub(1, Ordering::Release);
+        if self.limit < BUDGET_CHUNK {
+            self.in_use.fetch_sub(1, Ordering::Release);
+            return;
+        }
+        let shard = &self.shards[thread_shard() & (HOT_SHARDS - 1)].0;
+        let prev = shard.fetch_add(1, Ordering::Release);
+        if prev + 1 >= BUDGET_CHUNK * 2 {
+            self.release_flush(shard);
+        }
+    }
+
+    #[cold]
+    fn release_flush(&self, shard: &AtomicUsize) {
+        let mut cur = shard.load(Relaxed);
+        while cur >= BUDGET_CHUNK {
+            match shard.compare_exchange_weak(cur, cur - BUDGET_CHUNK, Ordering::AcqRel, Relaxed) {
+                Ok(_) => {
+                    self.in_use.fetch_sub(BUDGET_CHUNK, Ordering::Release);
+                    return;
+                }
+                Err(next) => cur = next,
+            }
+        }
     }
 
     #[inline]
     fn in_use(&self) -> usize {
-        self.in_use.load(Ordering::Acquire).min(self.limit)
+        if self.limit < BUDGET_CHUNK {
+            return self.in_use.load(Ordering::Acquire).min(self.limit);
+        }
+        let global = self.in_use.load(Ordering::Acquire);
+        let cached: usize = self.shards.iter().map(|s| s.0.load(Ordering::Acquire)).sum();
+        global.saturating_sub(cached).min(self.limit)
     }
 }
 
@@ -523,19 +621,200 @@ impl Drop for ReplyCore {
     }
 }
 
+/// Cache-line-aligned reusable slot for plain remote one-shot replies (`extra.is_none()`), eliminating
+/// per-request `Arc<ReplyCore>` heap allocation and cross-thread frees on the server hot path.
+#[repr(align(64))]
+struct ReplySlot {
+    state: ReplyState,
+    refs: AtomicU8,
+    compress: AtomicBool,
+    has_permit: AtomicBool,
+    id: AtomicU64,
+    protocol: AtomicU64,
+    max_payload: AtomicUsize,
+    /// `0` when no deadline; otherwise `nanos_since_epoch + 1`.
+    deadline_ns: AtomicU64,
+}
+
+impl Default for ReplySlot {
+    fn default() -> Self {
+        Self {
+            state: ReplyState::new(),
+            refs: AtomicU8::new(0),
+            compress: AtomicBool::new(false),
+            has_permit: AtomicBool::new(false),
+            id: AtomicU64::new(0),
+            protocol: AtomicU64::new(0),
+            max_payload: AtomicUsize::new(0),
+            deadline_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ReplySlot {
+    #[inline]
+    fn init(&self, id: u64, protocol: u64, max_payload: usize, deadline_ns: u64) {
+        self.state.0.store(0, Relaxed);
+        self.compress.store(false, Relaxed);
+        self.has_permit.store(true, Relaxed);
+        self.id.store(id, Relaxed);
+        self.protocol.store(protocol, Relaxed);
+        self.max_payload.store(max_payload, Relaxed);
+        self.deadline_ns.store(deadline_ns, Relaxed);
+        self.refs.store(2, Ordering::Release);
+    }
+
+    #[inline]
+    fn release_permit(&self, link: &Link) -> bool {
+        if self.has_permit.swap(false, Ordering::AcqRel) {
+            link.replies.release();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn finish(&self, link: &Arc<Link>, outcome: Outcome) {
+        let had_permit = self.release_permit(link);
+        let id = self.id.load(Relaxed);
+        let protocol = self.protocol.load(Relaxed);
+        let frame = match outcome {
+            Outcome::Reply(payload) => {
+                Frame { kind: REPLY, id, payload, compress: self.compress.load(Relaxed), ..Frame::default() }
+            }
+            Outcome::End(code) => end(id, code),
+        };
+        if let Err(e) = link.meters.try_submit(protocol, &link.sender, frame) {
+            ReplyCore::finish_slow(link, protocol, had_permit, e, None);
+        }
+    }
+
+    #[inline]
+    fn settle(&self, link: &Arc<Link>, admitted: Result<(), Rejection>) {
+        if let Some(code) = self.state.settle(admitted) {
+            self.finish(link, Outcome::End(code));
+        }
+    }
+
+    #[inline]
+    fn deadline(&self, link: &Link) -> Option<Instant> {
+        let ns = self.deadline_ns.load(Relaxed);
+        (ns != 0).then(|| link.epoch + Duration::from_nanos(ns - 1))
+    }
+}
+
+type ReplyChunk = OnceLock<Box<[ReplySlot]>>;
+
+struct ReplySlab {
+    chunks: [ReplyChunk; NUM_OV_CHUNKS],
+    returned: Mutex<Vec<u32>>,
+    grow: Mutex<usize>,
+}
+
+impl ReplySlab {
+    fn new() -> Self {
+        Self { chunks: std::array::from_fn(|_| OnceLock::new()), returned: Mutex::new(Vec::new()), grow: Mutex::new(0) }
+    }
+
+    #[inline]
+    fn slot(&self, idx: u32) -> &ReplySlot {
+        let (chunk, off) = ov_to_chunk(idx as usize);
+        &self.chunks[chunk].get().expect("allocated reply slot")[off]
+    }
+
+    #[inline]
+    fn alloc(&self, local_free: &mut Vec<u32>) -> Option<u32> {
+        if let Some(idx) = local_free.pop() {
+            return Some(idx);
+        }
+        self.alloc_slow(local_free)
+    }
+
+    #[cold]
+    fn alloc_slow(&self, local_free: &mut Vec<u32>) -> Option<u32> {
+        {
+            let mut ret = self.returned.lock();
+            if !ret.is_empty() {
+                std::mem::swap(local_free, &mut *ret);
+            }
+        }
+        if let Some(idx) = local_free.pop() {
+            return Some(idx);
+        }
+        let mut next = self.grow.lock();
+        let chunk = *next;
+        if chunk >= NUM_OV_CHUNKS {
+            return None;
+        }
+        let (base, len) = ov_chunk_base_len(chunk);
+        self.chunks[chunk]
+            .get_or_init(|| (0..len).map(|_| ReplySlot::default()).collect::<Vec<_>>().into_boxed_slice());
+        *next = chunk + 1;
+        drop(next);
+        local_free.reserve(len - 1);
+        for i in (base + 1..base + len).rev() {
+            local_free.push(i as u32);
+        }
+        Some(base as u32)
+    }
+
+    #[inline]
+    fn release_ref(&self, link: &Link, idx: u32) {
+        let slot = self.slot(idx);
+        if slot.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            slot.release_permit(link);
+            self.returned.lock().push(idx);
+        }
+    }
+}
+
+enum AnswerCore {
+    Pooled { link: Arc<Link>, slot: u32 },
+    Heap(Arc<ReplyCore>),
+}
+
 /// Answers `NoReply` when dropped unanswered.
 struct Answer {
-    core: Arc<ReplyCore>,
+    core: AnswerCore,
     answered: bool,
 }
 
 impl Drop for Answer {
     #[inline]
     fn drop(&mut self) {
-        if !self.answered && self.core.state.drop_reply() {
-            self.core.finish(Outcome::End(NO_REPLY));
+        match &self.core {
+            AnswerCore::Pooled { link, slot } => {
+                let slab = link.reply_slab();
+                let s = slab.slot(*slot);
+                if !self.answered && s.state.drop_reply() {
+                    s.finish(link, Outcome::End(NO_REPLY));
+                }
+                slab.release_ref(link, *slot);
+            }
+            AnswerCore::Heap(core) => {
+                if !self.answered && core.state.drop_reply() {
+                    core.finish(Outcome::End(NO_REPLY));
+                }
+            }
         }
     }
+}
+
+/// Owned reference held by `Engine::wait` for a reply whose actor is waiting between generations.
+struct PooledSlotGuard {
+    link: Arc<Link>,
+    slot: u32,
+}
+
+impl Drop for PooledSlotGuard {
+    fn drop(&mut self) {
+        self.link.reply_slab().release_ref(&self.link, self.slot);
+    }
+}
+
+enum WaitReplyCore {
+    Pooled(PooledSlotGuard),
+    Heap(Arc<ReplyCore>),
 }
 
 /// The handle a request hands to its actor, taking the reply before it is encoded: the contract's `Reply` behind an
@@ -554,7 +833,10 @@ impl Reply {
 impl<R> Reply<R> {
     /// Largest body the caller's session accepts.
     pub fn max_payload(&self) -> usize {
-        self.answer.core.max_payload
+        match &self.answer.core {
+            AnswerCore::Pooled { link, slot } => link.reply_slab().slot(*slot).max_payload.load(Relaxed),
+            AnswerCore::Heap(core) => core.max_payload,
+        }
     }
 
     /// Whether the caller has stopped waiting: its deadline has passed, as this node reads it (on this node too), its
@@ -563,32 +845,50 @@ impl<R> Reply<R> {
     /// [`request_within`](crate::RemoteRef::request_within) sends a deadline: a remote caller that sent none gave up at
     /// its own `request_timeout`, which this node does not see.
     pub fn is_abandoned(&self) -> bool {
-        let core = &self.answer.core;
-        core.deadline.is_some_and(|at| at <= Instant::now())
-            || core.flow().is_some_and(|flow| flow.stopped())
-            || match &core.sink {
-                Sink::Local(tx) => tx.lock().as_ref().is_none_or(|tx| tx.is_closed()),
-                Sink::Remote { link, .. } => !link.sender.is_active(),
-                Sink::Flow(_) => false,
+        match &self.answer.core {
+            AnswerCore::Pooled { link, slot } => {
+                link.reply_slab().slot(*slot).deadline(link).is_some_and(|at| at <= Instant::now())
+                    || !link.sender.is_active()
             }
+            AnswerCore::Heap(core) => {
+                core.deadline.is_some_and(|at| at <= Instant::now())
+                    || core.flow().is_some_and(|flow| flow.stopped())
+                    || match &core.sink {
+                        Sink::Local(tx) => tx.lock().as_ref().is_none_or(|tx| tx.is_closed()),
+                        Sink::Remote { link, .. } => !link.sender.is_active(),
+                        Sink::Flow(_) => false,
+                    }
+            }
+        }
     }
 
     /// What is left, as this node reads it, of the deadline a [`request_within`](crate::RemoteRef::request_within)
     /// sent, zero once it has passed; `None` without one, as after a plain `request`.
     pub fn time_left(&self) -> Option<Duration> {
-        self.answer.core.deadline.map(|at| at.saturating_duration_since(Instant::now()))
+        match &self.answer.core {
+            AnswerCore::Pooled { link, slot } => {
+                link.reply_slab().slot(*slot).deadline(link).map(|at| at.saturating_duration_since(Instant::now()))
+            }
+            AnswerCore::Heap(core) => core.deadline.map(|at| at.saturating_duration_since(Instant::now())),
+        }
     }
 
     /// Asks for the reply to be compressed even on a session without a codec.
     pub fn compress(&self) {
-        self.answer.core.compress.store(true, Relaxed);
+        match &self.answer.core {
+            AnswerCore::Pooled { link, slot } => link.reply_slab().slot(*slot).compress.store(true, Relaxed),
+            AnswerCore::Heap(core) => core.compress.store(true, Relaxed),
+        }
     }
 
     /// The body of an [`upload`](crate::RemoteRef::upload), the first time it is asked for; `None` for any other
     /// request. Answering without taking it, or dropping it, stops the body. The answer may go at any point, before the
     /// body ends too.
     pub fn upload(&self) -> Option<Upload> {
-        self.answer.core.extra.as_ref().and_then(|e| e.body.lock().take())
+        match &self.answer.core {
+            AnswerCore::Pooled { .. } => None,
+            AnswerCore::Heap(core) => core.extra.as_ref().and_then(|e| e.body.lock().take()),
+        }
     }
 
     /// Never blocks. A reply that does not encode fails with the encoder's error, one over
@@ -599,13 +899,26 @@ impl<R> Reply<R> {
     #[inline]
     pub fn send(mut self, reply: R) -> Result<(), CallError> {
         let body = (self.encode)(reply)?;
-        let core = &self.answer.core;
-        if body.len() > core.max_payload {
-            return Err(CallError::NotSent(SubmitReason::Oversized));
-        }
-        self.answer.answered = true;
-        if core.state.reply() {
-            core.finish(Outcome::Reply(body));
+        match &self.answer.core {
+            AnswerCore::Pooled { link, slot } => {
+                let s = link.reply_slab().slot(*slot);
+                if body.len() > s.max_payload.load(Relaxed) {
+                    return Err(CallError::NotSent(SubmitReason::Oversized));
+                }
+                self.answer.answered = true;
+                if s.state.reply() {
+                    s.finish(link, Outcome::Reply(body));
+                }
+            }
+            AnswerCore::Heap(core) => {
+                if body.len() > core.max_payload {
+                    return Err(CallError::NotSent(SubmitReason::Oversized));
+                }
+                self.answer.answered = true;
+                if core.state.reply() {
+                    core.finish(Outcome::Reply(body));
+                }
+            }
         }
         Ok(())
     }
@@ -718,12 +1031,17 @@ struct FreeShard {
 #[derive(Default)]
 struct ActiveShard(AtomicUsize);
 
+#[repr(align(64))]
+struct SeqShard(AtomicU64);
+
 type SlotChunk = OnceLock<Box<[OverflowSlot]>>;
 
 struct OverflowSlots {
     chunks: [SlotChunk; NUM_OV_CHUNKS],
     shards: [FreeShard; FREE_SHARDS],
     active: [ActiveShard; FREE_SHARDS],
+    /// Odd sequence numbers `1 + 2*shard + 32*k`, disjoint from `Link::next_id` (even sequences `2*k`).
+    seqs: [SeqShard; FREE_SHARDS],
     grow: Mutex<usize>,
     allocated: AtomicUsize,
 }
@@ -734,9 +1052,20 @@ impl OverflowSlots {
             chunks: std::array::from_fn(|_| OnceLock::new()),
             shards: std::array::from_fn(|_| FreeShard::default()),
             active: std::array::from_fn(|_| ActiveShard::default()),
+            seqs: std::array::from_fn(|i| SeqShard(AtomicU64::new((i as u64) * 2 + 1))),
             grow: Mutex::new(0),
             allocated: AtomicUsize::new(0),
         }
+    }
+
+    #[inline]
+    fn next_seq(&self, shard: usize) -> u64 {
+        self.seqs[shard & (FREE_SHARDS - 1)].0.fetch_add((FREE_SHARDS as u64) * 2, Relaxed)
+    }
+
+    fn seq_calls(&self) -> u64 {
+        let step = (FREE_SHARDS as u64) * 2;
+        self.seqs.iter().enumerate().map(|(i, s)| s.0.load(Relaxed).saturating_sub((i as u64) * 2 + 1) / step).sum()
     }
 
     #[inline]
@@ -829,6 +1158,9 @@ impl PendingTable {
 
     #[inline]
     fn alloc_slot(&self, hint: usize) -> Option<u32> {
+        if let Some(ov) = self.more.get() {
+            return ov.alloc(hint);
+        }
         if !self.slot0_busy.load(Relaxed) && !self.slot0_busy.swap(true, Ordering::Acquire) {
             return Some(0);
         }
@@ -895,7 +1227,7 @@ impl PendingTable {
 
     #[inline]
     fn arm_inner(&self, seq: u64, protocol: u64, deadline_ns: u64, waker: Option<Waker>) -> Option<(u32, u64)> {
-        let slot_idx = self.alloc_slot(seq as usize)?;
+        let slot_idx = self.alloc_slot(thread_shard())?;
         let id = (seq << SLOT_SHIFT) | (u64::from(slot_idx) << 1) | 1;
         let slot = self.slot(slot_idx as usize).expect("allocated slot");
         {
@@ -1000,29 +1332,59 @@ pub(super) struct Streaming {
     pub(super) uploading: Mutex<BTreeMap<u64, Metered>>,
 }
 
-pub(crate) struct LinkCache(Mutex<Weak<Link>>);
+pub(crate) struct LinkCache(RwLock<Weak<Link>>);
 
 impl Default for LinkCache {
     fn default() -> Self {
-        Self(Mutex::new(Weak::new()))
+        Self(RwLock::new(Weak::new()))
     }
 }
 
 impl Clone for LinkCache {
     fn clone(&self) -> Self {
-        Self(Mutex::new(self.0.lock().clone()))
+        Self(RwLock::new(self.0.read().clone()))
     }
 }
 
 impl LinkCache {
     #[inline]
     fn get(&self) -> Option<Arc<Link>> {
-        self.0.lock().upgrade()
+        self.0.read().upgrade()
     }
 
     #[cold]
     fn set(&self, link: &Arc<Link>) {
-        *self.0.lock() = Arc::downgrade(link);
+        *self.0.write() = Arc::downgrade(link);
+    }
+}
+
+#[derive(Default)]
+struct RxMeterAcc {
+    protocol: u64,
+    frames: u64,
+    bytes: u64,
+}
+
+impl RxMeterAcc {
+    #[inline]
+    fn record(&mut self, meters: &LinkMeters, protocol: u64, bytes: u64) {
+        if self.frames > 0 && self.protocol != protocol {
+            meters.received_batch(self.protocol, self.frames, self.bytes);
+            self.frames = 0;
+            self.bytes = 0;
+        }
+        self.protocol = protocol;
+        self.frames += 1;
+        self.bytes += bytes;
+    }
+
+    #[inline]
+    fn flush(&mut self, meters: &LinkMeters) {
+        if self.frames > 0 {
+            meters.received_batch(self.protocol, self.frames, self.bytes);
+            self.frames = 0;
+            self.bytes = 0;
+        }
     }
 }
 
@@ -1039,12 +1401,15 @@ pub(crate) struct Link {
     pending: OnceLock<Box<PendingTable>>,
     /// Streaming flows, allocated only when a streaming call uses this link.
     streaming: OnceLock<Box<Streaming>>,
+    /// Direct-indexed reusable slab for plain remote one-shot replies. Lazy so outgoing-only links allocate nothing.
+    reply_slab: OnceLock<Box<ReplySlab>>,
     /// Its protocols' and its session's, taken into its region's when it is dropped.
     pub(super) meters: Arc<LinkMeters>,
     /// Shared inbound reply concurrency budget, runtime handle, and outbox wait timeout for `ReplyCore`.
     replies: Arc<Budget>,
     tokio: Handle,
     write_timeout: Duration,
+    epoch: Instant,
     /// Sampled request round trips on this link, allocated lazily on first sample.
     rtt: OnceLock<Box<AtomicHistogram>>,
     /// Endpoints the peer said are gone, by `id % 256`: allocated lazily on first withdrawn tell.
@@ -1061,7 +1426,7 @@ impl Link {
         meters: Arc<LinkMeters>,
         replies: Arc<Budget>,
         tokio: Handle,
-        write_timeout: Duration,
+        (write_timeout, epoch): (Duration, Instant),
     ) -> Arc<Self> {
         Arc::new(Self {
             sender,
@@ -1071,24 +1436,31 @@ impl Link {
             boot_flag,
             pending: OnceLock::new(),
             streaming: OnceLock::new(),
+            reply_slab: OnceLock::new(),
             meters,
             replies,
             tokio,
             write_timeout,
+            epoch,
             rtt: OnceLock::new(),
             gone: OnceLock::new(),
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(2),
         })
     }
 
     #[inline]
     fn calls(&self) -> u64 {
-        self.next_id.load(Relaxed).saturating_sub(1)
+        let base = self.next_id.load(Relaxed).saturating_sub(2) / 2;
+        let sharded = self.pending.get().and_then(|p| p.more.get()).map_or(0, |ov| ov.seq_calls());
+        base + sharded
     }
 
     #[inline]
     fn next_seq(&self) -> u64 {
-        self.next_id.fetch_add(1, Relaxed)
+        if let Some(ov) = self.pending.get().and_then(|p| p.more.get()) {
+            return ov.next_seq(thread_shard());
+        }
+        self.next_id.fetch_add(2, Relaxed)
     }
 
     #[inline]
@@ -1110,6 +1482,11 @@ impl Link {
     #[inline]
     fn pending_table(&self) -> &PendingTable {
         self.pending.get_or_init(|| Box::new(PendingTable::new()))
+    }
+
+    #[inline]
+    fn reply_slab(&self) -> &ReplySlab {
+        self.reply_slab.get_or_init(|| Box::new(ReplySlab::new()))
     }
 
     #[inline]
@@ -1164,7 +1541,7 @@ impl Link {
         self.rtt.get_or_init(|| Box::new(AtomicHistogram::default())).record(rtt);
     }
 
-    fn complete(&self, frame: Frame) {
+    fn complete(&self, frame: Frame, rx_acc: &mut RxMeterAcc) {
         if frame.id & 1 != 0 {
             let slot_idx = ((frame.id >> 1) & SLOT_MASK) as usize;
             if let Some(pending) = self.pending.get()
@@ -1191,13 +1568,13 @@ impl Link {
                     }
                 };
                 if let Some((protocol, waker)) = matched {
-                    self.meters.received_bytes(protocol, rx_bytes);
+                    rx_acc.record(&self.meters, protocol, rx_bytes);
                     if let Some(waker) = waker {
                         waker.wake();
                     }
                     return;
                 }
-                self.meters.received_bytes(0, rx_bytes);
+                rx_acc.record(&self.meters, 0, rx_bytes);
                 return;
             }
         }
@@ -1568,7 +1945,7 @@ impl<E: Deref<Target = Engine>> Counted<E> {
         if engine.is_closed() {
             return Err(CallError::Closed);
         }
-        engine.counters.calls.fetch_add(1, Relaxed);
+        engine.counters.inc_calls();
         let now = Instant::now();
         let deadline = now + within.map_or(engine.cfg.request_timeout, |d| d.min(LONGEST));
         let parent = TraceContext::current();
@@ -1591,20 +1968,7 @@ impl<E: Deref<Target = Engine>> Counted<E> {
             span.error = result.as_ref().err().map(CallError::kind);
             self.engine.cfg.tracer.record(span);
         }
-        let c = &self.engine.counters;
-        let counter = match &result {
-            Ok(_) => &c.succeeded,
-            Err(CallError::Rejected(rejection)) => {
-                if *rejection == Rejection::UnknownActor {
-                    self.engine.stale_routes.fetch_add(1, Relaxed);
-                }
-                &c.rejected
-            }
-            Err(CallError::Timeout) => &c.timed_out,
-            Err(CallError::OutcomeUnknown) => &c.unknown,
-            Err(_) => &c.failed,
-        };
-        counter.fetch_add(1, Relaxed);
+        self.engine.record_call_result(&result);
         self.ended = true;
         result
     }
@@ -1625,15 +1989,21 @@ impl<E: Deref<Target = Engine>> Drop for Counted<E> {
 
 #[repr(align(64))]
 #[derive(Default)]
-struct Counters {
+struct HotCounterShard {
     calls: AtomicU64,
     succeeded: AtomicU64,
+    inbound: AtomicU64,
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Counters {
+    hot: [HotCounterShard; HOT_SHARDS],
     rejected: AtomicU64,
     timed_out: AtomicU64,
     unknown: AtomicU64,
     failed: AtomicU64,
     abandoned: AtomicU64,
-    inbound: AtomicU64,
     inbound_rejected: [AtomicU64; REJECTION_NAMES.len()],
     inbound_expired: AtomicU64,
     connects: AtomicU64,
@@ -1642,6 +2012,35 @@ struct Counters {
 }
 
 impl Counters {
+    #[inline]
+    fn inc_calls(&self) {
+        self.hot[thread_shard() & (HOT_SHARDS - 1)].calls.fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    fn inc_succeeded(&self) {
+        self.hot[thread_shard() & (HOT_SHARDS - 1)].succeeded.fetch_add(1, Relaxed);
+    }
+
+    #[inline]
+    fn add_inbound(&self, n: u64) {
+        if n > 0 {
+            self.hot[thread_shard() & (HOT_SHARDS - 1)].inbound.fetch_add(n, Relaxed);
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.hot.iter().map(|s| s.calls.load(Relaxed)).sum()
+    }
+
+    fn succeeded(&self) -> u64 {
+        self.hot.iter().map(|s| s.succeeded.load(Relaxed)).sum()
+    }
+
+    fn inbound(&self) -> u64 {
+        self.hot.iter().map(|s| s.inbound.load(Relaxed)).sum()
+    }
+
     fn refuse(&self, rejection: Rejection) {
         self.inbound_rejected[rejection as usize - 2].fetch_add(1, Relaxed);
     }
@@ -2110,7 +2509,8 @@ impl Engine {
             }
             entry.admit.clone()
         };
-        let reply = reply.map(|core| Reply { answer: Answer { core: core.clone(), answered: false }, encode: Ok });
+        let reply = reply
+            .map(|core| Reply { answer: Answer { core: AnswerCore::Heap(core.clone()), answered: false }, encode: Ok });
         match catch_unwind(AssertUnwindSafe(|| admit(peer, body, reply))).unwrap_or(Err(Rejection::InvalidMessage)) {
             // A tell does not wait: its sender hears nothing either way.
             Ok(Some(_)) if kind == TELL => Err(Rejection::Stopped),
@@ -2266,8 +2666,14 @@ impl Engine {
         self.cfg.dead.record(letter, trace);
     }
 
-    fn inbound(self: &Arc<Self>, link: &Arc<Link>, frame: Frame, cache: &mut Option<Box<InboundCache>>) {
-        self.counters.inbound.fetch_add(1, Relaxed);
+    fn inbound(
+        self: &Arc<Self>,
+        link: &Arc<Link>,
+        frame: Frame,
+        cache: &mut Option<Box<InboundCache>>,
+        rx_acc: &mut RxMeterAcc,
+        reply_free: &mut Vec<u32>,
+    ) {
         let rx_bytes = LinkMeters::frame_bytes(&frame);
         let flags = frame.kind & (TRACED | DEADLINE | PARTS | BODY);
         let (kind, id, peer) = (frame.kind & !flags, frame.id, link.sender.peer());
@@ -2276,6 +2682,17 @@ impl Engine {
         let protocol = payload.try_get_u64().ok();
         let (trace, malformed, bad_window, expired, deadline, window) = if flags == 0 {
             (None, protocol.is_none(), false, false, None, 0)
+        } else if flags == DEADLINE {
+            match (protocol.is_some(), payload.try_get_u64()) {
+                (true, Ok(us)) => {
+                    let left = Duration::from_micros(us);
+                    match left.checked_sub(link.sender.min_rtt() / 2) {
+                        Some(rem) if !rem.is_zero() => (None, false, false, false, Instant::now().checked_add(rem), 0),
+                        _ => (None, false, false, true, None, 0),
+                    }
+                }
+                _ => (None, true, false, false, None, 0),
+            }
         } else {
             let trace = if flags & TRACED != 0
                 && let Some(&raw) = payload.first_chunk::<{ TraceContext::WIRE_LEN }>()
@@ -2318,13 +2735,18 @@ impl Engine {
         };
         let (meter_protocol, target) =
             self.resolve_inbound(peer, (endpoint, protocol, schema), malformed, bad_window || expired, cache);
-        link.meters.received_bytes(meter_protocol, rx_bytes);
+        rx_acc.record(&link.meters, meter_protocol, rx_bytes);
         if bad_window {
             return link.sender.close();
         }
         if expired {
             self.counters.inbound_expired.fetch_add(1, Relaxed);
             return;
+        }
+        enum InboundCore {
+            None,
+            Pooled(u32),
+            Heap(Arc<ReplyCore>),
         }
         let core = match kind {
             REQUEST => {
@@ -2333,8 +2755,23 @@ impl Engine {
                     drop(link.meters.try_submit(meter_protocol, &link.sender, end(id, Rejection::Full as u8)));
                     return;
                 }
-                let extra = if flags & (PARTS | BODY) != 0 {
-                    match self.inbound_streaming_extra(
+                if flags & (PARTS | BODY) == 0 {
+                    let slab = link.reply_slab();
+                    if let Some(slot_idx) = slab.alloc(reply_free) {
+                        let d_ns = deadline.map_or(0, |d| self.deadline_ns(d).saturating_add(1));
+                        slab.slot(slot_idx).init(id, meter_protocol, peer.max_frame, d_ns);
+                        InboundCore::Pooled(slot_idx)
+                    } else {
+                        let sink = Sink::Remote {
+                            link: link.clone(),
+                            protocol: meter_protocol,
+                            id,
+                            has_permit: AtomicBool::new(true),
+                        };
+                        InboundCore::Heap(ReplyCore::new(sink, deadline, peer.max_frame, None))
+                    }
+                } else {
+                    let extra = match self.inbound_streaming_extra(
                         link,
                         meter_protocol,
                         id,
@@ -2355,25 +2792,34 @@ impl Engine {
                             }
                             return;
                         }
-                    }
-                } else {
-                    None
-                };
-                let sink = Sink::Remote {
-                    link: link.clone(),
-                    protocol: meter_protocol,
-                    id,
-                    has_permit: AtomicBool::new(true),
-                };
-                Some(ReplyCore::new(sink, deadline, peer.max_frame, extra))
+                    };
+                    let sink = Sink::Remote {
+                        link: link.clone(),
+                        protocol: meter_protocol,
+                        id,
+                        has_permit: AtomicBool::new(true),
+                    };
+                    InboundCore::Heap(ReplyCore::new(sink, deadline, peer.max_frame, extra))
+                }
             }
-            _ => None,
+            _ => InboundCore::None,
         };
         let admitted = match target {
             InboundTarget::Admit(admit) => enter_if_traced(trace, || {
-                let reply = core
-                    .as_ref()
-                    .map(|core| Reply { answer: Answer { core: core.clone(), answered: false }, encode: Ok });
+                let reply = match &core {
+                    InboundCore::None => None,
+                    InboundCore::Pooled(slot) => Some(Reply {
+                        answer: Answer {
+                            core: AnswerCore::Pooled { link: link.clone(), slot: *slot },
+                            answered: false,
+                        },
+                        encode: Ok,
+                    }),
+                    InboundCore::Heap(c) => Some(Reply {
+                        answer: Answer { core: AnswerCore::Heap(c.clone()), answered: false },
+                        encode: Ok,
+                    }),
+                };
                 match catch_unwind(AssertUnwindSafe(|| admit(peer, payload, reply)))
                     .unwrap_or(Err(Rejection::InvalidMessage))
                 {
@@ -2382,18 +2828,42 @@ impl Engine {
                     admitted => admitted,
                 }
             }),
-            InboundTarget::Directory => match core.as_ref() {
-                Some(reply) => {
+            InboundTarget::Directory => match &core {
+                InboundCore::Pooled(slot) => {
+                    let slab = link.reply_slab();
+                    let s = slab.slot(*slot);
+                    s.state.reply();
+                    s.finish(link, Outcome::Reply(self.lookup(&payload)));
+                    // Directory did not hand out an `Answer`, so drop the second ref here.
+                    slab.release_ref(link, *slot);
+                    Ok(None)
+                }
+                InboundCore::Heap(reply) => {
                     reply.state.reply();
                     reply.finish(Outcome::Reply(self.lookup(&payload)));
                     Ok(None)
                 }
-                None => Err(Rejection::InvalidMessage),
+                InboundCore::None => Err(Rejection::InvalidMessage),
             },
-            InboundTarget::Reject(rejection) => Err(rejection),
+            InboundTarget::Reject(rejection) => {
+                if let InboundCore::Pooled(slot) = &core {
+                    // Reject did not hand out an `Answer`, so drop the second ref here.
+                    link.reply_slab().release_ref(link, *slot);
+                }
+                Err(rejection)
+            }
         };
         let admitted = match admitted {
-            Ok(Some(wait)) => return self.wait(link, meter_protocol, id, core, deadline, Scoped::new(trace, wait)),
+            Ok(Some(wait)) => {
+                let wait_core = match core {
+                    InboundCore::None => None,
+                    InboundCore::Pooled(slot) => {
+                        Some(WaitReplyCore::Pooled(PooledSlotGuard { link: link.clone(), slot }))
+                    }
+                    InboundCore::Heap(c) => Some(WaitReplyCore::Heap(c)),
+                };
+                return self.wait(link, meter_protocol, id, wait_core, deadline, Scoped::new(trace, wait));
+            }
             admitted => admitted.map(drop),
         };
         match kind {
@@ -2404,7 +2874,18 @@ impl Engine {
                     self.record_refused_tell(link, peer, (meter_protocol, endpoint, id), rejection, trace);
                 }
             }
-            _ => self.answer(link, meter_protocol, id, core.as_deref(), admitted),
+            _ => match core {
+                InboundCore::Pooled(slot) => {
+                    if let Err(rejection) = admitted {
+                        self.counters.refuse(rejection);
+                    }
+                    let slab = link.reply_slab();
+                    slab.slot(slot).settle(link, admitted);
+                    slab.release_ref(link, slot);
+                }
+                InboundCore::Heap(c) => self.answer(link, meter_protocol, id, Some(&c), admitted),
+                InboundCore::None => self.answer(link, meter_protocol, id, None, admitted),
+            },
         }
     }
 
@@ -2432,7 +2913,7 @@ impl Engine {
         link: &Arc<Link>,
         protocol: u64,
         id: u64,
-        core: Option<Arc<ReplyCore>>,
+        core: Option<WaitReplyCore>,
         deadline: Option<Instant>,
         wait: Scoped<Waiting>,
     ) {
@@ -2460,7 +2941,17 @@ impl Engine {
             };
             // A send's slot is free before its answer can reach the caller; a request's frees in `finish`.
             drop(permit);
-            engine.answer(&link, protocol, id, core.as_deref(), admitted);
+            match core {
+                Some(WaitReplyCore::Pooled(guard)) => {
+                    if let Err(rejection) = admitted {
+                        engine.counters.refuse(rejection);
+                    }
+                    guard.link.reply_slab().slot(guard.slot).settle(&guard.link, admitted);
+                    drop(guard);
+                }
+                Some(WaitReplyCore::Heap(c)) => engine.answer(&link, protocol, id, Some(&c), admitted),
+                None => engine.answer(&link, protocol, id, None, admitted),
+            }
         });
     }
 
@@ -2481,30 +2972,44 @@ impl Engine {
             self.meters.open(sender, &self.membership),
             self.replies.clone(),
             self.tokio.clone(),
-            self.cfg.transport.write_timeout,
+            (self.cfg.transport.write_timeout, self.epoch),
         )
     }
 
     async fn serve(self: &Arc<Self>, link: &Arc<Link>, mut receiver: Receiver) -> Error {
         let mut cache: Option<Box<InboundCache>> = None;
+        let mut batch: Vec<Frame> = Vec::with_capacity(64);
+        let mut rx_acc = RxMeterAcc::default();
+        let mut reply_free: Vec<u32> = Vec::new();
         let error = loop {
-            let frame = match receiver.recv().await {
-                Ok(frame) => frame.into_frame(),
-                Err(error) => break error,
-            };
-            let flags = frame.kind & (TRACED | DEADLINE | PARTS | BODY);
-            match frame.kind & !flags {
-                REQUEST => self.inbound(link, frame, &mut cache),
-                TELL | SEND if flags & (PARTS | BODY) == 0 => self.inbound(link, frame, &mut cache),
-                PART if flags == BODY => link.part(frame),
-                END if flags == BODY => link.body_end(frame),
-                CREDIT if flags == BODY => link.credit(frame),
-                _ if flags != 0 => link.sender.close(),
-                REPLY | END => link.complete(frame),
-                PART => link.part(frame),
-                CREDIT => link.credit(frame),
-                _ => link.sender.close(),
+            batch.clear();
+            if let Err(error) = receiver.recv_batch(&mut batch, 256).await {
+                break error;
             }
+            let mut inbound_count = 0u64;
+            for frame in batch.drain(..) {
+                let flags = frame.kind & (TRACED | DEADLINE | PARTS | BODY);
+                match frame.kind & !flags {
+                    REQUEST => {
+                        inbound_count += 1;
+                        self.inbound(link, frame, &mut cache, &mut rx_acc, &mut reply_free);
+                    }
+                    TELL | SEND if flags & (PARTS | BODY) == 0 => {
+                        inbound_count += 1;
+                        self.inbound(link, frame, &mut cache, &mut rx_acc, &mut reply_free);
+                    }
+                    PART if flags == BODY => link.part(frame),
+                    END if flags == BODY => link.body_end(frame),
+                    CREDIT if flags == BODY => link.credit(frame),
+                    _ if flags != 0 => link.sender.close(),
+                    REPLY | END => link.complete(frame, &mut rx_acc),
+                    PART => link.part(frame),
+                    CREDIT => link.credit(frame),
+                    _ => link.sender.close(),
+                }
+            }
+            self.counters.add_inbound(inbound_count);
+            rx_acc.flush(&link.meters);
         };
         // Callers hear in deterministic call order.
         if let Some(pending) = link.pending.get() {
@@ -3501,17 +4006,23 @@ impl Engine {
     #[inline]
     fn record_call_result<T>(&self, res: &Result<T, CallError>) {
         match res {
-            Ok(_) => self.counters.succeeded.fetch_add(1, Relaxed),
+            Ok(_) => self.counters.inc_succeeded(),
             Err(CallError::Rejected(rejection)) => {
                 if *rejection == Rejection::UnknownActor {
                     self.stale_routes.fetch_add(1, Relaxed);
                 }
-                self.counters.rejected.fetch_add(1, Relaxed)
+                self.counters.rejected.fetch_add(1, Relaxed);
             }
-            Err(CallError::Timeout) => self.counters.timed_out.fetch_add(1, Relaxed),
-            Err(CallError::OutcomeUnknown) => self.counters.unknown.fetch_add(1, Relaxed),
-            Err(_) => self.counters.failed.fetch_add(1, Relaxed),
-        };
+            Err(CallError::Timeout) => {
+                self.counters.timed_out.fetch_add(1, Relaxed);
+            }
+            Err(CallError::OutcomeUnknown) => {
+                self.counters.unknown.fetch_add(1, Relaxed);
+            }
+            Err(_) => {
+                self.counters.failed.fetch_add(1, Relaxed);
+            }
+        }
     }
 
     #[cold]
@@ -3544,7 +4055,7 @@ impl Engine {
             return Err(CallError::Closed);
         }
         let waker = std::future::poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-        self.counters.calls.fetch_add(1, Relaxed);
+        self.counters.inc_calls();
         let now = Instant::now();
         let parent = TraceContext::current();
         let (span, here) = match parent {
@@ -3671,7 +4182,7 @@ impl Engine {
         if self.is_closed() {
             return Err(CallError::Closed);
         }
-        self.counters.calls.fetch_add(1, Relaxed);
+        self.counters.inc_calls();
         struct Guard<'a> {
             engine: &'a Engine,
             ended: bool,
@@ -3730,18 +4241,18 @@ impl Engine {
         }
         if local {
             if target.incarnation != self.local.identity.incarnation {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(CallError::StaleNode);
                 self.record_call_result(&res);
                 return TryTellFast::Done(res);
             }
             let Some(_permit) = self.pending.acquire_guard() else {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(CallError::Busy);
                 self.record_call_result(&res);
                 return TryTellFast::Done(res);
             };
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let to = (target.endpoint, target.protocol, target.schema);
             match self.dispatch(TELL, &self.local, to, body, None) {
                 Ok(None) => {
@@ -3760,13 +4271,13 @@ impl Engine {
             return TryTellFast::NeedAsync(body);
         };
         let Some(_permit) = self.pending.acquire_guard() else {
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let res = Err(CallError::Busy);
             self.record_call_result(&res);
             return TryTellFast::Done(res);
         };
         if let Err(e) = Self::check_link(&link, target) {
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let res = Err(e);
             self.record_call_result(&res);
             return TryTellFast::Done(res);
@@ -3786,13 +4297,13 @@ impl Engine {
         };
         match link.meters.try_submit(target.protocol, &link.sender, frame) {
             Ok(()) => {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 self.record_call_result(&Ok(()));
                 TryTellFast::Done(Ok(()))
             }
             Err(e) if e.reason == SubmitReason::Full => TryTellFast::NeedAsync(e.frame.payload),
             Err(e) => {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(self.not_sent(target, e.reason));
                 self.record_call_result(&res);
                 TryTellFast::Done(res)
@@ -3819,13 +4330,13 @@ impl Engine {
         }
         if local {
             if target.incarnation != self.local.identity.incarnation {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(CallError::StaleNode);
                 self.record_call_result(&res);
                 return StartRequestFast::Done(res);
             }
             let Some(permit) = self.pending.acquire_guard() else {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(CallError::Busy);
                 self.record_call_result(&res);
                 return StartRequestFast::Done(res);
@@ -3836,7 +4347,7 @@ impl Engine {
             match self.dispatch(REQUEST, &self.local, to, body, Some(&core)) {
                 Ok(None) => {
                     core.settle(Ok(()));
-                    self.counters.calls.fetch_add(1, Relaxed);
+                    self.counters.inc_calls();
                     return StartRequestFast::InFlight(FastRequest {
                         engine: self,
                         _permit: permit,
@@ -3845,7 +4356,7 @@ impl Engine {
                     });
                 }
                 Ok(Some(wait)) => {
-                    self.counters.calls.fetch_add(1, Relaxed);
+                    self.counters.inc_calls();
                     return StartRequestFast::InFlight(FastRequest {
                         engine: self,
                         _permit: permit,
@@ -3855,7 +4366,7 @@ impl Engine {
                 }
                 Err(r) => {
                     core.settle(Err(r));
-                    self.counters.calls.fetch_add(1, Relaxed);
+                    self.counters.inc_calls();
                     let res = Err(CallError::Rejected(r));
                     self.record_call_result(&res);
                     return StartRequestFast::Done(res);
@@ -3866,13 +4377,13 @@ impl Engine {
             return StartRequestFast::NeedAsync(body);
         };
         let Some(permit) = self.pending.acquire_guard() else {
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let res = Err(CallError::Busy);
             self.record_call_result(&res);
             return StartRequestFast::Done(res);
         };
         if let Err(e) = Self::check_link(&link, target) {
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let res = Err(e);
             self.record_call_result(&res);
             return StartRequestFast::Done(res);
@@ -3882,7 +4393,7 @@ impl Engine {
         let Some((slot_idx, id)) =
             link.pending_table().arm_with_waker(seq, target.protocol, deadline_ns, waker.clone())
         else {
-            self.counters.calls.fetch_add(1, Relaxed);
+            self.counters.inc_calls();
             let res = Err(CallError::Busy);
             self.record_call_result(&res);
             return StartRequestFast::Done(res);
@@ -3906,7 +4417,7 @@ impl Engine {
         let slot_guard = RemoteSlotGuard { link, slot_idx, id, started, done: false, waker_fresh: true };
         match slot_guard.link.meters.try_submit(target.protocol, &slot_guard.link.sender, frame) {
             Ok(()) => {
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 self.arm_deadline(deadline_ns);
                 StartRequestFast::InFlight(FastRequest {
                     engine: self,
@@ -3921,7 +4432,7 @@ impl Engine {
             }
             Err(e) => {
                 drop(slot_guard);
-                self.counters.calls.fetch_add(1, Relaxed);
+                self.counters.inc_calls();
                 let res = Err(self.not_sent(target, e.reason));
                 self.record_call_result(&res);
                 StartRequestFast::Done(res)
@@ -4179,14 +4690,14 @@ impl Engine {
             if merged.count == 0 { HistogramSnapshot::default() } else { HistogramSnapshot::from(&merged) }
         };
         EngineStats {
-            calls: c.calls.load(Relaxed),
-            succeeded: c.succeeded.load(Relaxed),
+            calls: c.calls(),
+            succeeded: c.succeeded(),
             rejected: c.rejected.load(Relaxed),
             timed_out: c.timed_out.load(Relaxed),
             unknown_outcomes: c.unknown.load(Relaxed),
             failed: c.failed.load(Relaxed),
             abandoned: c.abandoned.load(Relaxed),
-            inbound_calls: c.inbound.load(Relaxed),
+            inbound_calls: c.inbound(),
             inbound_rejected: std::array::from_fn(|i| c.inbound_rejected[i].load(Relaxed)),
             inbound_expired: c.inbound_expired.load(Relaxed),
             request_rtt,
