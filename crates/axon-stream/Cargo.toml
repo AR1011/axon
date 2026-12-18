@@ -41,6 +41,10 @@ required-features = ["cluster"]
 name = "relay_wan"
 required-features = ["cluster"]
 
+[[example]]
+name = "push_fanout"
+required-features = ["cluster"]
+
 [[test]]
 name = "gateway"
 required-features = ["cluster"]
