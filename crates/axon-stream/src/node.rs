@@ -595,6 +595,29 @@ impl Inner {
             self.writes.notify_one();
         }
         if !wakes.is_empty() {
+            let mut missing_pumps: Vec<(Arc<str>, Lane)> = Vec::new();
+            let mut any_peers = false;
+            for wake in &wakes {
+                if matches!(wake, Wake::Peer(_, _)) {
+                    any_peers = true;
+                    break;
+                }
+            }
+            if any_peers {
+                let pumps = self.pumps.lock();
+                for wake in &wakes {
+                    if let Wake::Peer(node, lane) = wake {
+                        if let Some(notify) = pumps.get(&(node.clone(), *lane)) {
+                            notify.notify_one();
+                        } else {
+                            missing_pumps.push((node.clone(), *lane));
+                        }
+                    }
+                }
+            }
+            for (node, lane) in missing_pumps {
+                self.pump(node, lane);
+            }
             for wake in wakes {
                 match wake {
                     Wake::Reconcile => self.kick.notify_one(),
@@ -603,8 +626,7 @@ impl Inner {
                             waker.wake();
                         }
                     }
-                    Wake::Local(_) => {}
-                    Wake::Peer(node, lane) => self.pump(node, lane),
+                    Wake::Local(_) | Wake::Peer(_, _) => {}
                 }
             }
         }
@@ -666,11 +688,14 @@ impl Inner {
             if retry.is_none_or(|at| at <= Instant::now()) {
                 retry = None;
                 let rtt = self.cluster.round_trip(node);
-                while let Some((peer, id, body)) = self.with(|core| {
+                while let Some((peer, id, push, wire_len)) = self.with(|core| {
                     let peer = core.downstream_peer(node, lane)?.clone();
-                    let (id, body) = core.next_push(node, lane, Instant::now().into_std(), rtt)?;
-                    Some((peer, id, body))
+                    let (id, push, wire_len) = core.next_push_plan(node, lane, Instant::now().into_std(), rtt)?;
+                    Some((peer, id, push, wire_len))
                 }) {
+                    // Encode outside `self.core.lock()` so multi-follower fan-out serializes in parallel.
+                    let body = wire::encode_push_with_len(id.channel, id.seq, &push, wire_len);
+                    drop(push);
                     // Sent to the boot that asked: a push built from its interests would skip records for the next one.
                     match self
                         .cluster

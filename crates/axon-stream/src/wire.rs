@@ -621,7 +621,7 @@ pub fn item_len(key: &StreamKey, bytes: usize, records: usize) -> usize {
     ITEM_FIXED + key.namespace().len() + key.name().len() + bytes + 4 * records
 }
 
-fn exact_push_len(push: &Push) -> usize {
+pub(crate) fn exact_push_len(push: &Push) -> usize {
     let mut total = PUSH_HEADER;
     for (key, _, item) in &push.items {
         total += key_wire_len(key) + 5;
@@ -670,7 +670,12 @@ pub fn decode_advert(body: &mut Bytes) -> Option<(StreamKey, u64, Arc<str>)> {
 
 /// Push `seq` of `channel`, both numbered from 1.
 pub fn encode_push(channel: u64, seq: u64, push: &Push) -> Bytes {
-    let mut out = Vec::with_capacity(exact_push_len(push));
+    encode_push_with_len(channel, seq, push, exact_push_len(push))
+}
+
+#[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+pub(crate) fn encode_push_with_len(channel: u64, seq: u64, push: &Push, exact_len: usize) -> Bytes {
+    let mut out = Vec::with_capacity(exact_len);
     out.push(PUSH);
     put_u64(&mut out, channel);
     put_u64(&mut out, seq);

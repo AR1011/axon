@@ -1241,6 +1241,8 @@ struct Channel {
     /// it is in flight waits for an answer and goes in one push, not a call for each publish, unless a reset or an end
     /// comes.
     drained: Option<u64>,
+    /// True once a `Wake::Peer` was emitted for this channel and not yet drained to `None`.
+    peer_woken: bool,
 }
 
 impl Channel {
@@ -1252,7 +1254,7 @@ impl Channel {
 
     /// Bytes and pushes in flight past the first, which the node-wide cap counts.
     fn past_first(&self) -> (usize, usize) {
-        let first = self.unacked.front().map_or(0, |push| push.bytes.len());
+        let first = self.unacked.front().map_or(0, |push| push.wire_len);
         (self.inflight - first, self.unacked.len().saturating_sub(1))
     }
 
@@ -1293,9 +1295,8 @@ impl Channel {
 
 /// A push sent and not yet acknowledged: sent again, byte for byte, until it is.
 struct Unacked {
-    bytes: Bytes,
-    /// Each item's key and epoch, for an `unwanted` answer.
-    items: Vec<(StreamKey, u32)>,
+    push: Arc<Push>,
+    wire_len: usize,
     /// What it took of each branch, by subscription id.
     charges: Vec<(u64, QueueUsage)>,
     sent_at: Instant,
@@ -1706,11 +1707,21 @@ impl<A: Authorizer> RelayCore<A> {
         }
         let Some(fed) = self.fed.get(key) else { return };
         let lane = fed.lane;
+        let terminals = self.hub.terminals();
+        let no_delay_rtt = self.cfg.no_delay_rtt;
         for (node, id) in fed.iter() {
             if let Some(channel) = self.downstream.get_mut_arc(node).and_then(|d| d.lane(lane)) {
                 channel.ready.insert(*id);
+                let nagle_blocked = !channel.unacked.is_empty()
+                    && channel.drained == Some(terminals)
+                    && !channel.rtt.zip(no_delay_rtt).is_some_and(|(rtt, at)| rtt >= at);
+                if !nagle_blocked && !channel.peer_woken {
+                    channel.peer_woken = true;
+                    self.wakes.peer(node, lane);
+                }
+            } else {
+                self.wakes.peer(node, lane);
             }
-            self.wakes.peer(node, lane);
         }
     }
 
@@ -3265,6 +3276,20 @@ impl<A: Authorizer> RelayCore<A> {
         now: Instant,
         rtt: Option<Duration>,
     ) -> Option<(PushId, Bytes)> {
+        let (id, push, wire_len) = self.next_push_plan(node, lane, now, rtt)?;
+        Some((id, wire::encode_push_with_len(id.channel, id.seq, &push, wire_len)))
+    }
+
+    /// Builds the next push plan without serializing its payload so callers can run `wire::encode_push`
+    /// outside the core lock across downstream peers in parallel.
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+    pub(crate) fn next_push_plan(
+        &mut self,
+        node: &str,
+        lane: Lane,
+        now: Instant,
+        rtt: Option<Duration>,
+    ) -> Option<(PushId, Arc<Push>, usize)> {
         let entry = self.downstream.get_mut(node)?.lane(lane)?;
         entry.rtt = rtt;
         if let Some(push) = entry.unacked.get_mut(entry.sent) {
@@ -3275,7 +3300,7 @@ impl<A: Authorizer> RelayCore<A> {
                 self.stats.push_resent += 1;
             }
             let id = PushId { channel: entry.channel, seq: entry.acked + entry.sent as u64, round: entry.round };
-            return Some((id, push.bytes.clone()));
+            return Some((id, push.push.clone(), push.wire_len));
         }
         // The first push in flight always goes, so a channel is never slower than one push per round trip. Another
         // goes while at least half a push fits the window and the node-wide cap, and the last one was not `drained`
@@ -3291,10 +3316,14 @@ impl<A: Authorizer> RelayCore<A> {
                 || entry.unacked.len() >= MAX_PUSHES_IN_FLIGHT
                 || budget < least
             {
+                entry.peer_woken = false;
                 return None;
             }
             let (room, slots) = self.cap_room(node, lane);
             if slots == 0 || room < least {
+                if let Some(ch) = self.downstream.get_mut(node).and_then(|d| d.lane(lane)) {
+                    ch.peer_woken = false;
+                }
                 // Once a wait: a channel asked again before the cap frees room still waits the same wait.
                 let peer_node = self.downstream.get(node).expect("looked up above").peer.node.clone();
                 if self.capped.insert((peer_node, lane)) {
@@ -3333,6 +3362,98 @@ impl<A: Authorizer> RelayCore<A> {
         let mut charges: Vec<(u64, QueueUsage)> = Vec::with_capacity(init_cap);
         let mut charge_idx: Option<HashMap<u64, usize, IdHash>> = None;
         let mut pass_num = 0usize;
+        if entry.ready.len() == 1 && push.items.len() < cfg.max_push_items {
+            scratch_pass.clear();
+            entry.ready.collect_from(entry.resume, 1, scratch_pass);
+            if let Some(&id) = scratch_pass.first() {
+                entry.resume = id + 1;
+                if let Some(probe0) = hub.probe_branch(id) {
+                    let key = probe0.key.clone();
+                    let bare = wire::item_len(&key, 0, 0);
+                    let epoch = entry.branches.get(&id).copied().unwrap_or(0);
+                    let mut total_charge = QueueUsage::default();
+                    let mut took = 0usize;
+                    while push.items.len() < cfg.max_push_items {
+                        let Some(probe) = hub.probe_branch(id) else {
+                            entry.ready.remove(id);
+                            break;
+                        };
+                        let Some(room) = budget.checked_sub(encoded + bare) else {
+                            stopped.get_or_insert(id);
+                            break;
+                        };
+                        if !probe.ended && !entry.unacked.is_empty() && half(&key, probe.inflight) {
+                            entry.ready.remove(id);
+                            break;
+                        }
+                        let mut next_size = probe.next_size;
+                        if probe.reads_history && !probe.pollable {
+                            let max_records = (cfg.hub.max_batch_records - took).min(room / 8);
+                            if max_records == 0 {
+                                stopped.get_or_insert(id);
+                                break;
+                            }
+                            let _ =
+                                hub.drive_recovery(id, ReadBounds { max_records, max_bytes: room - 4 * max_records });
+                            next_size = hub.next_size(id);
+                        }
+                        let Some((mut size, records)) = next_size else {
+                            if !hub.reads_history(id) {
+                                entry.ready.remove(id);
+                            }
+                            break;
+                        };
+                        if records == 0 && wire::PUSH_HEADER + bare + size > cfg.max_push_bytes {
+                            hub.end(id, EndReason::SlowConsumer);
+                            size = 0;
+                        }
+                        if size + 4 * records > room || took + records > cfg.hub.max_batch_records {
+                            stopped.get_or_insert(id);
+                            break;
+                        }
+                        let Some((event, charge, more)) = hub.poll_charged_more(id) else { break };
+                        if !more {
+                            entry.ready.remove(id);
+                        }
+                        let item = match event {
+                            StreamEvent::Ready { start: Some(start) } => Item::Ready(start),
+                            StreamEvent::Batch(batch) => Item::Batch(batch),
+                            StreamEvent::CaughtUp { .. } => Item::CaughtUp,
+                            StreamEvent::ResetRequired(reason) => Item::Reset(reason),
+                            StreamEvent::End(reason) => Item::End(reason),
+                            StreamEvent::Snapshot(snapshot) => Item::Snapshot(snapshot),
+                            _ => {
+                                if charge != QueueUsage::default() && hub.discharge(id, charge) {
+                                    entry.ready.insert(id);
+                                }
+                                if !more {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        total_charge.add(charge);
+                        took += charge.records;
+                        encoded += bare + size + 4 * records;
+                        bytes += size;
+                        records_out += records;
+                        if matches!(item, Item::Reset(_) | Item::End(_)) {
+                            done.push(key.clone());
+                        }
+                        push.items.push((key.clone(), epoch, item));
+                        if !more {
+                            break;
+                        }
+                    }
+                    if total_charge != QueueUsage::default() {
+                        charges.push((id, total_charge));
+                    }
+                } else {
+                    entry.ready.remove(id);
+                }
+            }
+            idle = entry.ready.len();
+        }
         while push.items.len() < cfg.max_push_items && idle < entry.ready.len() {
             let room = cfg.max_push_items - push.items.len();
             scratch_pass.clear();
@@ -3450,6 +3571,7 @@ impl<A: Authorizer> RelayCore<A> {
             entry.resume = id;
         }
         if push.items.is_empty() {
+            entry.peer_woken = false;
             return None;
         }
         // Under half a push, and nothing left out for room: a branch reading back from its ring has more each pass.
@@ -3461,17 +3583,17 @@ impl<A: Authorizer> RelayCore<A> {
         entry.pushed_bytes += bytes as u64;
         entry.pushed_records += records_out as u64;
         let seq = entry.acked + entry.unacked.len() as u64 + 1;
-        let body = wire::encode_push(entry.channel, seq, &push);
-        let items = push.items.into_iter().map(|(key, epoch, _)| (key, epoch)).collect();
+        let wire_len = wire::exact_push_len(&push);
+        let push = Arc::new(push);
         let (sent_at, delivered) = (now, entry.delivered);
-        entry.unacked.push_back(Unacked { bytes: body.clone(), items, charges, sent_at, delivered, unsent: false });
-        (entry.inflight, entry.sent) = (entry.inflight + body.len(), entry.sent + 1);
+        entry.unacked.push_back(Unacked { push: push.clone(), wire_len, charges, sent_at, delivered, unsent: false });
+        (entry.inflight, entry.sent) = (entry.inflight + wire_len, entry.sent + 1);
         entry.waiting.get_or_insert(now);
         let id = PushId { channel: entry.channel, seq, round: entry.round };
         for key in done {
             self.drop_branch(node, &key);
         }
-        Some((id, body))
+        Some((id, push, wire_len))
     }
 
     /// Every channel, with its child and lane.
@@ -3555,9 +3677,10 @@ impl<A: Authorizer> RelayCore<A> {
         let answered = id.seq.checked_sub(entry.acked + 1).and_then(|i| entry.unacked.get(i as usize));
         let sample = answered.map(|push| (push.sent_at, push.delivered)).filter(|_| id.round == entry.round);
         let dropped: Vec<(StreamKey, u32)> = match (answered, &unwanted) {
-            (Some(push), Some(unwanted)) if !unwanted.is_empty() => {
-                unwanted.iter().filter_map(|i| push.items.get(*i as usize).cloned()).collect()
-            }
+            (Some(push), Some(unwanted)) if !unwanted.is_empty() => unwanted
+                .iter()
+                .filter_map(|i| push.push.items.get(*i as usize).map(|(k, e, _)| (k.clone(), *e)))
+                .collect(),
             _ => Vec::new(),
         };
         let popped = entry.acked < applied;
@@ -3566,8 +3689,8 @@ impl<A: Authorizer> RelayCore<A> {
             && let Some(push) = entry.unacked.pop_front()
         {
             (entry.acked, entry.sent) = (entry.acked + 1, entry.sent.saturating_sub(1));
-            entry.inflight -= push.bytes.len();
-            entry.delivered += push.bytes.len() as u64;
+            entry.inflight -= push.wire_len;
+            entry.delivered += push.wire_len as u64;
             if freed.is_empty() {
                 freed = push.charges;
             } else {
