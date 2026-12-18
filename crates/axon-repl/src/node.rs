@@ -10,27 +10,28 @@ use std::time::Duration;
 
 use axon::files::{Files, LogReader};
 use axon_cluster::{
-    Cluster, ClusterError, LeaseCasOutcome, LeaseClient, LeaseGuard, LeaseSnapshot, OwnershipError, Rejection, Reply,
+    Cluster, ClusterError, LeaseCasOutcome, LeaseClient, LeaseGuard, LeaseSnapshot, OwnershipError, Rejection,
+    RemoteRef, Reply,
 };
 use axon_net::Lane;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::config::{CommitReceipt, ReplConfig, ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
 use crate::core::Core;
 use crate::election::Stage1Outcome;
-use crate::rpc::{PrimaryPublication, lease_key, peer_endpoint_name};
+use crate::rpc::{PeerWireProtocol, PrimaryPublication, lease_key, peer_endpoint_name};
 use crate::storage::{WalEntries, WalHandle, WalNotify, WalSyncFuture, open_wal};
 use crate::wire::{
     ENTRY_BODY_HEADER, EntryKind, LogEntry, PeerRequest, PeerResponse, REPL_PROTOCOL, REPL_SCHEMA, decode_request,
     decode_voter_config,
 };
 
-const CMD_CHANNEL_CAP: usize = 512;
-const EVENT_CHANNEL_CAP: usize = 1024;
-const MAX_PROPOSE_BATCH: usize = 64;
-const MAX_EVENT_DRAIN: usize = 64;
+const CMD_CHANNEL_CAP: usize = 4096;
+const EVENT_CHANNEL_CAP: usize = 2048;
+const MAX_PROPOSE_BATCH: usize = 256;
+const MAX_EVENT_DRAIN: usize = 256;
 const MAX_ENTRIES_PER_BATCH: usize = 512;
 const COLD_WAL_ENTRIES_PER_BATCH: usize = 128;
 const ENTRY_RING_MAX_BYTES: usize = 8 << 20;
@@ -134,10 +135,13 @@ struct PendingReplace {
     reply: oneshot::Sender<Result<(), ReplError>>,
 }
 
+type PeerRpcOutcome = (Option<RemoteRef<PeerWireProtocol>>, Result<PeerResponse, ClusterError>);
+
 struct PendingPeerRpc {
     peer_id: u32,
+    peer_name: Arc<str>,
     req_id: u64,
-    fut: Pin<Box<dyn Future<Output = Result<PeerResponse, ClusterError>> + Send>>,
+    fut: Pin<Box<dyn Future<Output = PeerRpcOutcome> + Send>>,
 }
 
 /// Bounded O(1)-indexed contiguous cache of recent log entries avoiding BTreeMap node allocations
@@ -396,6 +400,7 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
         max_batch_bytes,
         rpc_timeout,
         peer_names: Vec::new(),
+        peer_refs: Vec::new(),
         in_flight_rpcs: Vec::new(),
         lease_guard: None,
         primary_pub: None,
@@ -433,16 +438,15 @@ pub(crate) async fn start_node<A: ReplicatedApp>(
     })
 }
 
-async fn wait_ready_peer_rpcs(
-    rpcs: &mut Vec<PendingPeerRpc>,
-    ready: &mut Vec<(u32, u64, Result<PeerResponse, ClusterError>)>,
-) {
+type ReadyPeerRpc = (u32, Arc<str>, u64, Option<RemoteRef<PeerWireProtocol>>, Result<PeerResponse, ClusterError>);
+
+async fn wait_ready_peer_rpcs(rpcs: &mut Vec<PendingPeerRpc>, ready: &mut Vec<ReadyPeerRpc>) {
     std::future::poll_fn(|cx| {
         let mut i = 0;
         while i < rpcs.len() {
-            if let Poll::Ready(res) = rpcs[i].fut.as_mut().poll(cx) {
+            if let Poll::Ready((resolved, res)) = rpcs[i].fut.as_mut().poll(cx) {
                 let done = rpcs.swap_remove(i);
-                ready.push((done.peer_id, done.req_id, res));
+                ready.push((done.peer_id, done.peer_name, done.req_id, resolved, res));
             } else {
                 i += 1;
             }
@@ -471,6 +475,7 @@ struct Coordinator<A: ReplicatedApp> {
     max_batch_bytes: usize,
     rpc_timeout: Duration,
     peer_names: Vec<(u32, Arc<str>)>,
+    peer_refs: Vec<(u32, Arc<str>, RemoteRef<PeerWireProtocol>)>,
     in_flight_rpcs: Vec<PendingPeerRpc>,
     lease_guard: Option<Arc<LeaseGuard>>,
     primary_pub: Option<PrimaryPublication>,
@@ -577,6 +582,15 @@ impl<A: ReplicatedApp> Coordinator<A> {
             return;
         }
         let mut next_seq = applied + 1;
+        if self.entry_ring.has_range(next_seq, commit) {
+            for entry in self.entry_ring.range_iter(next_seq, commit) {
+                if entry.kind == EntryKind::Data {
+                    self.app.apply_committed(entry.epoch, entry.seq, &entry.payload);
+                }
+            }
+            self.core.set_applied_index(commit);
+            next_seq = commit + 1;
+        }
         while next_seq <= commit {
             if let Some(entry) = self.entry_ring.get(next_seq) {
                 if entry.kind == EntryKind::Data {
@@ -688,7 +702,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
         let mut heartbeat_interval = tokio::time::interval(self.cfg.heartbeat);
         heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-        let mut ready_rpcs: Vec<(u32, u64, Result<PeerResponse, ClusterError>)> = Vec::with_capacity(32);
+        let mut ready_rpcs: Vec<ReadyPeerRpc> = Vec::with_capacity(32);
 
         enum LoopAction {
             LeaseLost,
@@ -851,18 +865,18 @@ impl<A: ReplicatedApp> Coordinator<A> {
         let added = *pending_count;
         *pending_count = 0;
         let entry_count = (batch_last_seq - batch_start_seq + 1) as usize;
-        let mut data = BytesMut::with_capacity(batch_wire_bytes);
-        let mut lens = Vec::with_capacity(entry_count);
-        for entry in self.entry_ring.range_iter(batch_start_seq, batch_last_seq) {
-            data.put_u64_le(entry.epoch);
-            data.put_u8(entry.kind as u8);
-            data.put_slice(&entry.payload);
-            lens.push((ENTRY_BODY_HEADER + entry.payload.len()) as u32);
-        }
         // Refused here, not by the log: no peer has the entries yet, so they can still go.
-        let enqueued = if self.wal.has_room(entry_count, data.len()) {
-            let entries = WalEntries::PreEncoded { start_seq: batch_start_seq, lens, data: data.freeze() };
-            self.wal.enqueue_notify(None, None, entries, WalNotify::Primary { epoch: batch_epoch, seq: batch_last_seq })
+        let enqueued = if self.wal.has_room(entry_count, batch_wire_bytes) {
+            let mut entries = Vec::with_capacity(entry_count);
+            for entry in self.entry_ring.range_iter(batch_start_seq, batch_last_seq) {
+                entries.push(entry.clone());
+            }
+            self.wal.enqueue_notify(
+                None,
+                None,
+                WalEntries::Entries(entries),
+                WalNotify::Primary { epoch: batch_epoch, seq: batch_last_seq },
+            )
         } else {
             Err(ReplError::Storage(format!("WAL over wal_max_bytes ({}): compact the log", self.cfg.wal_max_bytes)))
         };
@@ -1021,7 +1035,10 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
 
             drained += 1;
-            if drained >= MAX_PROPOSE_BATCH || batch_entries >= MAX_PROPOSE_BATCH {
+            if drained >= MAX_PROPOSE_BATCH
+                || batch_entries >= MAX_PROPOSE_BATCH
+                || batch_wire_bytes >= self.max_batch_bytes
+            {
                 break;
             }
             next_cmd = cmd_rx.try_recv().ok();

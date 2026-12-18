@@ -152,3 +152,56 @@ pub async fn send_raw_peer_request(
         .map_err(|_| ClusterError::Call(CallError::Timeout))??;
     decode_response(raw).ok_or_else(|| ClusterError::Call(CallError::Codec("invalid repl peer response".into())))
 }
+
+/// Raw wire protocol for peer-to-peer replication RPCs, enabling cached `RemoteRef` fast-path calls.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PeerWireProtocol;
+
+impl WireProtocol for PeerWireProtocol {
+    const ID: u64 = REPL_PROTOCOL;
+    const SCHEMA: u16 = REPL_SCHEMA;
+    const NAME: &'static str = "axon-repl-peer";
+
+    type Message = Bytes;
+    type Reply = Bytes;
+
+    #[inline]
+    fn encode(message: Bytes) -> Result<Bytes, CallError> {
+        Ok(message)
+    }
+
+    #[inline]
+    fn decode_reply(body: Bytes) -> Result<Bytes, CallError> {
+        Ok(body)
+    }
+}
+
+/// Sends a pre-encoded peer request using a cached `RemoteRef` when available, resolving and returning a fresh
+/// handle on cache miss. Uses `request_within` directly so no extra `tokio::time::timeout` timer is allocated.
+pub(crate) async fn send_peer_request_cached(
+    cluster: &Cluster,
+    peer_name: &str,
+    endpoint: &str,
+    cached: Option<RemoteRef<PeerWireProtocol>>,
+    body: Bytes,
+    timeout: Duration,
+) -> (Option<RemoteRef<PeerWireProtocol>>, Result<PeerResponse, ClusterError>) {
+    let (remote, freshly_resolved) = match cached {
+        Some(r) => (r, false),
+        None => {
+            match tokio::time::timeout(timeout, cluster.resolve_on::<PeerWireProtocol>(peer_name, endpoint)).await {
+                Ok(Ok(r)) => (r, true),
+                Ok(Err(e)) => return (None, Err(e)),
+                Err(_) => return (None, Err(ClusterError::Call(CallError::Timeout))),
+            }
+        }
+    };
+    match remote.request_within(body, timeout).await {
+        Ok(raw) => {
+            let decoded = decode_response(raw)
+                .ok_or_else(|| ClusterError::Call(CallError::Codec("invalid repl peer response".into())));
+            (freshly_resolved.then_some(remote), decoded)
+        }
+        Err(err) => (None, Err(ClusterError::Call(err))),
+    }
+}

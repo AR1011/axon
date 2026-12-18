@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::config::{ReplError, ReplRole, ReplicatedApp, Voter, VoterConfig};
 use crate::core::{AppendHandleResult, AppendRespOutcome, Claim, Follow, Heard, InstalledSnapshot, SendPlan};
 use crate::election::{Stage1Outcome, Stage1Params, Stage2Params, run_stage1, run_stage2};
-use crate::rpc::{PrimaryPublication, lease_key, send_raw_peer_request};
+use crate::rpc::{PrimaryPublication, lease_key, send_peer_request_cached, send_raw_peer_request};
 use crate::storage::{WalEntries, WalNotify};
 use crate::wire::{
     AppendReq, AppendResp, ENTRY_BODY_HEADER, InstallSnapshotReq, InstallSnapshotResp, PeerRequest, PeerResponse,
@@ -20,7 +20,7 @@ use crate::wire::{
 
 use super::{
     COLD_WAL_ENTRIES_PER_BATCH, Coordinator, FloorReply, InternalEvent, MAX_ENTRIES_PER_BATCH, MAX_EVENT_DRAIN,
-    MAX_PARKED, PendingPeerRpc, PendingReplace, PendingSwitchover, ReplaceStage, SwitchoverStage,
+    MAX_PARKED, PendingPeerRpc, PendingReplace, PendingSwitchover, ReadyPeerRpc, ReplaceStage, SwitchoverStage,
 };
 
 type SharedAppendCache = Option<(u64, u64, u64, u64, u64, u64, Bytes)>;
@@ -857,11 +857,19 @@ impl<A: ReplicatedApp> Coordinator<A> {
                                 encoded
                             }
                         };
+                        let cached_ref = self
+                            .peer_refs
+                            .iter()
+                            .find(|(id, name, _)| *id == peer_id && *name == peer_name)
+                            .map(|(_, _, r)| r.clone());
+                        let peer_name_tag = peer_name.clone();
                         self.in_flight_rpcs.push(PendingPeerRpc {
                             peer_id,
+                            peer_name: peer_name_tag,
                             req_id,
                             fut: Box::pin(async move {
-                                send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                                send_peer_request_cached(&cluster, &peer_name, &endpoint, cached_ref, body, rpc_timeout)
+                                    .await
                             }),
                         });
                     } else {
@@ -869,29 +877,35 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         let primary_id = self.cfg.node_id;
                         let primary_incarnation = self.cfg.incarnation;
                         let max_batch_bytes = self.max_batch_bytes;
+                        let peer_name_tag = peer_name.clone();
                         self.in_flight_rpcs.push(PendingPeerRpc {
                             peer_id,
+                            peer_name: peer_name_tag,
                             req_id,
                             fut: Box::pin(async move {
-                                let entries = wal
-                                    .read_entries(start_seq, end_seq, max_batch_bytes)
-                                    .await
-                                    .map_err(|_| ClusterError::Closed)?;
-                                // Compacted since it was planned: fail it, and the next plan sends a snapshot.
-                                if entries.first().is_none_or(|e| e.seq != start_seq) {
-                                    return Err(ClusterError::Closed);
+                                let res = async {
+                                    let entries = wal
+                                        .read_entries(start_seq, end_seq, max_batch_bytes)
+                                        .await
+                                        .map_err(|_| ClusterError::Closed)?;
+                                    // Compacted since it was planned: fail it, and the next plan sends a snapshot.
+                                    if entries.first().is_none_or(|e| e.seq != start_seq) {
+                                        return Err(ClusterError::Closed);
+                                    }
+                                    let req = PeerRequest::Append(AppendReq {
+                                        epoch,
+                                        primary_id,
+                                        primary_incarnation,
+                                        prev_seq,
+                                        prev_epoch,
+                                        leader_commit,
+                                        entries,
+                                    });
+                                    let body = encode_request(&req);
+                                    send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
                                 }
-                                let req = PeerRequest::Append(AppendReq {
-                                    epoch,
-                                    primary_id,
-                                    primary_incarnation,
-                                    prev_seq,
-                                    prev_epoch,
-                                    leader_commit,
-                                    entries,
-                                });
-                                let body = encode_request(&req);
-                                send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                                .await;
+                                (None, res)
                             }),
                         });
                     }
@@ -908,11 +922,19 @@ impl<A: ReplicatedApp> Coordinator<A> {
                         0,
                         std::iter::empty(),
                     );
+                    let cached_ref = self
+                        .peer_refs
+                        .iter()
+                        .find(|(id, name, _)| *id == peer_id && *name == peer_name)
+                        .map(|(_, _, r)| r.clone());
+                    let peer_name_tag = peer_name.clone();
                     self.in_flight_rpcs.push(PendingPeerRpc {
                         peer_id,
+                        peer_name: peer_name_tag,
                         req_id,
                         fut: Box::pin(async move {
-                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, rpc_timeout).await
+                            send_peer_request_cached(&cluster, &peer_name, &endpoint, cached_ref, body, rpc_timeout)
+                                .await
                         }),
                     });
                 }
@@ -927,11 +949,13 @@ impl<A: ReplicatedApp> Coordinator<A> {
                     let body = encode_request(&req);
                     // The follower answers once its application has fetched the snapshot.
                     let timeout = rpc_timeout.max(self.cfg.grace);
+                    let peer_name_tag = peer_name.clone();
                     self.in_flight_rpcs.push(PendingPeerRpc {
                         peer_id,
+                        peer_name: peer_name_tag,
                         req_id,
                         fut: Box::pin(async move {
-                            send_raw_peer_request(&cluster, &peer_name, &endpoint, body, timeout).await
+                            (None, send_raw_peer_request(&cluster, &peer_name, &endpoint, body, timeout).await)
                         }),
                     });
                     break;
@@ -940,16 +964,22 @@ impl<A: ReplicatedApp> Coordinator<A> {
         }
     }
 
-    pub(super) async fn handle_ready_peer_rpcs(
-        &mut self,
-        ready: &mut Vec<(u32, u64, Result<PeerResponse, ClusterError>)>,
-    ) {
+    pub(super) async fn handle_ready_peer_rpcs(&mut self, ready: &mut Vec<ReadyPeerRpc>) {
         let mut need_apply = false;
         let mut need_drive_all = false;
         let mut drive_peers = [0u32; 16];
         let mut drive_count = 0usize;
 
-        for (peer_id, req_id, result) in ready.drain(..) {
+        for (peer_id, peer_name, req_id, resolved_ref, result) in ready.drain(..) {
+            if let Some(remote) = resolved_ref {
+                if let Some(slot) = self.peer_refs.iter_mut().find(|(id, _, _)| *id == peer_id) {
+                    *slot = (peer_id, peer_name, remote);
+                } else {
+                    self.peer_refs.push((peer_id, peer_name, remote));
+                }
+            } else if result.is_err() {
+                self.peer_refs.retain(|(id, name, _)| !(*id == peer_id && *name == peer_name));
+            }
             match result {
                 Ok(PeerResponse::Append(resp)) => match self.core.on_append_resp(peer_id, req_id, &resp) {
                     AppendRespOutcome::StepDown { new_epoch: _, hard } => {

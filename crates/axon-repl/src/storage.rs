@@ -5,19 +5,19 @@ use std::time::Duration;
 
 use axon::files::{Address, Entry, Files, Log, LogConfig, LogReader, Lsn};
 use axon_cluster::Reply;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{ReplConfig, ReplError};
 use crate::node::InternalEvent;
 use crate::wire::{
     AppendResp, ENTRY_BODY_HEADER, HardState, LogEntry, PeerResponse, decode_entry_body, decode_hard_state,
-    encode_entry_body_into, encode_hard_state, encode_response,
+    encode_hard_state, encode_response,
 };
 
 const META_SLOT: &[u8] = b"repl:meta";
-const WAL_CHANNEL_CAP: usize = 1024;
-const WAL_BATCH_DRAIN: usize = 256;
+const WAL_CHANNEL_CAP: usize = 2048;
+const WAL_BATCH_DRAIN: usize = 512;
 const RETRY_BACKOFF: Duration = Duration::from_millis(10);
 /// A record frame's bytes besides its key and body (`axon::files` `FRAME`).
 const RECORD_FRAME: u64 = 35;
@@ -27,12 +27,6 @@ const WRITE_FRAMES: u64 = 1 << 10;
 pub(crate) enum WalEntries {
     Empty,
     Entries(Vec<LogEntry>),
-    /// Contiguous pre-encoded WAL record bodies packed in a single buffer, avoiding per-entry payload clones.
-    PreEncoded {
-        start_seq: u64,
-        lens: Vec<u32>,
-        data: Bytes,
-    },
 }
 
 pub(crate) enum WalNotify {
@@ -183,7 +177,6 @@ impl WalHandle {
                 WalEntries::Entries(entries) => {
                     self.record_bytes(entries.len(), entries.iter().map(|e| ENTRY_BODY_HEADER + e.payload.len()).sum())
                 }
-                WalEntries::PreEncoded { lens, data, .. } => self.record_bytes(lens.len(), data.len()),
             };
         self.shared.queued.fetch_add(charge, Ordering::AcqRel);
         self.tx.try_send(WalWriteReq { meta, truncate_after, floor: None, entries, notify, charge }).map_err(|err| {
@@ -360,7 +353,6 @@ async fn send_event(evt_tx: &mpsc::Sender<InternalEvent>, ev: InternalEvent) {
 fn apply_req(
     log: &mut Log,
     group_key: &[u8],
-    wal_buf: &mut BytesMut,
     pending: &mut VecDeque<(Lsn, WalNotify)>,
     shared: &WalShared,
     refused: &mut Option<String>,
@@ -369,7 +361,7 @@ fn apply_req(
     let records = req.truncate_after.is_some() || req.floor.is_some() || !matches!(req.entries, WalEntries::Empty);
     let result = match refused {
         Some(err) => Err(err.clone()),
-        None => push_req(log, group_key, wal_buf, &mut req),
+        None => push_req(log, group_key, &mut req),
     };
     shared.live.store(log.stats().live_bytes, Ordering::Release);
     shared.queued.fetch_sub(req.charge, Ordering::AcqRel);
@@ -395,7 +387,7 @@ fn apply_req(
 }
 
 /// Pushes a write's frames, and returns the LSN that makes them durable.
-fn push_req(log: &mut Log, group_key: &[u8], wal_buf: &mut BytesMut, req: &mut WalWriteReq) -> Result<Lsn, String> {
+fn push_req(log: &mut Log, group_key: &[u8], req: &mut WalWriteReq) -> Result<Lsn, String> {
     let mut target = log.durable();
     if let Some(hs) = req.meta {
         target = target.max(log.put_meta(META_SLOT, encode_hard_state(hs)).map_err(|e| format!("put_meta: {e}"))?);
@@ -415,22 +407,13 @@ fn push_req(log: &mut Log, group_key: &[u8], wal_buf: &mut BytesMut, req: &mut W
     match std::mem::replace(&mut req.entries, WalEntries::Empty) {
         WalEntries::Empty => {}
         WalEntries::Entries(entries) => {
+            let mut hdr = [0u8; ENTRY_BODY_HEADER];
             for entry in entries {
-                let body = encode_entry_body_into(wal_buf, entry.epoch, entry.kind, &entry.payload);
+                hdr[..8].copy_from_slice(&entry.epoch.to_le_bytes());
+                hdr[8] = entry.kind as u8;
                 let lsn = log
-                    .append_at(group_key, Address { epoch: 0, seq: entry.seq }, body)
+                    .append_at_parts(group_key, Address { epoch: 0, seq: entry.seq }, &hdr, &entry.payload)
                     .map_err(|e| format!("append_at {}: {e}", entry.seq))?;
-                target = target.max(lsn);
-            }
-        }
-        WalEntries::PreEncoded { start_seq, lens, mut data } => {
-            let count = lens.len();
-            for (i, len) in lens.into_iter().enumerate() {
-                let seq = start_seq + i as u64;
-                let body = if i + 1 == count { std::mem::take(&mut data) } else { data.split_to(len as usize) };
-                let lsn = log
-                    .append_at(group_key, Address { epoch: 0, seq }, body)
-                    .map_err(|e| format!("append_at {seq}: {e}"))?;
                 target = target.max(lsn);
             }
         }
@@ -559,7 +542,6 @@ async fn run_wal_writer(
     let mut active_write: Option<axon::files::FileFuture<()>> = None;
     let mut retry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut pending: VecDeque<(Lsn, WalNotify)> = VecDeque::with_capacity(64);
-    let mut wal_buf = BytesMut::with_capacity(64 << 10);
     let mut reply_buf: Vec<(Reply, Bytes)> = Vec::with_capacity(16);
     let mut closed = false;
     let mut refused: Option<String> = None;
@@ -587,7 +569,7 @@ async fn run_wal_writer(
                     }
                     let mut count = 0usize;
                     while count < WAL_BATCH_DRAIN && let Ok(req) = rx.try_recv() {
-                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, req);
+                        apply_req(&mut log, &group_key, &mut pending, &shared, &mut refused, req);
                         count += 1;
                     }
                     if !pending.is_empty() && pending.front().is_some_and(|&(lsn, _)| lsn <= log.durable()) {
@@ -609,10 +591,10 @@ async fn run_wal_writer(
             maybe_req = rx.recv(), if !closed => {
                 match maybe_req {
                     Some(first) => {
-                        apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, first);
+                        apply_req(&mut log, &group_key, &mut pending, &shared, &mut refused, first);
                         let mut count = 1usize;
                         while count < WAL_BATCH_DRAIN && let Ok(more) = rx.try_recv() {
-                            apply_req(&mut log, &group_key, &mut wal_buf, &mut pending, &shared, &mut refused, more);
+                            apply_req(&mut log, &group_key, &mut pending, &shared, &mut refused, more);
                             count += 1;
                         }
                         if !pending.is_empty() && pending.front().is_some_and(|&(lsn, _)| lsn <= log.durable()) {
