@@ -346,6 +346,49 @@ impl Encoder {
         s
     }
 
+    /// Returns `Ok(true)` when `frame` is valid and can be written uncompressed without copying its payload.
+    #[inline]
+    pub(crate) fn can_vectored(&self, frame: &Frame) -> Result<bool, FrameError> {
+        if !frame.fits(self.max_frame as usize) {
+            return Err(FrameError::Oversized);
+        }
+        let packed = frame.packed != Compression::None;
+        if packed && !self.accepted.contains(frame.packed) {
+            return Err(FrameError::Codec);
+        }
+        let wire_len = frame.wire_len();
+        let max_compressed = wire_len.saturating_sub(4 + self.min_savings as usize);
+        let no_compress = packed
+            || wire_len < self.threshold as usize
+            || max_compressed == 0
+            || (!frame.compress && self.codec == Compression::None)
+            || (frame.compress && self.on_request == Compression::None);
+        Ok(no_compress)
+    }
+
+    /// Appends only the frame header and inline prefix into `out`, leaving `frame.payload` for vectored I/O.
+    /// Caller must have checked `can_vectored(frame) == Ok(true)`. Returns whether the frame was pre-packed.
+    #[inline]
+    pub(crate) fn encode_header_only(&mut self, frame: &Frame, out: &mut Vec<u8>) -> bool {
+        let prefix = frame.prefix.as_slice();
+        out.reserve(HEADER_LEN + prefix.len());
+        Header {
+            encoded_len: frame.wire_len() as u32,
+            sequence: self.next_sequence(),
+            kind: frame.kind,
+            schema: frame.schema,
+            codec: frame.packed,
+            control: Control::Data,
+            protocol: frame.protocol,
+            id: frame.id,
+        }
+        .put(out);
+        if !prefix.is_empty() {
+            out.extend_from_slice(prefix);
+        }
+        frame.packed != Compression::None
+    }
+
     /// Appends one frame; `out` is untouched on error. Returns whether it was compressed.
     pub fn encode(&mut self, frame: &Frame, out: &mut Vec<u8>) -> Result<bool, FrameError> {
         let (prefix, payload) = (frame.prefix.as_slice(), &frame.payload[..]);

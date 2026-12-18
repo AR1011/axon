@@ -437,7 +437,7 @@ impl Limits {
             outbound_bytes: bytes,
             inbound_frames: 256,
             inbound_bytes: bytes,
-            write_batch_frames: 64,
+            write_batch_frames: 256,
             write_batch_bytes: 256 << 10,
         }
     }
