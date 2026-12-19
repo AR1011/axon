@@ -456,14 +456,18 @@ matters after a Control redial only.
 One task per channel, as today's pump per child (`Inner::pump` in `node.rs`). `Inner::drain` loops while the core
 holds a `Downstream` for the node:
 
-1. Unless a retry tick is pending: while `next_push(node, now, cluster.round_trip(node))` gives a push,
-   `start_request_to` it to the child's boot with no deadline, and keep the `PendingReply` with its peer and `PushId`
-   in a queue in seq order (a `VecDeque` whose front is awaited: a `FuturesOrdered` without the dependency). A
-   `StaleNode` expires the `Downstream` at once; any other error means the push never left: `push_unsent`, and the
-   next send waits a tick.
+1. Unless a retry tick is pending: while the core gives pushes, take up to 8 of them under one lock
+   (`next_push_plan(node, now, cluster.round_trip(node))`), encode each outside it, `start_request_to` it to the
+   child's boot with no deadline, and keep the `PendingReply` with its peer and `PushId` in a queue in seq order (a
+   `VecDeque` whose front is awaited: a `FuturesOrdered` without the dependency). A `StaleNode` expires the
+   `Downstream` at once; any other error means the push never left: `push_unsent` for it and for those taken after
+   it, the last first, and the next send waits a tick.
 2. Return when nothing is open and no tick is pending. Else await the first of: the front's answer, a wake from the
-   core (new items, a freed window, the `Downstream` gone), or the pending tick.
-3. Hand the answer to the core: `push_answered`, or `push_failed` for an error (a lost session) or an answer that
+   core (new items, a freed window, the `Downstream` gone), or the pending tick. New items give no wake on a channel
+   with pushes in flight that cannot send another, at 64 in flight or with under half of `max_push_bytes` of its
+   window free: the pump would find nothing to send, and the answer that frees a push wakes it.
+3. Hand the answer to the core, and with it each further answer that is there already, in order, under one lock:
+   `push_answered`, or `push_failed` for an error (a lost session) or an answer that
    does not decode (an admitted call never ends `StaleNode`, nor `Timeout`). A failure, or a `Skipped { applied }`
    below its seq, of a push of the last round sent sets the tick (the first one set stands, so the failures of a
    window that went back do not push it later, and those of an older round, which the core does not go back for, do

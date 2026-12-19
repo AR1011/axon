@@ -794,6 +794,35 @@ fn pushes_past_no_delay_rtt_stop_at_the_most_pushes_and_bytes_a_channel_holds_in
     assert!(channel.inflight <= channel.window, "{} bytes in flight", channel.inflight);
 }
 
+/// A publish for a channel that cannot push, at its most pushes or bytes in flight, wakes no pump: the pump would
+/// find nothing to send. The answer that frees a push wakes it. Without that wake the records that waited are
+/// never sent.
+#[test]
+fn a_channel_full_in_flight_is_woken_by_the_answer_that_frees_a_push_and_not_by_a_publish() {
+    let (c, now) = (PeerId::new("c", 1), Instant::now());
+    let wake = Wake::Peer("c".into(), Lane::Live);
+    // The most pushes in flight, of one byte each, and then the most bytes: eight 12 KiB pushes in a 128 KiB window.
+    for (cfg, record, full) in [(CoreConfig::default(), 1, MAX_PUSHES_IN_FLIGHT), (scaled(), 12 << 10, 8)] {
+        let (mut origin, _, _) = without_delay(cfg, now);
+        let record = Bytes::from(vec![7u8; record]);
+        let mut pushes = Vec::new();
+        for _ in 0..full {
+            origin.publish(&key(0), vec![record.clone()]).expect("publishes");
+            pushes.push(origin.next_push("c", Lane::Live, now, Some(FAR)).expect("a push for each record").0);
+        }
+        assert!(origin.next_push("c", Lane::Live, now, Some(FAR)).is_none(), "the pump has asked until there is none");
+        origin.take_wakes();
+
+        origin.publish(&key(0), vec![record.clone()]).expect("publishes");
+        assert!(!origin.take_wakes().contains(&wake), "a wake for a channel with no room, at {full} in flight");
+        origin.push_answered(&c, Lane::Live, pushes[0], applied(pushes[0].seq), now);
+        assert!(origin.take_wakes().contains(&wake), "no wake when a push was freed, at {full} in flight");
+        let (_, body) = origin.next_push("c", Lane::Live, now, Some(FAR)).expect("the record that waited");
+        let (_, _, push) = wire::decode_push(&mut body.slice(1..)).expect("a push decodes");
+        assert_eq!(push.items.len(), 1);
+    }
+}
+
 #[test]
 fn pushes_past_no_delay_rtt_go_again_in_order_after_a_lost_answer() {
     let (c, now) = (PeerId::new("c", 1), Instant::now());

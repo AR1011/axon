@@ -701,24 +701,17 @@ impl ReplySlot {
 type ReplyChunk = OnceLock<Box<[ReplySlot]>>;
 
 #[repr(align(64))]
-struct AlignedReturned(Mutex<Vec<u32>>);
-
-#[repr(align(64))]
 struct AlignedNextId(AtomicU64);
 
 struct ReplySlab {
     chunks: [ReplyChunk; NUM_OV_CHUNKS],
-    returned: AlignedReturned,
+    returned: FreeShard,
     grow: Mutex<usize>,
 }
 
 impl ReplySlab {
     fn new() -> Self {
-        Self {
-            chunks: std::array::from_fn(|_| OnceLock::new()),
-            returned: AlignedReturned(Mutex::new(Vec::new())),
-            grow: Mutex::new(0),
-        }
+        Self { chunks: std::array::from_fn(|_| OnceLock::new()), returned: FreeShard::default(), grow: Mutex::new(0) }
     }
 
     #[inline]
@@ -738,7 +731,7 @@ impl ReplySlab {
     #[cold]
     fn alloc_slow(&self, local_free: &mut Vec<u32>) -> Option<u32> {
         {
-            let mut ret = self.returned.0.lock();
+            let mut ret = self.returned.free.lock();
             if !ret.is_empty() {
                 std::mem::swap(local_free, &mut *ret);
             }
@@ -768,7 +761,7 @@ impl ReplySlab {
         let slot = self.slot(idx);
         if slot.refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             slot.release_permit(link);
-            self.returned.0.lock().push(idx);
+            self.returned.free.lock().push(idx);
         }
     }
 }

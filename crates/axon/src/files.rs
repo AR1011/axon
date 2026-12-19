@@ -463,7 +463,8 @@ impl Files for MemoryFiles {
 /// The first list or write locks the directory (its file `.lock`) until this is dropped and every write it started has
 /// landed: another `OsFiles` on the directory, in this process or another, fails meanwhile with `ResourceBusy`, and a
 /// store starting on it with that error. A `Replace` writes `.replacing.<name>`, syncs it and renames it over the file;
-/// `list` never shows one, and the first lock removes what a crash left of one.
+/// `list` never shows one, and the first lock removes what a crash left of one. The same holds for `.spare.<n>`, the
+/// zero-filled file kept ready on unix to become the next preallocated log segment.
 #[cfg(feature = "system")]
 pub struct OsFiles(Arc<Dir>);
 
@@ -792,9 +793,8 @@ const REPLACING: &str = ".replacing.";
 #[cfg(feature = "system")]
 const SPARE: &str = ".spare.";
 
-#[cfg(all(feature = "system", unix))]
-static NEXT_SPARE_DIR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
+/// The least new file that is made of the spare, and the least zeros at its end. Above a log's default `fill_ahead`
+/// of 256 KiB: a segment filled ahead a little at a time ends in too few zeros, and is written as it is.
 #[cfg(all(feature = "system", unix))]
 const SPARE_MIN_FILE_BYTES: usize = 1 << 20;
 #[cfg(all(feature = "system", unix))]
@@ -813,24 +813,31 @@ fn non_zero_prefix_len(bytes: &[u8]) -> usize {
     end
 }
 
+/// Where the build of a directory's next spare is.
+#[cfg(all(feature = "system", unix))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpareBuild {
+    Idle,
+    /// On its way to the blocking pool. It has not touched the directory, and will not once the pool is closed.
+    Queued,
+    Running,
+}
+
 #[cfg(all(feature = "system", unix))]
 struct SpareState {
     ready: Option<(std::path::PathBuf, u64, std::fs::File)>,
-    building: bool,
+    build: SpareBuild,
     seq: u64,
+    closed: bool,
 }
 
-/// Background pre-zeroed spare file cache for one [`OsFiles`] directory.
+/// One zero-filled, synced spare file for an [`OsFiles`] directory, built off the write path.
 ///
-/// When a preallocated WAL segment (>= 1 MiB with >= 512 KiB trailing zeros) is created, `SparePool`
-/// prepares one durable zero-filled spare file off the commit critical path so the next segment roll
-/// only writes the non-zero prefix, `fdatasync`s the overwrite, and atomically renames it into place.
+/// A new file of 1 MiB or more that ends in 512 KiB or more of zeros is a preallocated log segment. The next one
+/// takes the spare: only the bytes before the zeros are written and synced, and the spare is renamed into place.
 #[cfg(all(feature = "system", unix))]
 struct SparePool {
     dir_path: std::path::PathBuf,
-    dir_id: u64,
-    closed: std::sync::atomic::AtomicBool,
-    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     state: Mutex<SpareState>,
     wake: parking_lot::Condvar,
 }
@@ -840,10 +847,7 @@ impl SparePool {
     fn new(dir_path: std::path::PathBuf) -> Self {
         Self {
             dir_path,
-            dir_id: NEXT_SPARE_DIR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            closed: std::sync::atomic::AtomicBool::new(false),
-            runtime: std::sync::OnceLock::new(),
-            state: Mutex::new(SpareState { ready: None, building: false, seq: 0 }),
+            state: Mutex::new(SpareState { ready: None, build: SpareBuild::Idle, seq: 0, closed: false }),
             wake: parking_lot::Condvar::new(),
         }
     }
@@ -858,89 +862,109 @@ impl SparePool {
         }
     }
 
+    /// Removes the spare and stops the build of the next. It waits for a build that has started, a chunk's write and
+    /// sync at most: the directory's lock is freed after this, and nothing of this pool may touch the directory then.
     fn close(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Release);
-        let ready = self.state.lock().ready.take();
+        let mut st = self.state.lock();
+        st.closed = true;
         self.wake.notify_all();
-        if let Some((path, _, file)) = ready {
+        while st.build == SpareBuild::Running {
+            self.wake.wait(&mut st);
+        }
+        if let Some((path, _, file)) = st.ready.take() {
             drop(file);
             let _ = std::fs::remove_file(path);
         }
     }
 
     fn schedule_refill(self: &Arc<Self>, size: u64) {
-        if self.closed.load(std::sync::atomic::Ordering::Acquire) {
-            return;
-        }
-        let Some(runtime) = self.runtime.get() else {
+        // The runtime this apply runs on: one kept from an earlier apply may be gone.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         let seq = {
             let mut st = self.state.lock();
-            if st.building || st.ready.as_ref().is_some_and(|(_, s, _)| *s == size) {
+            if st.closed || st.build != SpareBuild::Idle || st.ready.as_ref().is_some_and(|(_, s, _)| *s == size) {
                 return;
             }
             if let Some((old_path, _, old_file)) = st.ready.take() {
                 drop(old_file);
                 let _ = std::fs::remove_file(old_path);
             }
-            st.building = true;
+            st.build = SpareBuild::Queued;
             st.seq += 1;
             st.seq
         };
-        let pool = Arc::clone(self);
+        let job = SpareJob { pool: Arc::clone(self), seq };
         #[expect(
             clippy::disallowed_methods,
             reason = "pre-zeroing the next WAL segment file blocks; it runs on the blocking pool"
         )]
-        runtime.spawn_blocking(move || pool.build_spare(size, seq));
+        runtime.spawn_blocking(move || job.pool.build_spare(size, job.seq));
     }
 
     fn build_spare(&self, size: u64, seq: u64) {
+        {
+            let mut st = self.state.lock();
+            if st.closed {
+                st.build = SpareBuild::Idle;
+                return;
+            }
+            st.build = SpareBuild::Running;
+        }
+        let path = self.dir_path.join(format!("{SPARE}{seq}"));
+        let built = self.fill(&path, size);
+        let mut st = self.state.lock();
+        st.build = SpareBuild::Idle;
+        match built {
+            Ok(file) if !st.closed => st.ready = Some((path, size, file)),
+            // Gone before a `close` that waits is woken.
+            _ => drop(std::fs::remove_file(&path)),
+        }
+        self.wake.notify_all();
+    }
+
+    /// A new file of `size` zeros, synced. In chunks with a pause between and a sync each, so the journal never takes
+    /// a burst of megabytes that would hold up the commits beside it.
+    fn fill(&self, path: &std::path::Path, size: u64) -> io::Result<std::fs::File> {
         use std::io::Write;
-        use std::sync::atomic::Ordering;
-        let path = self.dir_path.join(format!("{SPARE}{}.{seq}", self.dir_id));
-        let res = (|| -> io::Result<std::fs::File> {
-            let mut file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
-            // Pace background zero-fill in 256 KiB chunks with per-chunk sync so the filesystem
-            // journal never accumulates a multi-megabyte burst that stalls foreground commits.
-            const CHUNK: usize = 256 << 10;
-            let zeros = vec![0u8; CHUNK];
-            let mut rem = size;
-            while rem > 0 {
-                if self.closed.load(Ordering::Acquire) {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "directory closed"));
-                }
-                let n = (rem as usize).min(CHUNK);
-                file.write_all(&zeros[..n])?;
-                file.sync_data()?;
-                rem -= n as u64;
-                if rem > 0 {
-                    let mut st = self.state.lock();
-                    if self.closed.load(Ordering::Acquire) {
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, "directory closed"));
-                    }
-                    self.wake.wait_for(&mut st, std::time::Duration::from_millis(2));
-                }
+        const CHUNK: usize = 256 << 10;
+        let mut file = std::fs::OpenOptions::new().create_new(true).read(true).write(true).open(path)?;
+        let zeros = vec![0u8; CHUNK];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(CHUNK as u64) as usize;
+            file.write_all(&zeros[..n])?;
+            file.sync_data()?;
+            left -= n as u64;
+            let mut st = self.state.lock();
+            if left > 0 && !st.closed {
+                self.wake.wait_for(&mut st, std::time::Duration::from_millis(2));
             }
-            Ok(file)
-        })();
-        match res {
-            Ok(file) => {
-                let mut st = self.state.lock();
-                st.building = false;
-                if self.closed.load(Ordering::Acquire) {
-                    drop(st);
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
-                } else {
-                    st.ready = Some((path, size, file));
-                }
+            if st.closed {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "the directory was closed"));
             }
-            Err(_) => {
-                self.state.lock().building = false;
-                let _ = std::fs::remove_file(&path);
-            }
+        }
+        Ok(file)
+    }
+}
+
+/// A spare's build from when it is asked for. One that never ran, its runtime shut down first, or that unwound leaves
+/// the pool free to build again, and a `close` with nothing to wait for.
+#[cfg(all(feature = "system", unix))]
+struct SpareJob {
+    pool: Arc<SparePool>,
+    seq: u64,
+}
+
+#[cfg(all(feature = "system", unix))]
+impl Drop for SpareJob {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock();
+        // Only one build is under way at a time, so one of this number that is not idle is this one, unfinished.
+        if st.seq == self.seq && st.build != SpareBuild::Idle {
+            st.build = SpareBuild::Idle;
+            self.pool.wake.notify_all();
         }
     }
 }
@@ -990,11 +1014,7 @@ impl Dir {
         for entry in std::fs::read_dir(&self.path)? {
             let name = entry?.file_name();
             if name.to_str().is_some_and(|n| n.starts_with(REPLACING) || n.starts_with(SPARE)) {
-                match std::fs::remove_file(self.path.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+                std::fs::remove_file(self.path.join(name))?;
             }
         }
         let dir = Arc::new(std::fs::File::open(&self.path)?);
@@ -1036,11 +1056,7 @@ impl Dir {
             let entry = entry?;
             let raw = entry.file_name();
             if raw.to_str().is_some_and(|n| n.starts_with(REPLACING) || n.starts_with(SPARE)) {
-                match std::fs::remove_file(self.path.join(raw)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+                std::fs::remove_file(self.path.join(raw))?;
             } else if let Ok(name) = raw.into_string()
                 && name != LOCK
             {
@@ -1055,38 +1071,61 @@ impl Dir {
         Ok(files)
     }
 
-    #[cfg(unix)]
-    fn apply_single_write(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Writes `bytes` over `name` at `offset` and returns the handle, to sync. The length kept with a cached handle
+    /// spares a write inside it the `fstat` that finds its range.
+    fn write_over(&self, name: &str, offset: u64, bytes: &[u8], first_touch: bool) -> io::Result<Arc<std::fs::File>> {
         use std::fs::OpenOptions;
+        #[cfg(unix)]
         let cached = {
             let mut cache = self.cache.lock();
-            cache.begin_write(name);
+            if first_touch {
+                cache.begin_write(name);
+            }
             cache.get_rw_with_len(name)
         };
-        let result = (|| -> io::Result<()> {
-            let (file, mut known_len) = match cached {
-                Some(hit) => hit,
-                None => {
-                    let path = self.path.join(name);
-                    let raw = open_with_retry(&self.cache, || OpenOptions::new().read(true).write(true).open(&path))?;
-                    let len = raw.metadata()?.len();
-                    let file = Arc::new(raw);
-                    self.cache.lock().insert_rw(name, Arc::clone(&file), Some(len));
-                    (file, Some(len))
-                }
-            };
-            let fits_cached =
-                known_len.is_some_and(|len| offset.checked_add(bytes.len() as u64).is_some_and(|e| e <= len));
-            if !fits_cached {
-                let len = file.metadata()?.len();
-                written_range(len, offset, bytes.len())?;
-                known_len = Some(len);
-                self.cache.lock().set_known_len(name, len);
+        #[cfg(not(unix))]
+        let cached: Option<(Arc<std::fs::File>, Option<u64>)> = {
+            if first_touch {
+                self.cache.lock().begin_write(name);
             }
-            let _ = known_len;
-            write_all_at(&file, bytes, offset)?;
-            self.sync_pool.sync_one(&file)
-        })();
+            None
+        };
+        let (file, known_len) = match cached {
+            Some(hit) => hit,
+            None => {
+                let path = self.path.join(name);
+                let raw = open_with_retry(&self.cache, || OpenOptions::new().read(true).write(true).open(&path))?;
+                let len = raw.metadata()?.len();
+                let file = Arc::new(raw);
+                #[cfg(unix)]
+                self.cache.lock().insert_rw(name, Arc::clone(&file), Some(len));
+                (file, Some(len))
+            }
+        };
+        let fits_cached = known_len.is_some_and(|len| offset.checked_add(bytes.len() as u64).is_some_and(|e| e <= len));
+        if !fits_cached {
+            let len = file.metadata()?.len();
+            written_range(len, offset, bytes.len())?;
+            #[cfg(unix)]
+            self.cache.lock().set_known_len(name, len);
+        }
+        #[cfg(unix)]
+        write_all_at(&file, bytes, offset)?;
+        #[cfg(not(unix))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = &*file;
+            f.seek(SeekFrom::Start(offset))?;
+            f.write_all(bytes)?;
+        }
+        Ok(file)
+    }
+
+    /// An apply of one `FileOp::Write`, as a log's commit into a filled segment is: written and synced on this
+    /// thread, with no [`Batch`] and no turn of the sync pool.
+    #[cfg(unix)]
+    fn apply_single_write(&self, name: &str, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        let result = self.write_over(name, offset, bytes, true).and_then(|file| self.sync_pool.sync_one(&file));
         let mut cache = self.cache.lock();
         if result.is_err() {
             cache.invalidate(name);
@@ -1246,6 +1285,40 @@ impl<'a> Batch<'a> {
         }
     }
 
+    /// Makes the new file `name` of the directory's spare, when `bytes` are a preallocated segment and a spare of
+    /// their length is ready: the bytes before the zeros are written and synced, and the spare renamed. The next spare
+    /// is asked for either way. `false` leaves the file to be made the plain way, as after a spare that could not be
+    /// used: it is only a shortcut.
+    #[cfg(unix)]
+    fn take_spare(&mut self, name: &'a str, path: &std::path::Path, bytes: &[u8]) -> bool {
+        use std::io::Seek;
+        if bytes.len() < SPARE_MIN_FILE_BYTES || non_zero_prefix_len(&bytes[bytes.len() - SPARE_MIN_ZEROS..]) != 0 {
+            return false;
+        }
+        let len = bytes.len() as u64;
+        let spare = self.dir.spare.take(len);
+        self.dir.spare.schedule_refill(len);
+        let Some((spare_path, file)) = spare else { return false };
+        let prefix = non_zero_prefix_len(bytes);
+        // Not opened to append: left at its end, where a later append of this apply through the handle lands.
+        let made = write_all_at(&file, &bytes[..prefix], 0)
+            .and_then(|()| (&file).seek(io::SeekFrom::End(0)).map(drop))
+            .and_then(|()| self.dir.sync_pool.sync_one(&file))
+            .and_then(|()| std::fs::rename(&spare_path, path));
+        if made.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&spare_path);
+            return false;
+        }
+        self.created = true;
+        let file = Arc::new(file);
+        self.dir.cache.lock().insert_rw(name, Arc::clone(&file), Some(len));
+        // An append like any other: cut back to nothing with the rest if the apply fails.
+        self.appended_idx.insert(name, self.appended.len());
+        self.appended.push(AppendedFile { file, name, before: 0, after: len, unsynced: false });
+        true
+    }
+
     fn op(&mut self, op: &'a FileOp) -> io::Result<()> {
         use std::fs::{self, OpenOptions};
         use std::io::Write;
@@ -1299,42 +1372,10 @@ impl<'a> Batch<'a> {
                                         }
                                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
                                             #[cfg(unix)]
-                                            let prealloc_prefix = (bytes.len() >= SPARE_MIN_FILE_BYTES)
-                                                .then(|| non_zero_prefix_len(bytes))
-                                                .filter(|&p| bytes.len() - p >= SPARE_MIN_ZEROS);
-                                            #[cfg(unix)]
-                                            if let Some(prefix_len) = prealloc_prefix
-                                                && let Some((spare_path, spare_file)) =
-                                                    self.dir.spare.take(bytes.len() as u64)
-                                            {
-                                                let promote = (|| -> io::Result<()> {
-                                                    if prefix_len > 0 {
-                                                        write_all_at(&spare_file, &bytes[..prefix_len], 0)?;
-                                                    }
-                                                    self.dir.sync_pool.sync_one(&spare_file)?;
-                                                    fs::rename(&spare_path, &path)?;
-                                                    Ok(())
-                                                })();
-                                                if let Err(e) = promote {
-                                                    drop(spare_file);
-                                                    let _ = fs::remove_file(&spare_path);
-                                                    return Err(e);
-                                                }
-                                                self.created = true;
-                                                let file = Arc::new(spare_file);
-                                                self.dir.cache.lock().insert_rw(
-                                                    name,
-                                                    Arc::clone(&file),
-                                                    Some(bytes.len() as u64),
-                                                );
-                                                self.dir.spare.schedule_refill(bytes.len() as u64);
+                                            if self.take_spare(name, &path, bytes) {
                                                 return Ok(());
                                             }
                                             self.created = true;
-                                            #[cfg(unix)]
-                                            if prealloc_prefix.is_some() {
-                                                self.dir.spare.schedule_refill(bytes.len() as u64);
-                                            }
                                             match open_with_retry(&self.dir.cache, || {
                                                 OpenOptions::new().create_new(true).read(true).append(true).open(&path)
                                             }) {
@@ -1422,51 +1463,7 @@ impl<'a> Batch<'a> {
             FileOp::Write(name, offset, bytes) => {
                 // Not the append handle: on Linux a positioned write to a file opened to append lands at its end.
                 let first_touch = self.touched.insert(name, true).is_none();
-                #[cfg(unix)]
-                let cached = {
-                    let mut cache = self.dir.cache.lock();
-                    if first_touch {
-                        cache.begin_write(name);
-                    }
-                    cache.get_rw_with_len(name)
-                };
-                #[cfg(not(unix))]
-                let cached: Option<(Arc<std::fs::File>, Option<u64>)> = {
-                    if first_touch {
-                        self.dir.cache.lock().begin_write(name);
-                    }
-                    None
-                };
-                let (file, known_len) = match cached {
-                    Some(hit) => hit,
-                    None => {
-                        let path = self.dir.path.join(name);
-                        let raw =
-                            open_with_retry(&self.dir.cache, || OpenOptions::new().read(true).write(true).open(&path))?;
-                        let len = raw.metadata()?.len();
-                        let file = Arc::new(raw);
-                        #[cfg(unix)]
-                        self.dir.cache.lock().insert_rw(name, Arc::clone(&file), Some(len));
-                        (file, Some(len))
-                    }
-                };
-                let fits_cached =
-                    known_len.is_some_and(|len| offset.checked_add(bytes.len() as u64).is_some_and(|e| e <= len));
-                if !fits_cached {
-                    let len = file.metadata()?.len();
-                    written_range(len, *offset, bytes.len())?;
-                    #[cfg(unix)]
-                    self.dir.cache.lock().set_known_len(name, len);
-                }
-                #[cfg(unix)]
-                write_all_at(&file, bytes, *offset)?;
-                #[cfg(not(unix))]
-                {
-                    use std::io::{Seek, SeekFrom};
-                    let mut f = &*file;
-                    f.seek(SeekFrom::Start(*offset))?;
-                    f.write_all(bytes)?;
-                }
+                let file = self.dir.write_over(name, *offset, bytes, first_touch)?;
                 if !self.written.iter().any(|(n, _)| *n == name) {
                     self.written.push((name, file));
                 }
@@ -1606,8 +1603,7 @@ impl SyncPool {
         }
     }
 
-    /// Syncs each file, up to `SYNCS_AT_ONCE` at a time: a sync waits for the device, and the device takes syncs of
-    /// different files together.
+    /// Syncs one file on the caller's thread: the spare a new segment is made from.
     #[cfg(unix)]
     fn sync_one(&self, file: &std::fs::File) -> io::Result<()> {
         #[cfg(test)]
@@ -1626,6 +1622,8 @@ impl SyncPool {
         file.sync_data()
     }
 
+    /// Syncs each file, up to `SYNCS_AT_ONCE` at a time: a sync waits for the device, and the device takes syncs of
+    /// different files together.
     fn sync_each(&self, files: Vec<Arc<std::fs::File>>) -> io::Result<()> {
         if files.is_empty() {
             return Ok(());
@@ -1754,8 +1752,6 @@ impl OsFiles {
         let dir = self.0.clone();
         Box::pin(async move {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else { return f(&dir) };
-            #[cfg(unix)]
-            let _ = dir.spare.runtime.set(runtime.clone());
             #[expect(
                 clippy::disallowed_methods,
                 reason = "file reads, writes and fsync block; they run on the blocking pool"
@@ -2172,26 +2168,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Catches stale `.spare.*` files left behind on drop/reopen or corrupt segment promotion when
-    /// preallocated WAL segments roll under `SparePool`.
+    /// The inode of the spare of `size` bytes, once its builder has it ready.
+    #[cfg(all(feature = "system", unix))]
+    async fn ready_spare(files: &OsFiles, size: u64) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        for _ in 0..2000 {
+            if let Some((_, len, file)) = files.0.spare.state.lock().ready.as_ref() {
+                assert_eq!(*len, size);
+                return file.metadata().expect("the spare").ino();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no spare of {size} bytes within 10 s");
+    }
+
+    #[cfg(all(feature = "system", unix))]
+    fn spares(dir: &std::path::Path) -> Vec<String> {
+        let names = std::fs::read_dir(dir).expect("the directory").map(|e| e.expect("an entry").file_name());
+        names.map(|n| n.to_string_lossy().into_owned()).filter(|n| n.starts_with(SPARE)).collect()
+    }
+
+    /// A preallocated segment that follows another is the spare file itself, renamed: a pool that never engages
+    /// fails here, and so does one that leaves a `.spare.*` file in a listing or behind a drop.
+    #[cfg(all(feature = "system", unix))]
     #[tokio::test]
     async fn spare_pool_promotes_preallocated_segment_and_cleans_up_on_drop() {
-        let dir = std::env::temp_dir().join(format!("axon-files-spare-pool-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let dir = temp_dir("spare-pool");
         let files = OsFiles::new(dir.clone());
 
-        let seg_size = 256 << 10;
+        let seg_size = 2 << 20;
         let mut first_buf = vec![0u8; seg_size];
         first_buf[..8].copy_from_slice(b"SEG-ONE!");
         files.apply(vec![FileOp::Append("log.000001".into(), Bytes::from(first_buf))]).await.unwrap();
-
-        // Give the paced background spare builder time to finish a 256 KiB spare.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let spare = ready_spare(&files, seg_size as u64).await;
 
         let mut second_buf = vec![0u8; seg_size];
         second_buf[..8].copy_from_slice(b"SEG-TWO!");
-        files.apply(vec![FileOp::Append("log.000002".into(), Bytes::from(second_buf))]).await.unwrap();
+        files.apply(vec![FileOp::Append("log.000002".into(), Bytes::from(second_buf.clone()))]).await.unwrap();
+        assert_eq!(std::fs::metadata(dir.join("log.000002")).unwrap().ino(), spare, "the segment is the spare");
+        assert!(std::fs::read(dir.join("log.000002")).unwrap() == second_buf);
 
         // Public listing must never expose internal `.spare.*` files.
         let mut listed = files.list().await.unwrap();
@@ -2204,15 +2220,7 @@ mod tests {
         assert_eq!(files.read_range("log.000002", 0, 8).await.unwrap(), Bytes::from_static(b"SEG-TWO!"));
 
         drop(files);
-        // Wait briefly for any in-flight spare task to observe close and clean up.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        let on_disk: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with(".spare."))
-            .collect();
-        assert!(on_disk.is_empty(), "leftover spare files after drop: {on_disk:?}");
+        assert_eq!(spares(&dir), Vec::<String>::new(), "spare files left after the drop");
 
         // Reopen recovers both segments cleanly.
         let reopened = OsFiles::new(dir.clone());
@@ -2224,6 +2232,99 @@ mod tests {
         );
         assert_eq!(reopened.read_range("log.000002", 0, 8).await.unwrap(), Bytes::from_static(b"SEG-TWO!"));
         drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory with a spare ready, and a segment of the spare's size.
+    #[cfg(all(feature = "system", unix))]
+    fn with_spare(test: &str) -> (std::path::PathBuf, Dir, Vec<u8>) {
+        let dir = temp_dir(test);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let store = Dir::new(dir.clone());
+        let mut seg = vec![0u8; 2 << 20];
+        seg[..4].copy_from_slice(b"head");
+        store.spare.build_spare(seg.len() as u64, 1);
+        assert_eq!(spares(&dir).len(), 1);
+        (dir, store, seg)
+    }
+
+    /// A segment made from the spare is an append like any other: an apply that fails after it cuts it back with
+    /// the rest. Left whole, a caller's retry appends the segment a second time.
+    #[cfg(all(feature = "system", unix))]
+    #[test]
+    fn os_files_cut_back_a_segment_made_from_the_spare_when_the_apply_fails() {
+        let (dir, store, mut seg) = with_spare("spare-cut");
+        let ops = [
+            FileOp::Append("seg".into(), Bytes::from(seg.clone())),
+            FileOp::Append("seg".into(), Bytes::from_static(b"tail")),
+        ];
+        FAIL_SYNC.set(Some(SyncPoint::Dir));
+        assert!(store.apply_ops(&ops, None).is_err());
+        assert_eq!(FAIL_SYNC.get(), None);
+        assert_eq!(spares(&dir), Vec::<String>::new(), "the spare was taken");
+        assert_eq!(std::fs::metadata(dir.join("seg")).expect("seg").len(), 0);
+        store.apply_ops(&ops, None).expect("a retry");
+        seg.extend_from_slice(b"tail");
+        assert!(std::fs::read(dir.join("seg")).expect("seg") == seg);
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// The spare is a shortcut: when it cannot be made the segment, the segment is written the plain way rather
+    /// than the apply failed.
+    #[cfg(all(feature = "system", unix))]
+    #[test]
+    fn os_files_write_a_segment_the_plain_way_when_its_spare_cannot_be_used() {
+        let (dir, store, seg) = with_spare("spare-unused");
+        // The spare's own sync, the first of this apply.
+        FAIL_FILE.set(Some(0));
+        store.apply_ops(&[FileOp::Append("seg".into(), Bytes::from(seg.clone()))], None).expect("the plain way");
+        assert_eq!(FAIL_FILE.get(), None);
+        assert_eq!(spares(&dir), Vec::<String>::new(), "the spare is gone");
+        assert!(std::fs::read(dir.join("seg")).expect("seg") == seg);
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// The drop frees the directory's lock, so it waits for a spare that is being built: one written or removed
+    /// later lands in a directory that another store may hold by then, or that is being removed.
+    #[cfg(all(feature = "system", unix))]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "the builder blocks on the disk, as on the blocking pool")]
+    fn os_files_drop_waits_for_the_spare_being_built() {
+        let dir = temp_dir("spare-drop");
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let store = Dir::new(dir.clone());
+        let pool = Arc::clone(&store.spare);
+        // Hundreds of chunks, each synced: far from done when the drop comes.
+        let builder = std::thread::spawn(move || pool.build_spare(256 << 20, 1));
+        for _ in 0..10_000 {
+            if !spares(&dir).is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(spares(&dir).len(), 1, "the build never started");
+        drop(store);
+        assert_eq!(spares(&dir), Vec::<String>::new(), "a spare was still being built after the drop");
+        builder.join().expect("the builder");
+        std::fs::remove_dir_all(&dir).expect("cleaned up");
+    }
+
+    /// Spares are built on the runtime the apply runs on. A pool that keeps the first runtime it saw builds none once
+    /// that runtime is gone, and every later segment is zero-filled in the caller's write.
+    #[cfg(all(feature = "system", unix))]
+    #[test]
+    fn a_spare_is_built_again_after_the_runtime_that_built_the_first_is_gone() {
+        let dir = temp_dir("spare-runtime");
+        let files = OsFiles::new(dir.clone());
+        let size = 2 << 20;
+        for name in ["a", "b"] {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("a runtime");
+            runtime.block_on(async {
+                files.apply(vec![FileOp::Append(name.into(), Bytes::from(vec![0u8; size]))]).await.expect("a segment");
+                ready_spare(&files, size as u64).await;
+            });
+        }
+        drop(files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

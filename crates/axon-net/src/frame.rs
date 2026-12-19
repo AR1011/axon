@@ -248,6 +248,14 @@ impl Header {
         let id = u64::from_be_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
         Ok(Self { encoded_len, sequence, kind, schema, codec, control, protocol, id })
     }
+
+    /// The length on the wire of the frame at the front of `buf`, its header counted, or 0 before the header is whole.
+    /// Only a frame the decoder has checked and found short has a length to go by.
+    #[inline]
+    pub(crate) fn frame_len(buf: &[u8]) -> usize {
+        buf.first_chunk::<HEADER_LEN>()
+            .map_or(0, |b| HEADER_LEN + u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+    }
 }
 
 fn new_zstd_compressor(level: i32) -> std::io::Result<zstd::bulk::Compressor<'static>> {

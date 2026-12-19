@@ -18,7 +18,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, timeout_at};
 
 use crate::error::within;
-use crate::frame::{Compression, Control, Decoder, Encoder, HEADER_LEN};
+use crate::frame::{Compression, Control, Decoder, Encoder, HEADER_LEN, Header};
 use crate::handshake::{self, Link, Role};
 use crate::queued::Queued;
 use crate::{
@@ -106,7 +106,6 @@ struct RxCounters {
     min_rtt_ns: AtomicU64,
 }
 
-#[repr(align(64))]
 #[derive(Default)]
 struct Counters {
     tx: TxCounters,
@@ -181,6 +180,9 @@ pub struct SessionStats {
 }
 
 const CREDIT_CLOSED: usize = 1 << (usize::BITS - 1);
+/// The largest limit the `fetch_add` path of `try_acquire` takes. Each caller in it adds up to the limit before it
+/// takes it back, and 65 536 of them at once stay below `CREDIT_CLOSED`: none reads the sum as a closed session.
+const CREDIT_FAST_LIMIT: usize = CREDIT_CLOSED >> 17;
 
 struct CreditWaiter {
     ticket: u64,
@@ -247,7 +249,8 @@ impl ByteCredit {
         }
     }
 
-    /// `Ok(true)` acquired, `Ok(false)` full (or waiters ahead in FIFO order), `Err(())` closed.
+    /// `Ok(true)` acquired, `Ok(false)` full (or waiters ahead in FIFO order), `Err(())` closed. Full is also the
+    /// answer while another caller's refused bytes are counted and not yet taken back.
     #[inline]
     fn try_acquire(&self, cost: usize) -> Result<bool, ()> {
         if self.waiters.load(Ordering::SeqCst) != 0 {
@@ -255,7 +258,7 @@ impl ByteCredit {
         }
         // Fast path (never holds `self.queue`): single atomic `fetch_add` avoids CAS retry storms
         // under heavy multi-core submit contention, rolling back cleanly if full or closed.
-        if cost <= self.limit && self.limit <= (CREDIT_CLOSED >> 1) {
+        if cost <= self.limit && self.limit <= CREDIT_FAST_LIMIT {
             let prev = self.reserved.fetch_add(cost, Ordering::SeqCst);
             if prev & CREDIT_CLOSED != 0 {
                 self.reserved.fetch_sub(cost, Ordering::SeqCst);
@@ -1574,7 +1577,7 @@ pub(crate) fn tcp_halves(stream: TcpStream) -> Halves {
     (ReadHalf::Tcp(reader), WriteHalf::Tcp(writer))
 }
 
-/// For a non-TCP stream whose halves drive one state, such as an in-memory simulation stream.
+/// For a stream whose halves drive one state, such as a TLS session.
 pub(crate) fn shared_halves<S: crate::Io>(stream: S) -> Halves {
     let (reader, writer) = tokio::io::split(stream);
     (ReadHalf::Boxed(Box::new(reader)), WriteHalf::Boxed(Box::new(writer)))
@@ -1784,6 +1787,38 @@ enum ReadEvent {
     Read(std::io::Result<usize>),
 }
 
+/// A close or new timings, told since the last look.
+#[inline]
+fn told(shared: &Shared) -> Option<ReadEvent> {
+    if shared.close.is_closed() {
+        return Some(ReadEvent::Closed);
+    }
+    (shared.retimed.load(Relaxed) && shared.retimed.swap(false, Ordering::AcqRel)).then_some(ReadEvent::Retimed)
+}
+
+/// The end of a read's poll that found nothing to return: it registers for a close or new timings, and looks for both
+/// again once registered, `SeqCst` as their tellers store, so one told between the look and the registration is seen.
+#[inline]
+fn poll_parked<'a>(
+    cx: &mut Context<'_>,
+    notified: &mut Pin<&mut tokio::sync::futures::Notified<'a>>,
+    shared: &'a Shared,
+) -> Poll<ReadEvent> {
+    loop {
+        let woken = notified.as_mut().poll(cx).is_ready();
+        if shared.close.closed.load(Ordering::SeqCst) {
+            return Poll::Ready(ReadEvent::Closed);
+        }
+        if shared.retimed.load(Ordering::SeqCst) && shared.retimed.swap(false, Ordering::SeqCst) {
+            return Poll::Ready(ReadEvent::Retimed);
+        }
+        if !woken {
+            return Poll::Pending;
+        }
+        notified.set(shared.close.notify.notified());
+    }
+}
+
 async fn next_read_event_tcp<'a>(
     tcp: &mut OwnedReadHalf,
     buf: &mut BytesMut,
@@ -1794,11 +1829,8 @@ async fn next_read_event_tcp<'a>(
     check_tick_first: bool,
 ) -> ReadEvent {
     std::future::poll_fn(|cx| {
-        if shared.close.is_closed() {
-            return Poll::Ready(ReadEvent::Closed);
-        }
-        if shared.retimed.load(Relaxed) && shared.retimed.swap(false, Ordering::AcqRel) {
-            return Poll::Ready(ReadEvent::Retimed);
+        if let Some(told) = told(shared) {
+            return Poll::Ready(told);
         }
         if check_tick_first && tick.poll_tick(cx).is_ready() {
             return Poll::Ready(ReadEvent::Tick);
@@ -1837,52 +1869,39 @@ async fn next_read_event_tcp<'a>(
                 Poll::Pending => break,
             }
         }
-        // Only poll `notified` when parking; recheck close/retimed flags with SeqCst after registration (Dekker).
-        while notified.as_mut().poll(cx).is_ready() {
-            if shared.close.closed.load(Ordering::SeqCst) {
-                return Poll::Ready(ReadEvent::Closed);
-            }
-            if shared.retimed.load(Ordering::SeqCst) && shared.retimed.swap(false, Ordering::SeqCst) {
-                return Poll::Ready(ReadEvent::Retimed);
-            }
-            notified.set(shared.close.notify.notified());
-        }
-        if shared.close.closed.load(Ordering::SeqCst) {
-            return Poll::Ready(ReadEvent::Closed);
-        }
-        if shared.retimed.load(Ordering::SeqCst) && shared.retimed.swap(false, Ordering::SeqCst) {
-            return Poll::Ready(ReadEvent::Retimed);
-        }
-        Poll::Pending
+        poll_parked(cx, &mut notified, shared)
     })
     .await
 }
 
-/// Zero-allocation read event loop for non-TCP streams (TLS and simulation transports).
-/// Packs multiple 16 KiB TLS records into one `BytesMut` slab instead of reallocating on every
-/// record, and drains immediately ready records up to 64 KiB to amortize loop overhead.
+/// The next read event of a stream that is not TCP: a TLS session, or a transport of a simulation. A read fills `cap`
+/// bytes of room in the buffer the frames are decoded from, and what is there without waiting is read with it, up to
+/// 64 KiB: a TLS session hands over one record of at most 16 KiB a read.
 async fn next_read_event_boxed<'a>(
     io: &mut Box<dyn AsyncRead + Send + Unpin>,
-    buf: &mut BytesMut,
-    (cap, reserve_cap): (usize, usize),
+    rs: &mut ReadState,
+    cap: usize,
     tick: &mut tokio::time::Interval,
     mut notified: Pin<&mut tokio::sync::futures::Notified<'a>>,
     shared: &'a Shared,
     check_tick_first: bool,
 ) -> ReadEvent {
+    if let Some(e) = rs.read_failed.take() {
+        return ReadEvent::Read(Err(e));
+    }
+    // The rest of a frame longer than a read is reserved whole, once.
+    let reserve = if rs.partial_needed > rs.read_cap { cap } else { rs.read_cap };
+    let buf = &mut rs.buf;
     let min_room = cap.min(32 << 10);
     let first = {
         if buf.capacity() - buf.len() < min_room {
-            buf.reserve(reserve_cap.max(min_room));
+            buf.reserve(reserve.max(min_room));
         }
         let read_fut = io.read_buf(buf);
         tokio::pin!(read_fut);
         std::future::poll_fn(|cx| {
-            if shared.close.is_closed() {
-                return Poll::Ready(ReadEvent::Closed);
-            }
-            if shared.retimed.load(Relaxed) && shared.retimed.swap(false, Ordering::AcqRel) {
-                return Poll::Ready(ReadEvent::Retimed);
+            if let Some(told) = told(shared) {
+                return Poll::Ready(told);
             }
             if check_tick_first && tick.poll_tick(cx).is_ready() {
                 return Poll::Ready(ReadEvent::Tick);
@@ -1893,31 +1912,13 @@ async fn next_read_event_boxed<'a>(
             if !check_tick_first && tick.poll_tick(cx).is_ready() {
                 return Poll::Ready(ReadEvent::Tick);
             }
-            while notified.as_mut().poll(cx).is_ready() {
-                if shared.close.closed.load(Ordering::SeqCst) {
-                    return Poll::Ready(ReadEvent::Closed);
-                }
-                if shared.retimed.load(Ordering::SeqCst) && shared.retimed.swap(false, Ordering::SeqCst) {
-                    return Poll::Ready(ReadEvent::Retimed);
-                }
-                notified.set(shared.close.notify.notified());
-            }
-            if shared.close.closed.load(Ordering::SeqCst) {
-                return Poll::Ready(ReadEvent::Closed);
-            }
-            if shared.retimed.load(Ordering::SeqCst) && shared.retimed.swap(false, Ordering::SeqCst) {
-                return Poll::Ready(ReadEvent::Retimed);
-            }
-            Poll::Pending
+            poll_parked(cx, &mut notified, shared)
         })
         .await
     };
-    let ReadEvent::Read(Ok(mut total)) = first else {
+    let ReadEvent::Read(Ok(mut total @ 1..)) = first else {
         return first;
     };
-    if total == 0 {
-        return ReadEvent::Read(Ok(0));
-    }
     let drain_target = cap.min(64 << 10);
     let mut noop_cx = Context::from_waker(Waker::noop());
     while total < drain_target && buf.capacity() - buf.len() >= (16 << 10) {
@@ -1925,6 +1926,10 @@ async fn next_read_event_boxed<'a>(
         tokio::pin!(read_fut);
         match read_fut.poll(&mut noop_cx) {
             Poll::Ready(Ok(n @ 1..)) => total += n,
+            Poll::Ready(Err(e)) => {
+                rs.read_failed = Some(e);
+                break;
+            }
             _ => break,
         }
     }
@@ -1951,11 +1956,13 @@ struct ReadState {
     read_cap: usize,
     /// Validated total frame length when waiting for more socket bytes of a partial frame (0 when none).
     partial_needed: usize,
-    /// True while receiving frames larger than `READ_CHUNK`: probing fresh empty buffers with a small
-    /// heap-allocated 4 KiB read avoids allocating and `munmap`-ing an intermediate 256 KiB `mmap` slab
-    /// (and its cross-CPU TLB shootdown) before growing to the validated frame size.
-    streaming_large: bool,
-    small_streak: u8,
+    /// Not 0 from a frame longer than `READ_CHUNK` until the eighth frame after it that is not: a read into an empty
+    /// buffer then asks for 4 KiB, enough for the next header, and the frame's length is reserved once the header
+    /// tells it. A whole `READ_CHUNK` asked for first would be mapped, and unmapped again to make room for the frame.
+    large_left: u8,
+    /// A read error met while taking more bytes behind ones already read: the next read returns it, once those are
+    /// decoded. The stream may not report it a second time.
+    read_failed: Option<std::io::Error>,
     sparse: bool,
     ping: Option<(u64, Instant)>,
     ping_id: u64,
@@ -2004,27 +2011,12 @@ impl ReadState {
             let (header, payload) = match self.decoder.decode_with_sparse(&mut self.buf, self.sparse) {
                 Ok(Some(frame)) => {
                     self.partial_needed = 0;
-                    let consumed = before_len - self.buf.len();
-                    if consumed > READ_CHUNK {
-                        self.streaming_large = true;
-                        self.small_streak = 0;
-                    } else if self.streaming_large {
-                        self.small_streak = self.small_streak.saturating_add(1);
-                        if self.small_streak >= 8 {
-                            self.streaming_large = false;
-                            self.small_streak = 0;
-                        }
-                    }
+                    let large = before_len - self.buf.len() > READ_CHUNK;
+                    self.large_left = if large { 8 } else { self.large_left.saturating_sub(1) };
                     frame
                 }
                 Ok(None) => {
-                    self.partial_needed = if let Some(len_bytes) = self.buf.first_chunk::<4>()
-                        && self.buf.len() >= HEADER_LEN
-                    {
-                        HEADER_LEN + u32::from_be_bytes(*len_bytes) as usize
-                    } else {
-                        0
-                    };
+                    self.partial_needed = Header::frame_len(&self.buf);
                     commit_credit(pending, &mut batch_cost)?;
                     flush_counters(&mut rx_frames, &mut rx_payload_bytes, &mut rx_compressed);
                     return Ok(DecodeStep::Drained { saw_data });
@@ -2139,8 +2131,8 @@ async fn read_loop(mut io: ReadHalf, decoder: Decoder, shared: &Arc<Shared>) -> 
         buf: BytesMut::new(),
         read_cap: READ_INIT,
         partial_needed: 0,
-        streaming_large: false,
-        small_streak: 0,
+        large_left: 0,
+        read_failed: None,
         sparse: true,
         ping: None,
         ping_id: 0,
@@ -2228,15 +2220,13 @@ async fn read_loop(mut io: ReadHalf, decoder: Decoder, shared: &Arc<Shared>) -> 
         if rs.buf.is_empty() && !saw_data && matches!(io, ReadHalf::Tcp(_)) {
             rs.buf = BytesMut::new();
             rs.read_cap = READ_INIT;
-            rs.partial_needed = 0;
-            rs.streaming_large = false;
-            rs.small_streak = 0;
+            rs.large_left = 0;
         }
         // A validated partial frame already reserved its exact target length; only require its remaining bytes
         // so reading the tail of a large frame never triggers an extra READ_CHUNK reallocation and copy.
         let want = if rs.partial_needed > rs.buf.len() {
             rs.partial_needed - rs.buf.len()
-        } else if rs.streaming_large && rs.buf.is_empty() && rs.buf.capacity() < 4096 {
+        } else if rs.large_left > 0 && rs.buf.is_empty() && rs.buf.capacity() < 4096 {
             4096
         } else {
             rs.read_cap
@@ -2256,17 +2246,8 @@ async fn read_loop(mut io: ReadHalf, decoder: Decoder, shared: &Arc<Shared>) -> 
                 .await
             }
             ReadHalf::Boxed(io) => {
-                let reserve_cap = if rs.partial_needed > rs.read_cap { want } else { rs.read_cap };
-                next_read_event_boxed(
-                    io,
-                    &mut rs.buf,
-                    (want, reserve_cap),
-                    &mut tick,
-                    close_notified.as_mut(),
-                    shared,
-                    check_tick_first,
-                )
-                .await
+                next_read_event_boxed(io, &mut rs, want, &mut tick, close_notified.as_mut(), shared, check_tick_first)
+                    .await
             }
         };
         reads = reads.wrapping_add(1);
@@ -2444,73 +2425,48 @@ fn write_vectored_with_timeout<'a>(
     })
 }
 
-#[cold]
-fn write_tcp_with_timeout<'a>(
-    tcp: &'a mut OwnedWriteHalf,
-    out: &'a [u8],
-    sent: &'a mut usize,
-    write_timeout: Duration,
-) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
-    Box::pin(async move {
-        while *sent < out.len() {
-            match tcp.try_write(&out[*sent..]) {
-                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
-                Ok(n) => *sent += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    match within(Instant::now() + write_timeout, Timeout::Write, tcp.write(&out[*sent..])).await {
-                        Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
-                        Ok(n) => *sent += n,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(e) => return Err(e.into()),
+/// One vectored write of a batch's bytes from `sent` on, at most 64 parts of them: each frame's header out of
+/// `headers`, up to the offset kept with it, then its payload.
+fn poll_write_parts(
+    io: &mut Box<dyn AsyncWrite + Send + Unpin>,
+    cx: &mut Context<'_>,
+    headers: &[u8],
+    frames: &[(usize, bytes::Bytes)],
+    sent: usize,
+) -> Poll<std::io::Result<usize>> {
+    let mut parts = [IoSlice::new(&[]); 64];
+    let (mut count, mut skip, mut start) = (0, sent, 0);
+    for (end, payload) in frames {
+        for part in [&headers[start..*end], &payload[..]] {
+            if skip >= part.len() {
+                skip -= part.len();
+            } else if count < parts.len() {
+                parts[count] = IoSlice::new(&part[skip..]);
+                count += 1;
+                skip = 0;
             }
         }
-        Ok(())
-    })
+        if count == parts.len() {
+            break;
+        }
+        start = *end;
+    }
+    Pin::new(&mut **io).poll_write_vectored(cx, &parts[..count])
 }
 
-/// Non-blocking vectored write fast path for `WriteHalf::Boxed` (including TLS streams where
-/// `poll_write_vectored` packs `[hdr, payload, ...]` directly into 16 KiB TLS records without
-/// copying into `w.out`). Returns `(bytes_written, all_done)`.
+/// A batch written from where its payloads lie to a `WriteHalf::Boxed`, a TLS session among them, which packs the
+/// parts into its records: as much as it takes without waiting. Returns the bytes written and whether that is all
+/// of them, flushed.
 fn write_boxed_in_place_try(
     io: &mut Box<dyn AsyncWrite + Send + Unpin>,
-    vec_hdrs: &[u8],
-    vec_frames: &[(usize, bytes::Bytes)],
+    headers: &[u8],
+    frames: &[(usize, bytes::Bytes)],
 ) -> std::io::Result<(usize, bool)> {
-    let mut iovs = [std::io::IoSlice::new(&[]); 64];
-    let total: usize = vec_hdrs.len() + vec_frames.iter().map(|(_, p)| p.len()).sum::<usize>();
-    let mut sent = 0usize;
+    let total: usize = headers.len() + frames.iter().map(|(_, p)| p.len()).sum::<usize>();
+    let mut sent = 0;
     let mut cx = Context::from_waker(Waker::noop());
     while sent < total {
-        let mut n_iov = 0usize;
-        let mut skip = sent;
-        let mut hdr_start = 0usize;
-        for (hdr_end, payload) in vec_frames {
-            let hdr_len = *hdr_end - hdr_start;
-            if skip >= hdr_len {
-                skip -= hdr_len;
-            } else {
-                iovs[n_iov] = std::io::IoSlice::new(&vec_hdrs[hdr_start + skip..*hdr_end]);
-                n_iov += 1;
-                skip = 0;
-                if n_iov == iovs.len() {
-                    break;
-                }
-            }
-            if skip >= payload.len() {
-                skip -= payload.len();
-            } else {
-                iovs[n_iov] = std::io::IoSlice::new(&payload[skip..]);
-                n_iov += 1;
-                skip = 0;
-                if n_iov == iovs.len() {
-                    break;
-                }
-            }
-            hdr_start = *hdr_end;
-        }
-        match Pin::new(&mut **io).poll_write_vectored(&mut cx, &iovs[..n_iov]) {
+        match poll_write_parts(io, &mut cx, headers, frames, sent) {
             Poll::Ready(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
             Poll::Ready(Ok(n)) => sent += n,
             Poll::Ready(Err(e)) => return Err(e),
@@ -2527,46 +2483,16 @@ fn write_boxed_in_place_try(
 #[cold]
 fn write_boxed_vectored_with_timeout<'a>(
     io: &'a mut Box<dyn AsyncWrite + Send + Unpin>,
-    vec_hdrs: &'a [u8],
-    vec_frames: &'a [(usize, bytes::Bytes)],
+    headers: &'a [u8],
+    frames: &'a [(usize, bytes::Bytes)],
     already_sent: usize,
     write_timeout: Duration,
 ) -> Pin<Box<dyn Future<Output = Result<usize, Error>> + Send + 'a>> {
     Box::pin(async move {
-        let total: usize = vec_hdrs.len() + vec_frames.iter().map(|(_, p)| p.len()).sum::<usize>();
+        let total: usize = headers.len() + frames.iter().map(|(_, p)| p.len()).sum::<usize>();
         let mut sent = already_sent;
         while sent < total {
-            let step = std::future::poll_fn(|cx| {
-                let mut iovs = [std::io::IoSlice::new(&[]); 64];
-                let mut n_iov = 0usize;
-                let mut skip = sent;
-                let mut hdr_start = 0usize;
-                for (hdr_end, payload) in vec_frames {
-                    let hdr_len = *hdr_end - hdr_start;
-                    if skip >= hdr_len {
-                        skip -= hdr_len;
-                    } else {
-                        iovs[n_iov] = std::io::IoSlice::new(&vec_hdrs[hdr_start + skip..*hdr_end]);
-                        n_iov += 1;
-                        skip = 0;
-                        if n_iov == iovs.len() {
-                            break;
-                        }
-                    }
-                    if skip >= payload.len() {
-                        skip -= payload.len();
-                    } else {
-                        iovs[n_iov] = std::io::IoSlice::new(&payload[skip..]);
-                        n_iov += 1;
-                        skip = 0;
-                        if n_iov == iovs.len() {
-                            break;
-                        }
-                    }
-                    hdr_start = *hdr_end;
-                }
-                Pin::new(&mut **io).poll_write_vectored(cx, &iovs[..n_iov])
-            });
+            let step = std::future::poll_fn(|cx| poll_write_parts(io, cx, headers, frames, sent));
             match within(Instant::now() + write_timeout, Timeout::Write, step).await? {
                 0 => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
                 n => sent += n,
@@ -2575,24 +2501,6 @@ fn write_boxed_vectored_with_timeout<'a>(
         within(Instant::now() + write_timeout, Timeout::Write, io.flush()).await?;
         Ok(sent)
     })
-}
-
-/// Non-blocking write fast path for `WriteHalf::Boxed` avoiding `Box::pin` and per-batch timers.
-fn write_boxed_try(
-    io: &mut Box<dyn AsyncWrite + Send + Unpin>,
-    out: &[u8],
-    sent: &mut usize,
-) -> Poll<std::io::Result<()>> {
-    let mut cx = Context::from_waker(Waker::noop());
-    while *sent < out.len() {
-        match Pin::new(&mut **io).poll_write(&mut cx, &out[*sent..]) {
-            Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
-            Poll::Ready(Ok(n)) => *sent += n,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Pending => return Poll::Pending,
-        }
-    }
-    Pin::new(&mut **io).poll_flush(&mut cx)
 }
 
 #[cold]
@@ -2604,7 +2512,23 @@ fn write_with_timeout<'a>(
 ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
     Box::pin(async move {
         match io {
-            WriteHalf::Tcp(tcp) => write_tcp_with_timeout(tcp, out, sent, write_timeout).await?,
+            WriteHalf::Tcp(tcp) => {
+                while *sent < out.len() {
+                    match tcp.try_write(&out[*sent..]) {
+                        Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                        Ok(n) => *sent += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            match within(Instant::now() + write_timeout, Timeout::Write, tcp.write(&out[*sent..])).await
+                            {
+                                Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                                Ok(n) => *sent += n,
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
             WriteHalf::Boxed(io) => {
                 while *sent < out.len() {
                     match within(Instant::now() + write_timeout, Timeout::Write, io.write(&out[*sent..])).await {
@@ -2851,82 +2775,44 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
             }
 
             if !w.out.is_empty() || !vec_frames.is_empty() {
-                let Some(io) = w.io.as_mut() else { return Error::Closed };
                 let started = sampled(shared.sample_every, c.tx.tx_batches.load(Relaxed)).then(Instant::now);
-                // Each write must make progress within the timeout, not the whole batch: a slow link that keeps moving
-                // is not a dead one.
-                match io {
-                    WriteHalf::Tcp(tcp) => {
-                        if !vec_frames.is_empty() {
-                            let sent = match write_in_place_try(tcp, &vec_hdrs, &vec_frames) {
-                                Ok((n, true)) => n,
-                                Ok((n, false)) => {
-                                    match write_vectored_with_timeout(tcp, &vec_hdrs, &vec_frames, n, write_timeout)
-                                        .await
-                                    {
-                                        Ok(total) => total,
-                                        Err(e) => return e,
-                                    }
-                                }
-                                Err(e) => return e.into(),
-                            };
-                            c.tx.tx_wire_bytes.fetch_add(sent as u64, Relaxed);
-                            vec_hdrs.clear();
-                            vec_frames.clear();
-                        }
-                        let mut blocked = false;
-                        while w.sent < w.out.len() {
-                            match tcp.try_write(&w.out[w.sent..]) {
-                                Ok(0) => return std::io::Error::from(std::io::ErrorKind::WriteZero).into(),
-                                Ok(n) => w.sent += n,
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    blocked = true;
-                                    break;
-                                }
-                                Err(e) => return e.into(),
-                            }
-                        }
-                        if blocked && let Err(e) = write_tcp_with_timeout(tcp, &w.out, &mut w.sent, write_timeout).await
-                        {
-                            return e;
-                        }
+                // Without waiting first, and then each write must make progress within the timeout, not the whole
+                // batch: a slow link that keeps moving is not a dead one.
+                let wrote = if vec_frames.is_empty() {
+                    match w.push() {
+                        Poll::Ready(pushed) => pushed.map_err(Error::from),
+                        Poll::Pending => match w.io.as_mut() {
+                            Some(io) => write_with_timeout(io, &w.out, &mut w.sent, write_timeout).await,
+                            None => Err(Error::Closed),
+                        },
                     }
-                    WriteHalf::Boxed(boxed) => {
-                        if !vec_frames.is_empty() {
-                            let sent = match write_boxed_in_place_try(boxed, &vec_hdrs, &vec_frames) {
-                                Ok((n, true)) => n,
-                                Ok((n, false)) => {
-                                    match write_boxed_vectored_with_timeout(
-                                        boxed,
-                                        &vec_hdrs,
-                                        &vec_frames,
-                                        n,
-                                        write_timeout,
-                                    )
-                                    .await
-                                    {
-                                        Ok(total) => total,
-                                        Err(e) => return e,
-                                    }
-                                }
-                                Err(e) => return e.into(),
-                            };
-                            c.tx.tx_wire_bytes.fetch_add(sent as u64, Relaxed);
-                            vec_hdrs.clear();
-                            vec_frames.clear();
-                        }
-                        if w.sent < w.out.len() {
-                            match write_boxed_try(boxed, &w.out, &mut w.sent) {
-                                Poll::Ready(Ok(())) => {}
-                                Poll::Ready(Err(e)) => return e.into(),
-                                Poll::Pending => {
-                                    if let Err(e) = write_with_timeout(io, &w.out, &mut w.sent, write_timeout).await {
-                                        return e;
-                                    }
-                                }
+                } else {
+                    // Written from where the payloads lie, with `w.out` empty.
+                    let sent = match w.io.as_mut() {
+                        Some(WriteHalf::Tcp(tcp)) => match write_in_place_try(tcp, &vec_hdrs, &vec_frames) {
+                            Ok((n, true)) => Ok(n),
+                            Ok((n, false)) => {
+                                write_vectored_with_timeout(tcp, &vec_hdrs, &vec_frames, n, write_timeout).await
                             }
-                        }
-                    }
+                            Err(e) => Err(e.into()),
+                        },
+                        Some(WriteHalf::Boxed(io)) => match write_boxed_in_place_try(io, &vec_hdrs, &vec_frames) {
+                            Ok((n, true)) => Ok(n),
+                            Ok((n, false)) => {
+                                write_boxed_vectored_with_timeout(io, &vec_hdrs, &vec_frames, n, write_timeout).await
+                            }
+                            Err(e) => Err(e.into()),
+                        },
+                        None => Err(Error::Closed),
+                    };
+                    vec_hdrs.clear();
+                    vec_frames.clear();
+                    sent.map(|sent| {
+                        c.tx.tx_wire_bytes.fetch_add(sent as u64, Relaxed);
+                    })
+                };
+                if let Err(e) = wrote {
+                    return e;
                 }
                 w.written(c, &shared.out_bytes, started);
             }
@@ -2939,5 +2825,34 @@ async fn write_loop(shared: Arc<Shared>, write_timeout: Duration, mut pace: Opti
             }
         }
         drop(guard);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Catches a `try_acquire` whose refused bytes, counted before they are taken back, carry into the closed bit:
+    /// another caller then reads an open session as closed.
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "the carry shows only between two threads")]
+    fn a_refused_acquire_never_reads_as_a_closed_session() {
+        let limit = CREDIT_CLOSED >> 1;
+        let credit = Arc::new(ByteCredit::new(limit));
+        assert_eq!(credit.try_acquire(limit), Ok(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let refused = {
+            let (credit, stop) = (Arc::clone(&credit), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    assert_eq!(credit.try_acquire(limit), Ok(false));
+                }
+            })
+        };
+        let seen: Vec<_> = (0..2_000_000).map(|_| credit.try_acquire(1)).filter(|got| *got != Ok(false)).collect();
+        stop.store(true, Relaxed);
+        refused.join().expect("the refused caller");
+        assert_eq!(seen, Vec::new());
+        assert_eq!(credit.reserved(), limit);
     }
 }

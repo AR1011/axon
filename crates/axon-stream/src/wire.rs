@@ -2,9 +2,7 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
-use bytes::BufMut;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::core::{Answer, Interest, Item, MAX_PATH, Push, PushAnswer, Status, Want};
 use crate::hub::{EndReason, ResetReason, StartPosition};
@@ -54,38 +52,38 @@ fn key_wire_len(key: &StreamKey) -> usize {
 }
 
 #[inline]
-fn put_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_be_bytes());
+fn put_u16(out: &mut impl BufMut, v: u16) {
+    out.put_slice(&v.to_be_bytes());
 }
 
 #[inline]
-fn put_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_be_bytes());
+fn put_u32(out: &mut impl BufMut, v: u32) {
+    out.put_slice(&v.to_be_bytes());
 }
 
 #[inline]
-fn put_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_be_bytes());
+fn put_u64(out: &mut impl BufMut, v: u64) {
+    out.put_slice(&v.to_be_bytes());
 }
 
 #[inline]
-fn put_key(out: &mut Vec<u8>, key: &StreamKey) {
+fn put_key(out: &mut impl BufMut, key: &StreamKey) {
     put_str(out, key.namespace());
     put_str(out, key.name());
 }
 
 #[inline]
-fn put_str(out: &mut Vec<u8>, text: &str) {
+fn put_str(out: &mut impl BufMut, text: &str) {
     put_u16(out, text.len() as u16);
-    out.extend_from_slice(text.as_bytes());
+    out.put_slice(text.as_bytes());
 }
 
 #[inline]
-fn put_cursor(out: &mut Vec<u8>, cursor: Cursor) {
+fn put_cursor(out: &mut impl BufMut, cursor: Cursor) {
     let mut buf = [0u8; 16];
     buf[..8].copy_from_slice(&cursor.generation.to_be_bytes());
     buf[8..16].copy_from_slice(&cursor.sequence.to_be_bytes());
-    out.extend_from_slice(&buf);
+    out.put_slice(&buf);
 }
 
 struct Reader<'a> {
@@ -512,9 +510,9 @@ pub fn path_len_with_epoch(path: &[Arc<str>], origin_epoch: u64) -> usize {
     path_len(path) + if origin_epoch != 0 { 8 } else { 0 }
 }
 
-fn put_path(out: &mut Vec<u8>, path: &[Arc<str>], origin: bool, origin_epoch: u64) {
+fn put_path(out: &mut impl BufMut, path: &[Arc<str>], origin: bool, origin_epoch: u64) {
     let flag = (if origin { 0x80 } else { 0 }) | (if origin_epoch != 0 { 0x40 } else { 0 });
-    out.push(flag | (path.len() as u8));
+    out.put_u8(flag | (path.len() as u8));
     path.iter().for_each(|node| put_str(out, node));
     if origin_epoch != 0 {
         put_u64(out, origin_epoch);
@@ -675,32 +673,25 @@ pub fn encode_push(channel: u64, seq: u64, push: &Push) -> Bytes {
 
 /// `exact_len` is [`exact_push_len`] of `push`, which the channel's window counts before the push is encoded.
 pub(crate) fn encode_push_with_len(channel: u64, seq: u64, push: &Push, exact_len: usize) -> Bytes {
-    let mut out = BytesMut::with_capacity(exact_len);
-    encode_push_into(channel, seq, push, exact_len, &mut out)
+    let mut out = Vec::with_capacity(exact_len);
+    encode_push_into(channel, seq, push, &mut out);
+    debug_assert_eq!(out.len(), exact_len, "the window counted another length");
+    Bytes::from(out)
 }
 
-/// Encodes `push` into `out` and splits off the encoded slice, letting callers reclaim `out`'s
-/// backing pages once transport writes finish instead of hitting `mmap`/`munmap` on large pushes.
-pub(crate) fn encode_push_into(channel: u64, seq: u64, push: &Push, exact_len: usize, out: &mut BytesMut) -> Bytes {
-    use bytes::BufMut;
-    out.reserve(exact_len);
-    let start_len = out.len();
+/// [`exact_push_len`] bytes of `push` onto `out`.
+pub(crate) fn encode_push_into(channel: u64, seq: u64, push: &Push, out: &mut impl BufMut) {
     out.put_u8(PUSH);
-    out.put_u64(channel);
-    out.put_u64(seq);
-    out.put_u32(push.items.len() as u32);
+    put_u64(out, channel);
+    put_u64(out, seq);
+    put_u32(out, push.items.len() as u32);
     for (key, epoch, item) in &push.items {
-        let (ns, name) = (key.namespace().as_bytes(), key.name().as_bytes());
-        out.put_u16(ns.len() as u16);
-        out.put_slice(ns);
-        out.put_u16(name.len() as u16);
-        out.put_slice(name);
-        out.put_u32(*epoch);
+        put_key(out, key);
+        put_u32(out, *epoch);
         match item {
             Item::Ready(start) => {
                 out.put_u8(0);
-                out.put_u64(start.generation);
-                out.put_u64(start.sequence);
+                put_cursor(out, *start);
             }
             Item::Batch(batch) => {
                 match batch.trace() {
@@ -710,47 +701,32 @@ pub(crate) fn encode_push_into(channel: u64, seq: u64, push: &Push, exact_len: u
                     }
                     None => out.put_u8(1),
                 }
-                out.put_u64(batch.generation());
-                out.put_u64(batch.first());
-                let records = batch.records();
-                out.put_u32(records.len() as u32);
-                for record in records {
-                    out.put_u32(record.len() as u32);
-                    out.put_slice(record);
-                }
+                put_u64(out, batch.generation());
+                put_u64(out, batch.first());
+                put_records(out, batch.records());
             }
             Item::Snapshot(snapshot) => {
                 out.put_u8(7);
-                let through = snapshot.through();
-                out.put_u64(through.generation);
-                out.put_u64(through.sequence);
-                let records = snapshot.records();
-                out.put_u32(records.len() as u32);
-                for record in records {
-                    out.put_u32(record.len() as u32);
-                    out.put_slice(record);
-                }
+                put_cursor(out, snapshot.through());
+                put_records(out, snapshot.records());
             }
             Item::CaughtUp => out.put_u8(2),
             Item::Reset(reason) => out.put_slice(&[3, *reason as u8]),
             Item::End(reason) => out.put_slice(&[4, *reason as u8]),
             Item::Path { path, origin, origin_epoch } => {
                 out.put_u8(6);
-                let flag = (if *origin { 0x80 } else { 0 }) | (if *origin_epoch != 0 { 0x40 } else { 0 });
-                out.put_u8(flag | (path.len() as u8));
-                for hop in path {
-                    let b = hop.as_bytes();
-                    out.put_u16(b.len() as u16);
-                    out.put_slice(b);
-                }
-                if *origin_epoch != 0 {
-                    out.put_u64(*origin_epoch);
-                }
+                put_path(out, path, *origin, *origin_epoch);
             }
         }
     }
-    debug_assert_eq!(out.len() - start_len, exact_len, "the window counted another length");
-    out.split().freeze()
+}
+
+fn put_records(out: &mut impl BufMut, records: &[Payload]) {
+    put_u32(out, records.len() as u32);
+    for record in records {
+        put_u32(out, record.len() as u32);
+        out.put_slice(record);
+    }
 }
 
 /// Decodes length-prefixed records from `r`. When `source` is `Some` (a large single-stream push
@@ -784,10 +760,6 @@ fn get_records(r: &mut Reader<'_>, source: Option<&Bytes>) -> Option<(Arc<[Paylo
     r.buf = &slice[end..];
     let payload_bytes = end - 4 * n;
     if let Some(src) = source {
-        if n == 1 {
-            let rec = src.slice_ref(&slice[4..end]);
-            return Some((Arc::from([rec]), payload_bytes, end));
-        }
         let mut off = 0usize;
         let records: Arc<[Payload]> = (0..n)
             .map(|i| {
@@ -876,21 +848,14 @@ fn detach_items(items: &mut [(StreamKey, u32, Item)]) {
         match item {
             Item::Batch(batch) => {
                 let records = detach_records(batch.records(), batch.bytes());
-                if let Ok(detached) = SequencedBatch::from_arc_parts(
-                    batch.generation(),
-                    batch.first(),
-                    records,
-                    batch.bytes(),
-                    batch.trace(),
-                ) {
-                    *batch = detached;
-                }
+                let (generation, first, bytes, trace) =
+                    (batch.generation(), batch.first(), batch.bytes(), batch.trace());
+                *batch = SequencedBatch::from_arc_parts(generation, first, records, bytes, trace)
+                    .expect("the parts of a batch that decoded");
             }
             Item::Snapshot(snapshot) => {
-                let payload_bytes: usize = snapshot.records().iter().map(Bytes::len).sum();
-                let wire_bytes = payload_bytes + 4 * snapshot.records().len();
-                let records = detach_records(snapshot.records(), payload_bytes);
-                *snapshot = Snapshot::from_arc_parts(snapshot.through(), records, wire_bytes);
+                let payload_bytes = snapshot.bytes() - 4 * snapshot.records().len();
+                *snapshot.records_arc_mut() = detach_records(snapshot.records(), payload_bytes);
             }
             _ => {}
         }

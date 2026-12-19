@@ -659,13 +659,16 @@ impl Inner {
     /// is gone.
     async fn drain(self: &Arc<Self>, node: &Arc<str>, lane: Lane, wake: &Notify) {
         const PLAN_BATCH: usize = 8;
+        /// A push this large is encoded into a buffer of the pool, of at most this many buffers.
+        const POOLED_PUSH_BYTES: usize = 64 << 10;
+        const ENCODE_POOL: usize = 8;
         let name = if lane == Lane::Bulk { BULK } else { LIVE };
         let (mut open, mut retry) = (VecDeque::<(PeerId, PushId, PendingReply)>::new(), None::<Instant>);
-        let mut plans: Vec<(PeerId, PushId, Arc<crate::core::Push>, usize)> = Vec::with_capacity(PLAN_BATCH);
-        let mut answered: Vec<(PeerId, PushId, Option<PushAnswer>)> = Vec::with_capacity(PLAN_BATCH);
-        // Reusable encode buffers: once a push is written to the socket and dropped, `try_reclaim`
-        // reuses the same physical pages without `mmap`/`munmap` churn on large pushes.
-        let mut encode_pool: Vec<bytes::BytesMut> = Vec::with_capacity(8);
+        let mut plans: Vec<(PeerId, PushId, Arc<crate::core::Push>, usize)> = Vec::new();
+        let mut answered: Vec<(PeerId, PushId, Option<PushAnswer>)> = Vec::new();
+        // Once the transport has written a push and dropped it, `try_reclaim` takes its buffer again: a large push
+        // then costs no new mapping, and none unmapped.
+        let mut encode_pool: Vec<bytes::BytesMut> = Vec::new();
         // The go-back count of the last push sent: the core does not go back for a push of an older round, so neither
         // does a failure of one hold the resent pushes a tick.
         let mut round = 0;
@@ -676,7 +679,6 @@ impl Inner {
             }
             let rtt = can_send.then(|| self.cluster.round_trip(node)).flatten();
             let now = Instant::now().into_std();
-            plans.clear();
             let channel = self.with(|core| {
                 let ch = core.downstream_channel(node, lane)?;
                 if can_send && let Some(peer) = core.downstream_peer(node, lane).cloned() {
@@ -695,83 +697,58 @@ impl Inner {
             while open.front().is_some_and(|(_, o, _)| o.channel != channel) {
                 open.pop_front();
             }
-            if !plans.is_empty() {
-                let mut i = 0usize;
-                while i < plans.len() {
-                    let (ref peer, id, ref push, wire_len) = plans[i];
-                    // Encode outside `self.core.lock()` so multi-follower fan-out serializes in parallel.
-                    let body = if wire_len >= (64 << 10) {
-                        let mut reused = None;
-                        for buf in &mut encode_pool {
-                            if buf.try_reclaim(wire_len) {
-                                reused = Some(wire::encode_push_into(id.channel, id.seq, push, wire_len, buf));
-                                break;
+            let full_batch = plans.len() == PLAN_BATCH;
+            let mut planned = plans.drain(..);
+            while let Some((peer, id, push, wire_len)) = planned.next() {
+                // Encoded outside the core's lock, so the pumps of several children encode at once.
+                let body = if wire_len < POOLED_PUSH_BYTES {
+                    wire::encode_push_with_len(id.channel, id.seq, &push, wire_len)
+                } else {
+                    let at = encode_pool.iter_mut().position(|buf| buf.try_reclaim(wire_len)).unwrap_or_else(|| {
+                        if encode_pool.len() == ENCODE_POOL {
+                            encode_pool.remove(0);
+                        }
+                        // A power of two, up to 1 MiB: pushes of slightly different lengths take the same buffer again.
+                        let capacity = wire_len.next_power_of_two().min(1 << 20).max(wire_len);
+                        encode_pool.push(bytes::BytesMut::with_capacity(capacity));
+                        encode_pool.len() - 1
+                    });
+                    wire::encode_push_into(id.channel, id.seq, &push, &mut encode_pool[at]);
+                    encode_pool[at].split().freeze()
+                };
+                // Sent to the boot that asked: a push built from its interests would skip records for the next one.
+                match self.cluster.start_request_to(node, peer.incarnation, name, PROTOCOL, SCHEMA, body, None).await {
+                    Ok(reply) => {
+                        // A push of an older round went again in this one, and one to another boot or channel is
+                        // not wanted: their calls go, so they hold no call slot or answer of this round up.
+                        while open
+                            .front()
+                            .is_some_and(|(p, o, _)| (p, o.channel, o.round) != (&peer, id.channel, id.round))
+                        {
+                            open.pop_front();
+                        }
+                        round = id.round;
+                        open.push_back((peer, id, reply));
+                    }
+                    Err(ClusterError::Call(CallError::StaleNode)) => {
+                        return self.with(|core| core.expire_downstream(&peer, Instant::now().into_std()));
+                    }
+                    // Never admitted: this push and those planned after it are taken back, the last first, so the
+                    // channel's count of pushes sent steps back past none that went.
+                    Err(_) => {
+                        self.with(|core| {
+                            for (peer, id, ..) in planned.by_ref().rev() {
+                                core.push_unsent(&peer, lane, id);
                             }
-                        }
-                        match reused {
-                            Some(body) => body,
-                            None => {
-                                // Round up large push slabs to powers of two (capped at 1 MiB) so slight
-                                // push-size variations reclaim the same pre-faulted pages instead of missing.
-                                let alloc_cap = wire_len.next_power_of_two().min(1 << 20).max(wire_len);
-                                let mut buf = bytes::BytesMut::with_capacity(alloc_cap);
-                                let body = wire::encode_push_into(id.channel, id.seq, push, wire_len, &mut buf);
-                                if encode_pool.len() < 8 {
-                                    encode_pool.push(buf);
-                                } else {
-                                    encode_pool.remove(0);
-                                    encode_pool.push(buf);
-                                }
-                                body
-                            }
-                        }
-                    } else {
-                        wire::encode_push_with_len(id.channel, id.seq, push, wire_len)
-                    };
-                    // Sent to the boot that asked: a push built from its interests would skip records for the next one.
-                    match self
-                        .cluster
-                        .start_request_to(node, peer.incarnation, name, PROTOCOL, SCHEMA, body, None)
-                        .await
-                    {
-                        Ok(reply) => {
-                            let peer = peer.clone();
-                            // A push of an older round went again in this one, and one to another boot or channel is
-                            // not wanted: their calls go, so they hold no call slot or answer of this round up.
-                            while open
-                                .front()
-                                .is_some_and(|(p, o, _)| (p, o.channel, o.round) != (&peer, id.channel, id.round))
-                            {
-                                open.pop_front();
-                            }
-                            round = id.round;
-                            open.push_back((peer, id, reply));
-                            i += 1;
-                        }
-                        Err(ClusterError::Call(CallError::StaleNode)) => {
-                            let peer = peer.clone();
-                            plans.clear();
-                            return self.with(|core| core.expire_downstream(&peer, Instant::now().into_std()));
-                        }
-                        // Never admitted: rewind this plan and any planned after it in reverse order so
-                        // `entry.sent` steps back cleanly without touching earlier admitted pushes.
-                        Err(_) => {
-                            self.with(|core| {
-                                for (p, pid, _, _) in plans[i..].iter().rev() {
-                                    core.push_unsent(p, lane, *pid);
-                                }
-                            });
-                            plans.clear();
-                            retry.get_or_insert_with(|| Instant::now() + self.tick);
-                            break;
-                        }
+                            core.push_unsent(&peer, lane, id);
+                        });
+                        retry.get_or_insert_with(|| Instant::now() + self.tick);
                     }
                 }
-                let full_batch = plans.len() == PLAN_BATCH;
-                plans.clear();
-                if retry.is_none() && full_batch {
-                    continue;
-                }
+            }
+            drop(planned);
+            if retry.is_none() && full_batch {
+                continue;
             }
             if open.is_empty() && retry.is_none() {
                 return;
@@ -787,30 +764,24 @@ impl Inner {
                 () = wake.notified() => None,
                 () = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => None,
             };
-            let Some(first_answer) = first_answer else { continue };
-            answered.clear();
-            let (peer, id, _) = open.pop_front().expect("answered above");
-            let parsed = first_answer.ok().as_deref().and_then(wire::decode_answer);
-            answered.push((peer, id, parsed));
-            // Coalesce any additional answers that are already ready in FIFO order under one core lock.
-            while let Some((_, _, reply)) = open.front_mut() {
+            let Some(mut answer) = first_answer else { continue };
+            // With it, every further answer that is there already, in order: one lock of the core for them all.
+            loop {
+                let (peer, id, _) = open.pop_front().expect("answered above");
+                let parsed = answer.ok().as_deref().and_then(wire::decode_answer);
+                let gap = |a: &PushAnswer| matches!(a, PushAnswer::Skipped { applied } if *applied < id.seq);
+                if id.round == round && parsed.as_ref().is_none_or(gap) {
+                    retry.get_or_insert_with(|| Instant::now() + self.tick);
+                }
+                answered.push((peer, id, parsed));
+                let Some((_, _, reply)) = open.front_mut() else { break };
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 match std::pin::Pin::new(reply).poll(&mut cx) {
-                    std::task::Poll::Ready(ans) => {
-                        let (p, pid, _) = open.pop_front().expect("checked");
-                        let parsed = ans.ok().as_deref().and_then(wire::decode_answer);
-                        answered.push((p, pid, parsed));
-                    }
+                    std::task::Poll::Ready(next) => answer = next,
                     std::task::Poll::Pending => break,
                 }
             }
             let now = Instant::now().into_std();
-            for (_, id, ans) in &answered {
-                let gap = |a: &PushAnswer| matches!(a, PushAnswer::Skipped { applied } if *applied < id.seq);
-                if id.round == round && ans.as_ref().is_none_or(gap) {
-                    retry.get_or_insert_with(|| Instant::now() + self.tick);
-                }
-            }
             self.with(|core| {
                 for (peer, id, ans) in answered.drain(..) {
                     match ans {

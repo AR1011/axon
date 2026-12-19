@@ -15,20 +15,6 @@ use tokio::time::Instant;
 use crate::membership::Membership;
 use crate::wire::protocol_label;
 
-const TX_SHARDS: usize = 32;
-
-#[inline]
-fn tx_shard() -> usize {
-    if axon::trace::simulated() {
-        return 0;
-    }
-    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    std::thread_local! {
-        static SHARD: usize = NEXT.fetch_add(1, Relaxed) & (TX_SHARDS - 1);
-    }
-    SHARD.with(|&s| s)
-}
-
 #[repr(align(64))]
 #[derive(Default)]
 struct HalfMeter {
@@ -40,7 +26,7 @@ struct HalfMeter {
 /// are sharded across cache lines so concurrent senders do not contend on one cache line, while the single receive
 /// task updates `rx` on its own cache line.
 pub(crate) struct Meter {
-    tx: [HalfMeter; TX_SHARDS],
+    tx: [HalfMeter; super::HOT_SHARDS],
     rx: HalfMeter,
 }
 
@@ -58,7 +44,7 @@ impl Meter {
 
     #[inline]
     fn sent(&self, bytes: u64) {
-        let shard = &self.tx[tx_shard()];
+        let shard = &self.tx[super::thread_shard() & (super::HOT_SHARDS - 1)];
         shard.frames.fetch_add(1, Relaxed);
         shard.bytes.fetch_add(bytes, Relaxed);
     }

@@ -34,7 +34,8 @@ pub struct LogConfig {
     /// the file, and its sync need not sync a new length: 3.3 times faster on build-1 (spec/durable-log.md §2).
     pub preallocate: bool,
     /// With `preallocate`, how far past its frames a write zero-fills once they pass the zeros: about one write in
-    /// this many bytes of frames grows the file, and none fills more.
+    /// this many bytes of frames grows the file, and none fills more. At `segment_bytes` the write that makes a
+    /// segment fills it whole, which `OsFiles` does from a file zero-filled ahead (spec/durable-log.md, the spare).
     pub fill_ahead: u64,
     /// The largest record body or checkpoint state.
     pub max_record: usize,
@@ -1133,7 +1134,8 @@ impl Log {
                 count += 1;
             }
             // Of the bytes from `start`, those before `filled` are on disk and written over; the rest are appended, and
-            // in a zero-filled segment they go on as zeros `fill_ahead` past the frames, so no write fills it whole.
+            // in a zero-filled segment they go on as zeros `fill_ahead` past the frames: the whole segment only where
+            // `fill_ahead` is its length.
             let filled = if s.cut { start } else { s.filled.max(start) };
             let to = if s.size > 0 && end > filled { s.size.min(end.saturating_add(self.cfg.fill_ahead)) } else { end };
             let total = (to - start) as usize;
@@ -1165,61 +1167,30 @@ impl Log {
                     Queued::Copy { .. } => unreachable!("checked !has_copy"),
                 };
                 WritePayload::Ready(data)
-            } else if !has_copy && total > header_len + frames_bytes + (64 << 10) {
-                // Allocate via `vec![0; total]` (calloc zero pages on OSes) and wrap as Vec-backed Bytes
-                // so large zero-filled segments avoid an explicit memset loop and MemoryFiles copies zero bytes.
-                let mut buf = vec![0u8; total];
-                let mut pos = 0usize;
-                if !s.made {
-                    let hdr = Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes();
-                    buf[..hdr.len()].copy_from_slice(&hdr);
-                    pos = hdr.len();
-                }
-                for u in self.unwritten.iter_mut().take(count) {
-                    match &mut u.frame {
-                        Queued::Buf(b) => {
-                            let frozen = b.split().freeze();
-                            buf[pos..pos + frozen.len()].copy_from_slice(&frozen);
-                            pos += frozen.len();
-                            u.frame = Queued::Frozen(frozen);
-                        }
-                        Queued::Frozen(b) => {
-                            buf[pos..pos + b.len()].copy_from_slice(b);
-                            pos += b.len();
-                        }
-                        Queued::Copy { .. } => unreachable!("checked !has_copy"),
-                    }
-                }
-                WritePayload::Ready(Bytes::from(buf))
             } else {
-                let mut buf = BytesMut::with_capacity(total);
+                // Zeroed by the allocator, which hands a large one out as untouched zero pages: the fill past the frames
+                // is not written here a second time.
+                let mut buf = BytesMut::zeroed(total);
                 let mut reads = Vec::new();
                 if !s.made {
-                    buf.put_slice(
-                        &Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes(),
-                    );
+                    let header = Header { id: self.id, first: segment, created_ms: s.created_ms, size: s.size }.bytes();
+                    buf[..header_len].copy_from_slice(&header);
                 }
+                let mut at = header_len;
                 for u in self.unwritten.iter_mut().take(count) {
                     match &mut u.frame {
                         Queued::Buf(b) => {
                             let frozen = b.split().freeze();
-                            buf.put_slice(&frozen);
+                            buf[at..at + u.len].copy_from_slice(&frozen);
                             u.frame = Queued::Frozen(frozen);
                         }
-                        Queued::Frozen(b) => buf.put_slice(b),
+                        Queued::Frozen(b) => buf[at..at + u.len].copy_from_slice(b),
                         Queued::Copy { from, offset, len } => {
-                            reads.push(CopyRead {
-                                at: buf.len(),
-                                from: *from,
-                                offset: *offset,
-                                len: *len,
-                                lsn: u.last_lsn,
-                            });
-                            buf.put_bytes(0, *len as usize);
+                            reads.push(CopyRead { at, from: *from, offset: *offset, len: *len, lsn: u.last_lsn });
                         }
                     }
+                    at += u.len;
                 }
-                buf.resize(total, 0);
                 if reads.is_empty() { WritePayload::Ready(buf.freeze()) } else { WritePayload::WithCopies(buf, reads) }
             };
             if s.cut {

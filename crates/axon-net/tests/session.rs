@@ -1450,24 +1450,34 @@ async fn a_batch_receive_takes_what_waits_in_order_and_ends_only_once_all_is_tak
     assert_eq!(frames.len(), 10);
 }
 
-/// Catches TLS vectored write fragmentation, `WouldBlock` partial-write corruption, or multi-record
-/// `next_read_event_boxed` slab packing bugs under concurrent full-duplex batches exceeding 256 KiB.
+/// A live session over TCP: the dialling end, then the accepting one.
+async fn over_tcp(client: Config, server: Config) -> (Session, Session) {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let mut listener = Listener::bind(any, None, server, AcceptLimits::default()).await.unwrap();
+    let a = connect(listener.local_addr(), Lane::Live, None, &client).await.unwrap();
+    (a, listener.accept().await.unwrap())
+}
+
+/// A live session over mutual TLS between `node-b`, which dials, and `node-a`: the two ends in that order. `limits`
+/// sets each end's.
+async fn over_tls(limits: fn(Config) -> Config) -> (Session, Session) {
+    let (server_tls, client_tls) = mtls();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let server = limits(Config::new("node-a", CertificateIdentity));
+    let mut listener = Listener::bind(any, Some(server_tls), server, AcceptLimits::default()).await.unwrap();
+    let client = limits(Config::new("node-b", CertificateIdentity));
+    let (a, b) = tokio::join!(connect(listener.local_addr(), Lane::Live, Some(&client_tls), &client), async {
+        listener.accept().await.unwrap()
+    });
+    (a.unwrap(), b)
+}
+
+/// Catches a TLS writer that loses, repeats or reorders bytes when the session takes a batch written from where its
+/// payloads lie in parts, and a reader that packs the records of several reads into one buffer wrong: 640 KiB each
+/// way at once.
 #[tokio::test]
 async fn tls_large_vectored_batches_and_concurrent_duplex_transfer() {
-    let (server_tls, client_tls) = mtls();
-    let mut sa = Config::new("node-b", CertificateIdentity);
-    sa.lanes.live.limits.outbound_bytes = 8 << 20;
-    sa.lanes.live.limits.inbound_bytes = 8 << 20;
-    let mut sb = Config::new("node-a", CertificateIdentity);
-    sb.lanes.live.limits.outbound_bytes = 8 << 20;
-    sb.lanes.live.limits.inbound_bytes = 8 << 20;
-
-    let mut listener =
-        Listener::bind("127.0.0.1:0".parse().unwrap(), Some(server_tls), sb, AcceptLimits::default()).await.unwrap();
-    let addr = listener.local_addr();
-    let (a, b) =
-        tokio::join!(connect(addr, Lane::Live, Some(&client_tls), &sa), async { listener.accept().await.unwrap() });
-    let a = a.unwrap();
+    let (a, b) = over_tls(|cfg| cfg).await;
 
     const COUNT: u64 = 160;
     const SIZE: usize = 4096;
@@ -1526,19 +1536,11 @@ async fn tls_large_vectored_batches_and_concurrent_duplex_transfer() {
     drop((b_tx, _b_rx, _a_rx));
 }
 
-/// Catches bugs in `partial_needed` tail sizing or `streaming_large` header probing when consecutive
-/// frames larger than `READ_CHUNK` (256 KiB) interleave with small frames over TCP.
+/// Catches a TCP reader that, after a frame longer than its 256 KiB read chunk, sizes the read for the next header or
+/// for the rest of the next frame wrong: such frames one after another, and small ones between them.
 #[tokio::test]
 async fn tcp_streaming_large_frames_above_read_chunk_deliver_exact_payloads() {
-    let mut cfg_a = config("a");
-    cfg_a.lanes.live.limits.max_frame = 2 << 20;
-    cfg_a.lanes.live.limits.outbound_bytes = 16 << 20;
-    cfg_a.lanes.live.limits.inbound_bytes = 16 << 20;
-    let mut cfg_b = config("b");
-    cfg_b.lanes.live.limits.max_frame = 2 << 20;
-    cfg_b.lanes.live.limits.outbound_bytes = 16 << 20;
-    cfg_b.lanes.live.limits.inbound_bytes = 16 << 20;
-    let (a, mut b) = connected(&cfg_a, &cfg_b).await;
+    let (a, mut b) = over_tcp(with_large_frames(config("a")), with_large_frames(config("b"))).await;
 
     let sizes: &[usize] = &[512 << 10, 512 << 10, 64, 700 << 10, 128, 512 << 10];
     let tx = a.sender.clone();
@@ -1558,4 +1560,143 @@ async fn tcp_streaming_large_frames_above_read_chunk_deliver_exact_payloads() {
     }
     writer.await.unwrap();
     assert!(matches!(b.receiver.recv().await, Err(Error::PeerClosed)));
+}
+
+/// A stream that, once `armed`, fails the read after one that gave bytes, once, and hears nothing after: a transport
+/// that reports an error a single time, as a TLS stream does.
+struct FailsOnceBehindBytes {
+    inner: tokio::io::DuplexStream,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    gave: bool,
+    failed: bool,
+}
+
+impl tokio::io::AsyncRead for FailsOnceBehindBytes {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if self.failed {
+            return std::task::Poll::Pending;
+        }
+        if self.gave {
+            self.failed = true;
+            return std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        let before = buf.filled().len();
+        let read = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.gave = self.armed.load(std::sync::atomic::Ordering::Relaxed) && buf.filled().len() > before;
+        read
+    }
+}
+
+impl tokio::io::AsyncWrite for FailsOnceBehindBytes {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A read error met while taking more bytes behind a frame ends the session with that error once the frame is handed
+/// over. Dropped, a stream that reports it only once leaves the session open until it is timed out as idle.
+#[tokio::test(start_paused = true)]
+async fn a_read_error_behind_a_frame_ends_the_session_with_it_after_the_frame() {
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (x, y) = tokio::io::duplex(1 << 20);
+    let y = FailsOnceBehindBytes { inner: y, armed: armed.clone(), gave: false, failed: false };
+    let (a, b) = (config("a"), config("b"));
+    let (a, b) = tokio::join!(establish(x, Role::Initiator(Lane::Control), &a), establish(y, Role::Responder, &b));
+    let (a, mut b) = (a.unwrap(), b.unwrap());
+    // Reads this large grow the read buffer, so the reader goes on to take what else is ready after each read.
+    for id in 0..4 {
+        a.sender.submit(frame(id, vec![7; 64 << 10]), None).await.unwrap();
+        assert_eq!(b.receiver.recv().await.unwrap().id, id);
+    }
+    // The pings of a session coming up have been answered: the next bytes b reads are the frame.
+    tokio::time::sleep(MS).await;
+    armed.store(true, std::sync::atomic::Ordering::Relaxed);
+    a.sender.submit(frame(4, "last"), None).await.unwrap();
+    assert_eq!(b.receiver.recv().await.unwrap().id, 4);
+    let end = b.receiver.recv().await.err().expect("the session ended");
+    assert!(matches!(&end, Error::Io(e) if e.kind() == io::ErrorKind::ConnectionReset), "{end:?}");
+}
+
+/// Frames whose length on the wire sits on, one under and one over each size the reader treats apart: its 4 KiB
+/// in-place floor, its 256 KiB read chunk, 1 MiB and the largest frame, each followed by a one-byte frame that must
+/// start on the right byte. Returns how the session ended for the reader, after the last of them.
+async fn frames_at_the_readers_edges_arrive_whole(a: Session, mut b: Session) -> Error {
+    const MAX: usize = 2 << 20;
+    const HEADER: usize = 32;
+    fn body(i: usize, len: usize) -> Vec<u8> {
+        (0..len).map(|j| (i * 31 + j) as u8).collect()
+    }
+    let mut sizes = Vec::new();
+    for edge in [4096, 256 << 10, 1 << 20, MAX] {
+        for len in [edge - HEADER - 1, edge - HEADER, edge - HEADER + 1, edge - 1, edge, edge + 1] {
+            if len <= MAX {
+                sizes.extend([len, 1]);
+            }
+        }
+    }
+    assert_eq!(sizes.len(), 46);
+    assert_eq!(a.peer().max_frame, MAX);
+    let over = a.sender.submit(frame(0, vec![0; MAX + 1]), None).await.unwrap_err();
+    assert_eq!(over.reason, SubmitReason::Oversized);
+
+    let (sender, sent) = (a.sender.clone(), sizes.clone());
+    let sending = tokio::spawn(async move {
+        for (i, len) in sent.into_iter().enumerate() {
+            sender.submit(frame(i as u64, body(i, len)), None).await.unwrap();
+        }
+        sender.shutdown(Instant::now() + 30 * SECOND).await.unwrap();
+    });
+    for (i, len) in sizes.into_iter().enumerate() {
+        let got = b.receiver.recv().await.unwrap();
+        assert_eq!((got.id, got.payload.len()), (i as u64, len));
+        assert!(got.payload[..] == body(i, len)[..], "frame {i} of {len} bytes");
+    }
+    sending.await.unwrap();
+    b.receiver.recv().await.map(|extra| extra.id).expect_err("a frame past the last")
+}
+
+fn with_large_frames(mut cfg: Config) -> Config {
+    cfg.lanes.live.limits.max_frame = 2 << 20;
+    cfg.lanes.live.limits.outbound_bytes = 16 << 20;
+    cfg.lanes.live.limits.inbound_bytes = 16 << 20;
+    cfg
+}
+
+/// Catches a TCP reader that sizes a frame's tail wrong where a frame ends on, just under or just over one of its
+/// buffer sizes: the frame, or the one after it, arrives cut, shifted or not at all.
+#[tokio::test]
+async fn frames_at_the_readers_edges_arrive_whole_over_tcp() {
+    let (a, b) = over_tcp(with_large_frames(config("client")), with_large_frames(config("server"))).await;
+    let end = frames_at_the_readers_edges_arrive_whole(a, b).await;
+    assert!(matches!(end, Error::PeerClosed), "{end:?}");
+}
+
+/// The same over TLS, whose reader fills its buffer a record at a time and whose writer hands batches over in parts.
+/// How the session ends is not checked: a writer drops its stream without a TLS close.
+#[tokio::test]
+async fn frames_at_the_readers_edges_arrive_whole_over_tls() {
+    let (a, b) = over_tls(with_large_frames).await;
+    frames_at_the_readers_edges_arrive_whole(a, b).await;
 }

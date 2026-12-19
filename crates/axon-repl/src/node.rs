@@ -31,6 +31,9 @@ use crate::wire::{
 const CMD_CHANNEL_CAP: usize = 4096;
 const EVENT_CHANNEL_CAP: usize = 2048;
 const MAX_PROPOSE_BATCH: usize = 1024;
+/// The proposals of one WAL write stop at this many bytes where `max_batch_bytes` is less: a write is cut into
+/// messages of `max_batch_bytes` for the peers afterwards, so small messages need not make small writes.
+const MIN_WAL_BATCH_BYTES: usize = 512 << 10;
 const MAX_EVENT_DRAIN: usize = 512;
 const MAX_ENTRIES_PER_BATCH: usize = 1024;
 const COLD_WAL_ENTRIES_PER_BATCH: usize = 128;
@@ -907,6 +910,7 @@ impl<A: ReplicatedApp> Coordinator<A> {
 
         let mut next_cmd = Some(first);
         let mut drained = 0usize;
+        let wal_batch_bytes = self.max_batch_bytes.max(MIN_WAL_BATCH_BYTES);
 
         while let Some(cmd) = next_cmd {
             match cmd {
@@ -1035,7 +1039,6 @@ impl<A: ReplicatedApp> Coordinator<A> {
             }
 
             drained += 1;
-            let wal_batch_bytes = self.max_batch_bytes.max(512 << 10);
             if drained >= MAX_PROPOSE_BATCH || batch_entries >= MAX_PROPOSE_BATCH || batch_wire_bytes >= wal_batch_bytes
             {
                 break;

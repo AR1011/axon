@@ -1,42 +1,19 @@
 //! Same-process TCP loopback: one-way throughput, then sequential echo RTT.
-//! usage: loopback [frames] [payload bytes]
+//! usage: loopback [frames] [payload bytes]; `AXON_TLS=1` runs it over TLS
 #![expect(clippy::disallowed_methods, reason = "a benchmark measures real time")]
 use std::time::Instant;
 
 use axon_net::*;
 use bytes::Bytes;
 
-fn tls_enabled() -> bool {
-    std::env::var_os("AXON_TLS").is_some_and(|v| !v.is_empty() && v != "0")
-}
-
-fn tls_pair() -> (std::sync::Arc<axon_net::rustls::ServerConfig>, ClientTls) {
-    use axon_net::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
-    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig};
-    use std::sync::{Arc, OnceLock};
-
-    static PAIR: OnceLock<(Arc<ServerConfig>, ClientTls)> = OnceLock::new();
-    let (srv, cli) = PAIR.get_or_init(|| {
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let cert = made.cert.der().clone();
-        let key = PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
-        let mut roots = RootCertStore::empty();
-        roots.add(cert.clone()).unwrap();
-        let provider = Arc::new(axon_net::default_crypto_provider());
-        let server = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert], key.into())
-            .unwrap();
-        let client = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(Arc::new(roots))
-            .with_no_client_auth();
-        (Arc::new(server), ClientTls { name: ServerName::try_from("localhost").unwrap(), config: Arc::new(client) })
-    });
-    (srv.clone(), cli.clone())
+/// A server's and a client's side of one self-signed certificate, when `AXON_TLS` is set and not `0`.
+fn tls_pair() -> Option<(std::sync::Arc<rustls::ServerConfig>, ClientTls)> {
+    std::env::var_os("AXON_TLS").filter(|v| !v.is_empty() && v != "0")?;
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let (cert, key) = (made.cert.pem(), made.key_pair.serialize_pem());
+    let tls = Tls::from_pem_bytes(cert.as_bytes(), key.as_bytes(), cert.as_bytes(), None, None).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    Some((tls.server, ClientTls { name, config: tls.client }))
 }
 
 fn config(name: &str, codec: Compression, tls: bool) -> Config {
@@ -50,13 +27,8 @@ fn config(name: &str, codec: Compression, tls: bool) -> Config {
 
 async fn sessions(codec: Compression) -> (Session, Session) {
     let any = "127.0.0.1:0".parse().unwrap();
-    let tls = tls_enabled();
-    let (server_tls, client_tls) = if tls {
-        let (s, c) = tls_pair();
-        (Some(s), Some(c))
-    } else {
-        (None, None)
-    };
+    let (server_tls, client_tls) = tls_pair().unzip();
+    let tls = server_tls.is_some();
     let mut listener =
         Listener::bind(any, server_tls, config("server", codec, tls), AcceptLimits::default()).await.unwrap();
     let client = connect(listener.local_addr(), Lane::Control, client_tls.as_ref(), &config("client", codec, tls))

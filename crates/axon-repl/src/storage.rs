@@ -322,8 +322,8 @@ fn log_config(cfg: &ReplConfig) -> LogConfig {
     LogConfig {
         name: cfg.log_name(),
         segment_bytes: cfg.wal_segment_bytes,
-        // Zero-fill each WAL segment in full when created so steady-state commits are pure in-place
-        // overwrites without periodic file-size growth metadata journal flushes.
+        // The whole segment when it is made, so no commit after grows the file and syncs its new length. `OsFiles`
+        // makes such a segment of its spare file, zero-filled off the write path, where one is ready.
         fill_ahead: cfg.wal_segment_bytes,
         max_record,
         max_write_bytes: (4 << 20).max(largest_frame),
@@ -441,15 +441,8 @@ async fn flush_durable(
         match notify {
             WalNotify::None => {}
             WalNotify::Primary { epoch, seq } => {
-                if let Some((fe, fm, fl)) = coalesced_follower.take() {
-                    send_event(
-                        evt_tx,
-                        InternalEvent::FollowerWalDurable { epoch: fe, match_seq: fm, leader_commit: fl },
-                    )
-                    .await;
-                    for (r, bytes) in reply_buf.drain(..) {
-                        let _ = r.send(bytes);
-                    }
+                if let Some(follower) = coalesced_follower.take() {
+                    follower_durable(follower, reply_buf, evt_tx).await;
                 }
                 match coalesced_primary {
                     Some((cur_ep, cur_seq)) if cur_ep == epoch => {
@@ -474,15 +467,8 @@ async fn flush_durable(
                         Some((fe, fm, fl)) if fe == epoch => {
                             coalesced_follower = Some((fe, fm.max(match_seq), fl.max(leader_commit)));
                         }
-                        Some((fe, fm, fl)) => {
-                            send_event(
-                                evt_tx,
-                                InternalEvent::FollowerWalDurable { epoch: fe, match_seq: fm, leader_commit: fl },
-                            )
-                            .await;
-                            for (r, bytes) in reply_buf.drain(..) {
-                                let _ = r.send(bytes);
-                            }
+                        Some(follower) => {
+                            follower_durable(follower, reply_buf, evt_tx).await;
                             coalesced_follower = Some((epoch, match_seq, leader_commit));
                         }
                         None => coalesced_follower = Some((epoch, match_seq, leader_commit)),
@@ -525,12 +511,22 @@ async fn flush_durable(
     if let Some((cur_ep, cur_seq)) = coalesced_primary {
         send_event(evt_tx, InternalEvent::PrimaryWalDurable { epoch: cur_ep, up_to_seq: cur_seq }).await;
     }
-    for (r, bytes) in reply_buf.drain(..) {
-        let _ = r.send(bytes);
+    if let Some(follower) = coalesced_follower {
+        follower_durable(follower, reply_buf, evt_tx).await;
     }
-    if let Some((fe, fm, fl)) = coalesced_follower {
-        send_event(evt_tx, InternalEvent::FollowerWalDurable { epoch: fe, match_seq: fm, leader_commit: fl }).await;
+}
+
+/// Answers the appends of one epoch that a durable write covers, then tells the node how far it is durable. The
+/// answers first: they are owed for the write alone, and the event waits for room in the node's queue.
+async fn follower_durable(
+    (epoch, match_seq, leader_commit): (u64, u64, u64),
+    reply_buf: &mut Vec<(Reply, Bytes)>,
+    evt_tx: &mpsc::Sender<InternalEvent>,
+) {
+    for (reply, bytes) in reply_buf.drain(..) {
+        let _ = reply.send(bytes);
     }
+    send_event(evt_tx, InternalEvent::FollowerWalDurable { epoch, match_seq, leader_commit }).await;
 }
 
 async fn run_wal_writer(

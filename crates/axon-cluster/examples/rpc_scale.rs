@@ -1,5 +1,5 @@
 //! High-concurrency remote actor RPC benchmark (256 to 32k in-flight calls over TCP loopback).
-//! `cargo run --release -p axon-cluster --example rpc_scale`
+//! `cargo run --release -p axon-cluster --example rpc_scale`; `AXON_TLS=1` runs it over TLS
 #![expect(clippy::disallowed_methods, reason = "a benchmark measures real time")]
 
 use std::sync::Arc;
@@ -51,48 +51,17 @@ impl ActorProtocol for EchoApi {
     }
 }
 
+/// One certificate both nodes show and trust, when `AXON_TLS` is set and not `0`.
 fn tls_pair() -> Option<Tls> {
-    if !std::env::var_os("AXON_TLS").is_some_and(|v| !v.is_empty() && v != "0") {
-        return None;
-    }
-    use axon_net::rustls::pki_types::PrivatePkcs8KeyDer;
-    use axon_net::rustls::server::WebPkiClientVerifier;
-    use axon_net::rustls::{ClientConfig, RootCertStore, ServerConfig};
-    use std::sync::OnceLock;
-
-    static PAIR: OnceLock<Tls> = OnceLock::new();
-    Some(
-        PAIR.get_or_init(|| {
-            let made = rcgen::generate_simple_self_signed(vec![
-                "server".to_owned(),
-                "client".to_owned(),
-                "localhost".to_owned(),
-            ])
-            .unwrap();
-            let cert = made.cert.der().clone();
-            let key = PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
-            let mut roots = RootCertStore::empty();
-            roots.add(cert.clone()).unwrap();
-            let roots = Arc::new(roots);
-            let provider = Arc::new(axon_net::default_crypto_provider());
-            let verifier =
-                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build().unwrap();
-            let server = ServerConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_client_cert_verifier(verifier)
-                .with_single_cert(vec![cert.clone()], key.clone_key().into())
-                .unwrap();
-            let client = ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(vec![cert], key.into())
-                .unwrap();
-            Tls { server: Arc::new(server), client: Arc::new(client) }
-        })
-        .clone(),
-    )
+    static PAIR: std::sync::OnceLock<Option<Tls>> = std::sync::OnceLock::new();
+    PAIR.get_or_init(|| {
+        std::env::var_os("AXON_TLS").filter(|v| !v.is_empty() && v != "0")?;
+        let names = ["server", "client", "localhost"].map(str::to_owned).to_vec();
+        let made = rcgen::generate_simple_self_signed(names).unwrap();
+        let (cert, key) = (made.cert.pem(), made.key_pair.serialize_pem());
+        Some(Tls::from_pem_bytes(cert.as_bytes(), key.as_bytes(), cert.as_bytes(), None, None).unwrap())
+    })
+    .clone()
 }
 
 async fn node(id: &str, discovery: &MemoryDiscovery, out_frames: usize) -> (ActorSystem, Cluster) {

@@ -118,10 +118,21 @@ removal of its segment) read as one, as do two frames with the same address.
   p99.9 at 20 k ops/s was 171 to 178 ms (26 to 33 ms with growing segments). Filled `fill_ahead` at a time, no write
   holds more than its frames, a header and `fill_ahead`, and about one write in `fill_ahead` bytes of frames grows the
   file and syncs its new length. 256 KiB gave kv a lower update p99 and p99.9 than 1 MiB (3.0 against 3.8 to 4.2 ms at
-  p99.9), on a disk whose sync of a new length is cheap. Making the next segment ahead of need would keep even that off
-  the head's writes, but a segment is named by its first LSN, which is not known until the head is full: it would need a
-  rename or LSNs that skip. The cost of both ways:
+  p99.9), on a disk whose sync of a new length is cheap. The cost of both ways:
   [benchmarks § Durable log](../crates/axon/guide/benchmarks.md#durable-log-axon).
+- **The spare.** A log whose `fill_ahead` is its segment length has no write that grows the file after the one that
+  makes it, and that one holds the whole segment again. `OsFiles` on unix keeps it short. A new file of 1 MiB or more
+  that ends in 512 KiB or more of zeros is made of a spare file, `.spare.<n>`, zero-filled and synced off the write
+  path in 256 KiB chunks, a sync and a 2 ms pause after each: the write puts the bytes before the zeros in it, syncs
+  it and renames it to the segment's name, and syncs the directory as for any new file. A segment is named by its
+  first LSN, not known until the head is full, hence the rename. The first such file asks for a spare of its length,
+  and so does each one after, on the blocking pool of the runtime the write runs on. Where none of that length is
+  ready (the first segment, one that fills before the spare is built, a write outside a tokio runtime) the file is
+  written whole in that write, with the stall above: `axon-repl` sets its log so, its segments 16 MiB. `list` never
+  shows a spare, the first lock of the directory removes what a crash left of one, and dropping the `OsFiles` waits
+  for the one being built, a chunk at most, and removes it before the directory's lock is free. An apply that fails
+  after it made a file of the spare cuts the file back to nothing, as it does any append. No rate or latency is
+  recorded for it yet.
 - **Fences.** `append` at an epoch above the key's fence raises it; below, `Fenced`. `fence(key, e)` raises it in memory
   at once, and refuses an epoch at or below the fence, so two owners given the same epoch cannot both fence. It
   writes a fence frame and returns each epoch's length; the owner answers once `durable()` reaches its LSN.

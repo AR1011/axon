@@ -332,7 +332,9 @@ lets go on a lane without waiting for the answers before it, one task per child 
 failed call, or a push the child skipped for a gap, it sends again a tick later. An encoded push
 never exceeds `max_push_bytes` (just under 1 MiB). That size must fit the `max_frame` of each lane the namespaces
 use (`cluster.max_frame(lane)`), which `StreamNode::start` checks on the local side, and must hold the largest batch the hub admits (`hub.max_batch_bytes`,
-512 KiB on a stream node). Raise all three together for bigger records. A received batch is copied out of the frame
+512 KiB on a stream node). Raise all three together for bigger records. A push of 32 KiB or more for one stream is
+kept as it arrived: its records are slices of the transport's read buffer, which the stream's ring keeps while it
+keeps one of them, up to 256 KiB for a push shorter than that. Any other received batch is copied out of the frame
 in one block, so a ring holds its records' bytes, never the transport's read buffer they arrived in. A child that
 stops wanting anything leaves no session behind.
 
